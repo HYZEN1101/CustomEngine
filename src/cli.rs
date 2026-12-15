@@ -1,20 +1,23 @@
 use std::{ffi::OsString, path::PathBuf};
 
-pub const HELP: &str = "Custom Engine 0.1 - Phase 1 foundation\n\
-Usage: custom-engine [--content-root PATH] [--software] [--smoke-frames N]\n\
-       custom-engine [--content-root PATH] --inspect\n\
+pub const HELP: &str = "Custom Engine 0.2 - Content studio\n\
+Usage: custom-engine [--content-root PATH] [--software] [--diagnostic] [--smoke-frames N]\n\
+       custom-engine [--content-root PATH] --inspect | --inventory\n\
        custom-engine --headless-ticks N\n\
        custom-engine --help | --version | --licenses\n\
 \nContent is read-only. Default root is beside this executable.\n\
 --inspect         Display required content folders and files (no GUI).\n\
+--inventory       Read the motif, roster and SFF v2 index (no GUI).\n\
+--diagnostic      Force the Phase 1 diagnostic instead of content studio.\n\
 --software        Use the SDL software renderer for troubleshooting.\n\
---smoke-frames N  Open desktop diagnostic and exit after N rendered frames.\n\
+--smoke-frames N  Open desktop and exit after N rendered frames.\n\
 --headless-ticks N Run exactly N deterministic simulation ticks without a window.\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Desktop,
     Inspect,
+    Inventory,
     Headless(u64),
     Help,
     Version,
@@ -26,6 +29,7 @@ pub struct Options {
     pub action: Action,
     pub content_root: Option<PathBuf>,
     pub software: bool,
+    pub diagnostic: bool,
     pub smoke_frames: Option<u32>,
 }
 
@@ -35,6 +39,7 @@ impl Default for Options {
             action: Action::Desktop,
             content_root: None,
             software: false,
+            diagnostic: false,
             smoke_frames: None,
         }
     }
@@ -51,6 +56,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
             "--version" | "-V" => Some(Action::Version),
             "--licenses" => Some(Action::Licenses),
             "--inspect" => Some(Action::Inspect),
+            "--inventory" => Some(Action::Inventory),
+            "--diagnostic" => {
+                options.diagnostic = true;
+                None
+            }
             "--headless-ticks" => {
                 let value = parse_number(args.next(), flag, 1_000_000)?;
                 Some(Action::Headless(value))
@@ -87,8 +97,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
             options.action = action;
         }
     }
-    if options.action != Action::Desktop && (options.software || options.smoke_frames.is_some()) {
-        return Err("--software and --smoke-frames are desktop-only".into());
+    if options.action != Action::Desktop
+        && (options.software || options.diagnostic || options.smoke_frames.is_some())
+    {
+        return Err("--software, --diagnostic and --smoke-frames are desktop-only".into());
     }
     Ok(options)
 }

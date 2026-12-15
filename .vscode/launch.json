@@ -6,13 +6,13 @@
       "type": "cppvsdbg",
       "request": "launch",
       "program": "${workspaceFolder}/target/x86_64-pc-windows-msvc/debug/custom-engine.exe",
-      "args": [],
+      "args": ["--diagnostic"],
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Rust: build Windows debug",
       "console": "integratedTerminal"
     },
     {
-      "name": "Windows: diagnostic with local KOFM folder",
+      "name": "Windows: Content Studio with local KOFM folder",
       "type": "cppvsdbg",
       "request": "launch",
       "program": "${workspaceFolder}/target/x86_64-pc-windows-msvc/debug/custom-engine.exe",

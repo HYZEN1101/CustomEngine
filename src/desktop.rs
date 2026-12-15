@@ -40,7 +40,7 @@ struct Stats {
 fn open_canvas(video: &sdl3::VideoSubsystem, software: bool) -> Result<WindowCanvas, String> {
     let window = video
         .window(
-            "Custom Engine v0.1.0 - Phase 1 diagnostics",
+            "Custom Engine - Phase 1 diagnostics",
             WINDOW_WIDTH,
             WINDOW_HEIGHT,
         )

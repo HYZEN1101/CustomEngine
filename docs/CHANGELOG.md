@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 — Phase 2A: first content import
+- Read-only CFG/DEF and ordered roster/stage index, relative root-constrained lookup, missing entries retained.
+- SFF 2.00/2.01 metadata, palette/sprite links and indexed raw/RLE8/PNG preview.
+- Distinct content studio with one preview texture, inventory CLI and preserved diagnostic fallback.
+- Original fixture tests; no additional dependency or runtime DLL. Native Rust/Windows validation remains pending.
+
 ## 0.1.0 — Phase 1 diagnostic foundation
 - Independent Rust workspace with pinned toolchain and dependency lock.
 - SDL3 static-link prototype and original pixel-marker diagnostic.

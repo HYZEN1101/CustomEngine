@@ -109,7 +109,7 @@ function Test-Standalone([string]$exe) {
             $second = & $fixtureExe --headless-ticks 600
             Assert-Exit 'Repeat deterministic smoke test'
             if (($first -join "`n") -ne ($second -join "`n")) { throw 'Headless traces differ.' }
-            & $fixtureExe --software --smoke-frames 8
+            & $fixtureExe --diagnostic --software --smoke-frames 8
             Assert-Exit 'Standalone SDL dummy video smoke test'
             if ((Get-ChildItem -LiteralPath $game -File -Recurse).Count -ne 5) {
                 throw 'Unexpected files were written to the fixture game folder.'

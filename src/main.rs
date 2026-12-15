@@ -1,11 +1,15 @@
 use custom_engine::{
+    catalog::Catalog,
     cli::{self, Action},
     content::{ContentReport, resolve_root},
     core::run_headless,
     diagnostics::Logger,
+    sff::Archive,
 };
 use std::process::ExitCode;
 
+#[cfg(feature = "desktop")]
+mod content_ui;
 #[cfg(feature = "desktop")]
 mod desktop;
 
@@ -39,6 +43,22 @@ fn run() -> Result<(), String> {
             let root = resolve_root(options.content_root).map_err(|error| error.to_string())?;
             print!("{}", ContentReport::probe(root));
         }
+        Action::Inventory => {
+            let root = resolve_root(options.content_root).map_err(|error| error.to_string())?;
+            let catalog = Catalog::load(&root)?;
+            print!("{}", catalog.summary());
+            if let Some(path) = &catalog.sprite_archive {
+                match Archive::load(path) {
+                    Ok(a) => println!(
+                        "SFF 2.0{}: {} sprite records, {} preview candidates",
+                        a.minor,
+                        a.sprites.len(),
+                        (0..a.sprites.len()).filter(|&i| a.can_preview(i)).count()
+                    ),
+                    Err(error) => println!("Sprite archive not previewable: {error}"),
+                }
+            }
+        }
         Action::Desktop => {
             let root = resolve_root(options.content_root).map_err(|error| error.to_string())?;
             let report = ContentReport::probe(root);
@@ -50,8 +70,22 @@ fn run() -> Result<(), String> {
             log.info(report.to_string());
             #[cfg(feature = "desktop")]
             {
-                let result =
-                    desktop::run(&report, options.software, options.smoke_frames, &mut log);
+                let catalog = if options.diagnostic {
+                    None
+                } else {
+                    match Catalog::load(&report.root) {
+                        Ok(catalog) => Some(catalog),
+                        Err(error) => {
+                            log.info(format!("Content studio unavailable: {error}"));
+                            None
+                        }
+                    }
+                };
+                let result = if let Some(catalog) = catalog {
+                    content_ui::run(&catalog, options.software, options.smoke_frames, &mut log)
+                } else {
+                    desktop::run(&report, options.software, options.smoke_frames, &mut log)
+                };
                 if let Err(error) = &result {
                     log.info(format!("Desktop failed: {error}"));
                 }

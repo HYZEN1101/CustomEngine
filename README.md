@@ -1,7 +1,7 @@
-# Custom Engine — Phase 1
-Version 0.1.0. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 2A
+Version 0.2.0. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
-The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build shows a diagnostic window, checks the content root without modifying files, demonstrates a 60 Hz tick-driven marker sprite, keyboard/gamepad input and windowed mouse input, and logs frame/memory information. It **does not parse or play existing characters, stages or scripts yet**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
+The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
 ## Prerequisites (Windows)
 
@@ -29,7 +29,7 @@ Pass a local content root explicitly while debugging, including quotes if spaces
 
     cargo run --locked --target x86_64-pc-windows-msvc -- --content-root "C:\Your\KOFM Selected Roster"
 
-The first run defaults to the EXE's own directory (which is the Cargo target directory during development). Missing content is expected and safe. The same diagnostic runs with no content.
+The first run defaults to the EXE's own directory (which is the Cargo target directory during development). Missing content is expected and safe. The same diagnostic runs with no usable content. With a valid motif and select manifest, the new content studio opens automatically. To force diagnostics, pass --diagnostic.
 
 VS Code: Ctrl+Shift+B builds the debug executable; F5 offers two launch configurations (plain diagnostic or local content folder); Terminal > Run Task includes tests, lint, format, and verified release packaging.
 
@@ -47,7 +47,7 @@ Copy only that EXE into your existing KOFM root next to mugen.exe; nothing else 
 
     .\CustomEngine.exe
 
-The output window has diagnostics, not the original menu or fighters. The console is intentionally retained for troubleshooting this development build. Actual GPU rendering, fullscreen switching, input, memory statistics and portable Windows execution still require testing on Windows without SDKs installed. No claim of clean-machine portability is made until verified there.
+The output window opens the content studio when the motif can be loaded; otherwise it shows diagnostics. It is not a finished title menu or fighter runtime. The console is intentionally retained for troubleshooting this development build. Actual GPU rendering, fullscreen switching, input, memory statistics and portable Windows execution still require testing on Windows without SDKs installed. No claim of clean-machine portability is made until verified there.
 
 Read-only inspection / other useful commands:
 
@@ -70,4 +70,30 @@ A GitHub Actions workflow builds this release on Windows, tests it and publishes
 Linux headless/test environments with C compiler and CMake can use:
 `cargo test --locked --no-default-features` or `cargo test --locked --features linux-console`. The latter builds SDL without requiring X11/Wayland development packages. Windows remains the intended release platform. Developer-only headless builds are not distributable desktop releases.
 
-See docs/PHASE1-TESTS.md and docs/third-party-notices.txt. Phase 2 is intentionally not implemented here.
+See docs/PHASE2A-TESTS.md, docs/PHASE1-TESTS.md and docs/third-party-notices.txt. Phase 2A implements the first content indexing and preview slice; the remaining importers and release validation are pending.
+
+## Phase 2A — Content studio
+
+Run with the actual KOFM directory containing data/mugen.cfg, not the source
+repository. This reads your locally authorized files; never copy game assets
+into the engine repository or distribute them with the engine.
+
+    cargo run --locked --target x86_64-pc-windows-msvc -- --content-root "D:\Your KOFM folder" --inventory
+    cargo run --locked --target x86_64-pc-windows-msvc -- --content-root "D:\Your KOFM folder"
+
+The inventory lists the motif, count of named/empty/unlisted roster cells,
+resolved/unresolved character/stage definitions and screenpack sprite count.
+The studio shows actual imported SFF 2.00/2.01 previews (indexed 8-bit PNG,
+raw and RLE8; linked records and palettes). Use Tab to switch artwork/roster/
+stage tabs, Up/Down to navigate, Page Up/Down to scroll, and F11 for fullscreen.
+Click tabs or rows in windowed mode only. Gamepad D-pad and right shoulder
+also browse. The unrelated Phase 1 diagnostic is available using --diagnostic.
+
+Memory: text files capped at 4 MiB each; sprite archive at 32 MiB; max sprite
+4096 per side and 4 Mi pixels, with one decoded preview and one GPU texture.
+Only manifest paths are checked; character/stage sprite and sound archives
+are not opened. Legacy PNG decoding uses SDL 3.4 for trusted local assets
+with header, dimensions and chunk bounds/allowlist checks, not a hardened
+sandbox for malicious third-party files. Unsupported assets are reported.
+Full cache/async worker, SFF v1, LZ5/RLE5, AIR, fonts, audio, actual menu
+composition, fights and stage backgrounds are pending.
