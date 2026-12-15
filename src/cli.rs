@@ -1,14 +1,16 @@
 use std::{ffi::OsString, path::PathBuf};
 
-pub const HELP: &str = "Custom Engine 0.2 - Content studio\n\
-Usage: custom-engine [--content-root PATH] [--software] [--diagnostic] [--smoke-frames N]\n\
+pub const HELP: &str = "Custom Engine 0.2 - Match hub\n\
+Usage: custom-engine [--content-root PATH] [--software] [--diagnostic | --studio | --title] [--smoke-frames N]\n\
        custom-engine [--content-root PATH] --inspect | --inventory\n\
        custom-engine --headless-ticks N\n\
        custom-engine --help | --version | --licenses\n\
 \nContent is read-only. Default root is beside this executable.\n\
 --inspect         Display required content folders and files (no GUI).\n\
 --inventory       Read the motif, roster and SFF v2 index (no GUI).\n\
---diagnostic      Force the Phase 1 diagnostic instead of content studio.\n\
+--diagnostic      Force the Phase 1 diagnostic.\n\
+--studio          Open the original content inspector.\n\
+--title           Open the title hub (also with --smoke-frames).\n\
 --software        Use the SDL software renderer for troubleshooting.\n\
 --smoke-frames N  Open desktop and exit after N rendered frames.\n\
 --headless-ticks N Run exactly N deterministic simulation ticks without a window.\n";
@@ -30,6 +32,8 @@ pub struct Options {
     pub content_root: Option<PathBuf>,
     pub software: bool,
     pub diagnostic: bool,
+    pub studio: bool,
+    pub title: bool,
     pub smoke_frames: Option<u32>,
 }
 
@@ -40,6 +44,8 @@ impl Default for Options {
             content_root: None,
             software: false,
             diagnostic: false,
+            studio: false,
+            title: false,
             smoke_frames: None,
         }
     }
@@ -76,6 +82,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                 options.content_root = Some(PathBuf::from(value));
                 None
             }
+            "--studio" => {
+                options.studio = true;
+                None
+            }
+            "--title" => {
+                options.title = true;
+                None
+            }
             "--software" => {
                 options.software = true;
                 None
@@ -101,6 +115,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
         && (options.software || options.diagnostic || options.smoke_frames.is_some())
     {
         return Err("--software, --diagnostic and --smoke-frames are desktop-only".into());
+    }
+    if options.studio && options.title || options.diagnostic && (options.studio || options.title) {
+        return Err("Choose only one of --studio, --title and --diagnostic".into());
+    }
+    if options.action != Action::Desktop && (options.studio || options.title) {
+        return Err("--studio and --title are desktop-only".into());
     }
     Ok(options)
 }

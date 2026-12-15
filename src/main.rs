@@ -12,6 +12,8 @@ use std::process::ExitCode;
 mod content_ui;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod title_ui;
 
 fn main() -> ExitCode {
     match run() {
@@ -81,6 +83,23 @@ fn run() -> Result<(), String> {
                         }
                     }
                 };
+                if let Some(catalog) = catalog.as_ref()
+                    && (options.title || (!options.studio && options.smoke_frames.is_none()))
+                {
+                    let result = title_ui::run(
+                        &report.root,
+                        catalog,
+                        options.software,
+                        options.smoke_frames,
+                        &mut log,
+                    );
+                    if let Err(error) = &result {
+                        log.info(format!("Title failed: {error}"));
+                    } else {
+                        log.info("Clean shutdown.");
+                    }
+                    return result;
+                }
                 let result = if let Some(catalog) = catalog {
                     content_ui::run(&catalog, options.software, options.smoke_frames, &mut log)
                 } else {

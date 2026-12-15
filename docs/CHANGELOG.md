@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 — Phase 2B: original animated match hub
+- Local title scene layer and AIR frame import with bounded animation timing, flat parallax fallback, tiling, palette previews and GPU cache.
+- Original title menu, two-fighter/stage selection and static match review; stale/empty/unlisted slots preserved and disabled.
+- Local SND PCM menu cues, session options, and retained content studio/diagnostic modes.
+- No new dependencies. Rust/Windows validation still pending for this increment; no playable combat or exact screenpack rendering.
+
 ## 0.2.0 — Phase 2A: first content import
 - Read-only CFG/DEF and ordered roster/stage index, relative root-constrained lookup, missing entries retained.
 - SFF 2.00/2.01 metadata, palette/sprite links and indexed raw/RLE8/PNG preview.

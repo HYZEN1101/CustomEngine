@@ -50,7 +50,7 @@ impl Drop for Surface {
     }
 }
 
-fn png_indices(bytes: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn png_indices(bytes: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     // SAFETY: the stream borrows bytes for this synchronous call; closeio=true
     // closes the stream even on failure. PNG header and dimensions were bounded
     // by Archive::preview. SDL's decoder is for trusted local assets only.

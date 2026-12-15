@@ -12,7 +12,7 @@
       "console": "integratedTerminal"
     },
     {
-      "name": "Windows: Content Studio with local KOFM folder",
+      "name": "Windows: Match Hub with local KOFM folder",
       "type": "cppvsdbg",
       "request": "launch",
       "program": "${workspaceFolder}/target/x86_64-pc-windows-msvc/debug/custom-engine.exe",
