@@ -1,0 +1,9 @@
+# Keep the system C runtime static for our native Windows EXE.
+# SDL is independently compiled from source, using its static Cargo feature.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# CMake's MSVC default can otherwise introduce a dynamic CRT. Keep SDL's
+# native build on the same CRT as Rust, in debug and release.
+CMAKE_TOOLCHAIN_FILE = { value = "cmake/static-crt.cmake", relative = true }

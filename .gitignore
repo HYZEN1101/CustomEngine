@@ -1,0 +1,12 @@
+/target/
+/dist/
+/custom-engine-data/
+/chars/
+/stages/
+/sound/
+/data/
+/font/
+/*.exe
+/*.dll
+/*.pdb
+/*.log

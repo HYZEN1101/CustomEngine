@@ -1,0 +1,32 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Windows: diagnostic (no external content required)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/x86_64-pc-windows-msvc/debug/custom-engine.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Rust: build Windows debug",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Windows: diagnostic with local KOFM folder",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/x86_64-pc-windows-msvc/debug/custom-engine.exe",
+      "args": ["--content-root", "${input:kofmRoot}"],
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Rust: build Windows debug",
+      "console": "integratedTerminal"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "kofmRoot",
+      "type": "promptString",
+      "description": "Enter the absolute path to your existing KOFM folder"
+    }
+  ]
+}

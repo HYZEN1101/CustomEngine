@@ -1,0 +1,47 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Rust: build Windows debug",
+      "type": "process",
+      "command": "cargo",
+      "args": ["build", "--locked", "--target", "x86_64-pc-windows-msvc"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Rust: tests",
+      "type": "process",
+      "command": "cargo",
+      "args": ["test", "--locked", "--target", "x86_64-pc-windows-msvc"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "test",
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Rust: lint",
+      "type": "process",
+      "command": "cargo",
+      "args": ["clippy", "--locked", "--all-targets", "--target", "x86_64-pc-windows-msvc", "--", "-D", "warnings"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Rust: format",
+      "type": "process",
+      "command": "cargo",
+      "args": ["fmt", "--all"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Release: create and verify single EXE",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/scripts/build-release.ps1"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": ["$rustc"]
+    }
+  ]
+}

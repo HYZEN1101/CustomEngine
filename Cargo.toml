@@ -1,0 +1,27 @@
+[package]
+name = "custom-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+default-run = "custom-engine"
+
+[workspace]
+resolver = "3"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:sdl3"]
+# For Linux CI without display development libraries; do not use for Windows releases.
+linux-console = ["desktop", "sdl3/build-from-source-unix-console"]
+
+[dependencies]
+sdl3 = { version = "=0.17.3", optional = true, default-features = false, features = ["build-from-source", "static-link"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
