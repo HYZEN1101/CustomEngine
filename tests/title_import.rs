@@ -158,3 +158,58 @@ fn title_uploads_sprite_and_opens_menu_audio_in_dummy_mode() {
         "{stderr}"
     );
 }
+
+#[cfg(feature = "desktop")]
+#[test]
+fn title_warmup_populates_and_reuses_cache_without_content_changes() {
+    let fixture = Fixture::new();
+    let hero = fixture.0.join("chars/Hero/Hero.def");
+    let art = fixture.0.join("chars/Hero/hero.sff");
+    let mut portrait = original_sff();
+    portrait[68..70].copy_from_slice(&9000u16.to_le_bytes());
+    fs::write(&hero, "[Info]\nname=Hero\n[Files]\nsprite=hero.sff").unwrap();
+    fs::write(&art, &portrait).unwrap();
+    let arena = fixture.0.join("stages/arena.def");
+    let original_stage = "[Info]\nname=Arena\n[BGDef]\nspr=arena.sff\n[BG test]\nspriteno=1,0\ntile=1,1\nvelocity=1,0";
+    fs::write(&arena, original_stage).unwrap();
+    fs::write(arena.with_extension("sff"), original_sff()).unwrap();
+    let run = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_custom-engine"))
+            .env("SDL_VIDEO_DRIVER", "dummy")
+            .env("SDL_AUDIO_DRIVER", "dummy")
+            .env("LOCALAPPDATA", fixture.0.join("app-state"))
+            .env("XDG_STATE_HOME", fixture.0.join("app-state"))
+            .env_remove("CUSTOM_ENGINE_PREVIEW_CACHE")
+            .env_remove("CUSTOM_ENGINE_PREVIEW_WARMUP")
+            .env("CUSTOM_ENGINE_PREVIEW_WORKERS", "2")
+            .arg("--content-root")
+            .arg(&fixture.0)
+            .args(["--title", "--software", "--smoke-frames", "30"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+    let cold = run();
+    assert!(
+        cold.contains("complete=2, failed=0, cancelled=0, disk_hits=0"),
+        "{cold}"
+    );
+    let warm = run();
+    assert!(
+        warm.contains("complete=2, failed=0, cancelled=0, disk_hits=2"),
+        "{warm}"
+    );
+    assert!(warm.contains("cached stills=1"), "{warm}");
+    assert_eq!(fs::read_to_string(&arena).unwrap(), original_stage);
+    assert_eq!(
+        fs::read(arena.with_extension("sff")).unwrap(),
+        original_sff()
+    );
+    assert_eq!(fs::read(&art).unwrap(), portrait);
+    assert_eq!(
+        fs::read_to_string(&hero).unwrap(),
+        "[Info]\nname=Hero\n[Files]\nsprite=hero.sff"
+    );
+}

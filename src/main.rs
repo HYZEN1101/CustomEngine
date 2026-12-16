@@ -13,6 +13,8 @@ mod content_ui;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
+mod preview_ui;
+#[cfg(feature = "desktop")]
 mod title_ui;
 
 fn main() -> ExitCode {

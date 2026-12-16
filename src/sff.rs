@@ -5,7 +5,7 @@ use std::{ops::Range, path::Path};
 const ARCHIVE_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_RECORDS: usize = 65_536;
 const MAX_PIXELS: usize = 4 * 1024 * 1024;
-const MAX_SIDE: usize = 4096;
+const MAX_SIDE: usize = 8192;
 
 fn u16_at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
@@ -173,7 +173,7 @@ impl Archive {
 
     pub fn can_preview(&self, index: usize) -> bool {
         self.source(index)
-            .is_ok_and(|s| s.depth == 8 && matches!(s.format, 0 | 2 | 10))
+            .is_ok_and(|s| s.depth == 8 && matches!(s.format, 0 | 2 | 3 | 4 | 10))
     }
 
     /// The linked record has its own palette and axes; use the source image dimensions.
@@ -197,6 +197,10 @@ impl Archive {
         let data = &self.bytes[source.data.clone()];
         let palette = self.palette(selected.palette)?;
         match source.format {
+            3 | 4 => {
+                let pixels = crate::sprite_decode::indexed(source.format, data, count)?;
+                Ok(Preview::Indexed { pixels, palette })
+            }
             0 => {
                 if data.len() != count {
                     return Err("Raw sprite length mismatch".into());

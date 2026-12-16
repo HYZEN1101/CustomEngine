@@ -1,0 +1,985 @@
+//! Independent, bounded 2D stage scene and CPU preview renderer.
+//! No SDL or fighting-runtime state is required. Coordinates are stage-local.
+use crate::{
+    catalog::{Def, Section, unquote},
+    preview_disk::Pixels,
+    scene::{Animation, Frame, SpriteId, StageBlend, animations},
+    sprite_decode::dimensions,
+    sprite_file::Id,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
+
+pub const SCENE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LAYERS: usize = 128;
+const MAX_SPRITES: usize = 256;
+const MAX_CONTROLLERS: usize = 256;
+const MAX_ACTION_FRAMES: usize = 8192;
+const MAX_WARNINGS: usize = 16;
+type Pair = (f32, f32);
+
+fn key<'a>(s: &'a Section, name: &str) -> Option<&'a str> {
+    s.lines
+        .iter()
+        .rev()
+        .filter_map(|(_, line)| line.split_once('='))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| unquote(v))
+}
+fn number(s: &str) -> Option<f32> {
+    s.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(-1_000_000., 1_000_000.))
+}
+fn scalar(v: Option<&str>, default: f32) -> f32 {
+    v.and_then(number).unwrap_or(default)
+}
+fn vector(v: Option<&str>, default: Pair) -> Pair {
+    let Some(v) = v else { return default };
+    let mut parts = v.split(',');
+    (
+        parts.next().and_then(number).unwrap_or(default.0),
+        parts.next().and_then(number).unwrap_or(default.1),
+    )
+}
+fn ints(v: Option<&str>) -> Vec<i32> {
+    v.into_iter()
+        .flat_map(|v| v.split(','))
+        .take(MAX_LAYERS)
+        .filter_map(|v| v.trim().parse().ok())
+        .collect()
+}
+fn integer(v: Option<&str>, default: i32) -> i32 {
+    v.and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+fn sprite(v: Option<&str>) -> Option<Id> {
+    let mut fields = v?.split(',');
+    Some(Id(
+        fields.next()?.trim().parse().ok()?,
+        fields.next()?.trim().parse().ok()?,
+    ))
+}
+fn sine(v: Option<&str>) -> [f32; 3] {
+    let mut output = [0.; 3];
+    for (i, part) in v.into_iter().flat_map(|v| v.split(',')).take(3).enumerate() {
+        output[i] = number(part).unwrap_or(0.);
+    }
+    output
+}
+fn warn(warnings: &mut Vec<String>, warning: String) {
+    if warnings.len() < MAX_WARNINGS {
+        warnings.push(warning);
+    }
+}
+fn oscillation(spec: [f32; 3], tick: u64) -> f32 {
+    if spec[1] <= 0. {
+        return 0.;
+    }
+    let phase = (tick as f64 % spec[1] as f64) / spec[1] as f64 + spec[2] as f64 / 360.;
+    spec[0] * (phase * std::f64::consts::TAU).sin() as f32
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    Sprite(Id),
+    Action(i32),
+}
+#[derive(Clone, Copy, Debug)]
+struct Parallax {
+    xscale: Pair,
+    width: Option<Pair>,
+    ystart: f32,
+    ydelta: f32,
+}
+#[derive(Clone, Copy, Debug)]
+struct Clip {
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    centered: bool,
+}
+#[derive(Debug)]
+struct Layer {
+    id: i32,
+    source: Source,
+    front: bool,
+    start: Pair,
+    delta: Pair,
+    velocity: Pair,
+    sine_x: [f32; 3],
+    sine_y: [f32; 3],
+    tile: (i32, i32),
+    spacing: Pair,
+    mask: bool,
+    blend: StageBlend,
+    parallax: Option<Parallax>,
+    scale: Pair,
+    clip: Option<Clip>,
+    clip_delta: Pair,
+    zoom_delta: f32,
+    position_link: bool,
+}
+#[derive(Clone, Copy, Debug)]
+enum ControlKind {
+    PositionSet,
+    PositionAdd,
+    VelocitySet,
+    VelocityAdd,
+    Visible,
+    Enable,
+    Action,
+    SineX,
+    SineY,
+}
+#[derive(Debug)]
+struct Controller {
+    ids: Vec<i32>,
+    kind: ControlKind,
+    from: u64,
+    to: u64,
+    cycle: u64,
+    x: Option<f32>,
+    y: Option<f32>,
+    value: i32,
+    sine: [f32; 3],
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+}
+pub struct StageDefinition {
+    pub localcoord: Pair,
+    pub camera: Camera,
+    zoffset: f32,
+    background: [u8; 3],
+    hires: f32,
+    layers: Vec<Layer>,
+    actions: BTreeMap<i32, Animation>,
+    controllers: Vec<Controller>,
+    warnings: Vec<String>,
+}
+impl StageDefinition {
+    pub fn parse(def: &Def) -> Self {
+        let local = vector(def.get("stageinfo", "localcoord"), (320., 240.));
+        let local = (local.0.clamp(64., 4096.), local.1.clamp(64., 4096.));
+        let mut warnings = Vec::new();
+        let camera = Camera {
+            x: scalar(def.get("camera", "startx"), 0.),
+            y: scalar(def.get("camera", "starty"), 0.),
+            zoom: scalar(def.get("camera", "startzoom"), 1.).clamp(0.25, 4.),
+        };
+        let bg = ints(def.get("bgdef", "bgclearcolor"));
+        let background =
+            std::array::from_fn(|i| bg.get(i).copied().unwrap_or(0).clamp(0, 255) as u8);
+        let hires = if integer(def.get("stageinfo", "hires"), 0) != 0 {
+            0.5
+        } else {
+            1.
+        };
+        if hires != 1. {
+            warn(&mut warnings, "Legacy hires scaling is approximate".into());
+        }
+        if def.get("stageinfo", "zoffsetlink").is_some() {
+            warn(&mut warnings, "zoffsetlink is not yet simulated".into());
+        }
+        let mut layers = Vec::new();
+        let mut controllers = Vec::new();
+        let mut ctrl_ids = Vec::new();
+        let mut ctrl_cycle = 0;
+        for s in &def.sections {
+            if s.name == "bgctrldef" || s.name.starts_with("bgctrldef ") {
+                ctrl_ids = ints(key(s, "ctrlid"));
+                ctrl_cycle = integer(key(s, "looptime"), 0).max(0) as u64;
+                continue;
+            }
+            if s.name == "bgctrl" || s.name.starts_with("bgctrl ") {
+                if controllers.len() >= MAX_CONTROLLERS {
+                    warn(&mut warnings, "Controller limit reached".into());
+                    continue;
+                }
+                let kind = match key(s, "type").unwrap_or("").to_ascii_lowercase().as_str() {
+                    "posset" => ControlKind::PositionSet,
+                    "posadd" => ControlKind::PositionAdd,
+                    "velset" => ControlKind::VelocitySet,
+                    "veladd" => ControlKind::VelocityAdd,
+                    "visible" => ControlKind::Visible,
+                    "enable" => ControlKind::Enable,
+                    "anim" => ControlKind::Action,
+                    "sinx" => ControlKind::SineX,
+                    "siny" => ControlKind::SineY,
+                    "null" | "" => continue,
+                    other => {
+                        warn(&mut warnings, format!("Unsupported BG controller {other}"));
+                        continue;
+                    }
+                };
+                let time = ints(key(s, "time"));
+                let from = time.first().copied().unwrap_or(0).max(0) as u64;
+                let to = time.get(1).copied().unwrap_or(from as i32).max(0) as u64;
+                let cycle = time.get(2).map_or(ctrl_cycle, |v| (*v).max(0) as u64);
+                let ids = key(s, "ctrlid").map_or_else(|| ctrl_ids.clone(), |v| ints(Some(v)));
+                controllers.push(Controller {
+                    ids,
+                    kind,
+                    from,
+                    to: to.max(from),
+                    cycle,
+                    x: key(s, "x").and_then(number),
+                    y: key(s, "y").and_then(number),
+                    value: integer(key(s, "value"), 0),
+                    sine: sine(key(s, "value")),
+                });
+                continue;
+            }
+            if s.name != "bg" && !s.name.starts_with("bg ") {
+                continue;
+            }
+            if layers.len() >= MAX_LAYERS {
+                warn(&mut warnings, "Layer limit reached".into());
+                continue;
+            }
+            let kind = key(s, "type").unwrap_or("normal").to_ascii_lowercase();
+            if kind == "dummy" {
+                continue;
+            }
+            let is_anim = kind == "anim";
+            if !matches!(kind.as_str(), "normal" | "anim" | "parallax") {
+                warn(&mut warnings, format!("Unsupported BG type {kind}"));
+                continue;
+            }
+            let source = if is_anim || key(s, "actionno").is_some() {
+                key(s, "actionno")
+                    .and_then(|v| v.parse().ok())
+                    .map(Source::Action)
+            } else {
+                sprite(key(s, "spriteno")).map(Source::Sprite)
+            };
+            let Some(source) = source else {
+                warn(&mut warnings, format!("{} has no sprite/action", s.name));
+                continue;
+            };
+            let blend = match key(s, "trans")
+                .unwrap_or("none")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "add" => StageBlend::Add(256, 256),
+                "add1" => StageBlend::Add(256, 128),
+                "addalpha" => {
+                    let v = vector(key(s, "alpha"), (256., 0.));
+                    StageBlend::Add(v.0.clamp(0., 256.) as u16, v.1.clamp(0., 256.) as u16)
+                }
+                "sub" => StageBlend::Sub,
+                "none" | "" => StageBlend::Normal,
+                other => {
+                    warn(&mut warnings, format!("Unsupported transparency {other}"));
+                    StageBlend::Normal
+                }
+            };
+            let parallax = (kind == "parallax").then(|| Parallax {
+                xscale: vector(key(s, "xscale"), (1., 1.)),
+                width: key(s, "width").map(|v| vector(Some(v), (1., 1.))),
+                ystart: scalar(key(s, "yscalestart"), 100.) / 100.,
+                ydelta: scalar(key(s, "yscaledelta"), 0.) / 100.,
+            });
+            let tile = ints(key(s, "tile"));
+            let centered = key(s, "maskwindow").is_some();
+            let clip = key(s, "maskwindow")
+                .or_else(|| key(s, "window"))
+                .and_then(|v| {
+                    let nums: Vec<_> = v.split(',').take(4).map(number).collect::<Option<_>>()?;
+                    Some(Clip {
+                        x1: *nums.first()?,
+                        y1: *nums.get(1)?,
+                        x2: *nums.get(2)?,
+                        y2: *nums.get(3)?,
+                        centered,
+                    })
+                });
+            let scale = vector(key(s, "scalestart"), (1., 1.));
+            for k in ["scaledelta", "zoomscaledelta", "xangle", "yangle", "angle"] {
+                if key(s, k).is_some() {
+                    warn(&mut warnings, format!("{}: {k} is not simulated", s.name));
+                }
+            }
+            layers.push(Layer {
+                id: integer(key(s, "id"), 0),
+                source,
+                front: integer(key(s, "layerno"), 0) > 0,
+                start: vector(key(s, "start"), (0., 0.)),
+                delta: vector(key(s, "delta"), (1., 1.)),
+                velocity: vector(key(s, "velocity"), (0., 0.)),
+                sine_x: sine(key(s, "sin.x")),
+                sine_y: sine(key(s, "sin.y")),
+                tile: (
+                    tile.first().copied().unwrap_or(0).clamp(0, 256),
+                    tile.get(1).copied().unwrap_or(0).clamp(0, 256),
+                ),
+                spacing: vector(key(s, "tilespacing"), (0., 0.)),
+                mask: integer(key(s, "mask"), i32::from(is_anim)) != 0,
+                blend,
+                parallax,
+                scale,
+                clip,
+                clip_delta: vector(key(s, "windowdelta"), (0., 0.)),
+                zoom_delta: scalar(key(s, "zoomdelta"), 1.).clamp(-4., 4.),
+                position_link: integer(key(s, "positionlink"), 0) != 0,
+            });
+        }
+        // Only keep actions reachable from layers or animation controllers.
+        let mut needed: BTreeSet<_> = layers
+            .iter()
+            .filter_map(|l| match l.source {
+                Source::Action(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        needed.extend(
+            controllers
+                .iter()
+                .filter(|c| matches!(c.kind, ControlKind::Action))
+                .map(|c| c.value),
+        );
+        let mut actions = animations(def);
+        actions.retain(|k, _| needed.contains(k));
+        let mut frames = 0;
+        actions.retain(|_, a| {
+            frames += a.frames.len();
+            frames <= MAX_ACTION_FRAMES
+        });
+        if frames > MAX_ACTION_FRAMES {
+            warn(&mut warnings, "Stage action frame limit reached".into());
+        }
+        for id in needed {
+            if !actions.contains_key(&id) {
+                warn(&mut warnings, format!("Missing action {id}"));
+            }
+        }
+        Self {
+            localcoord: local,
+            camera,
+            zoffset: scalar(def.get("stageinfo", "zoffset"), local.1),
+            background,
+            hires,
+            layers,
+            actions,
+            controllers,
+            warnings,
+        }
+    }
+}
+
+enum BitmapData {
+    Indexed(Vec<u8>, Vec<[u8; 4]>),
+    Rgba(Vec<u8>),
+}
+pub struct Bitmap {
+    w: u32,
+    h: u32,
+    axis: (i16, i16),
+    data: BitmapData,
+}
+impl Bitmap {
+    pub fn indexed(
+        w: u32,
+        h: u32,
+        axis: (i16, i16),
+        indices: Vec<u8>,
+        palette: Vec<[u8; 4]>,
+    ) -> Result<Self, String> {
+        if indices.len() != dimensions(w as usize, h as usize)? || palette.len() != 256 {
+            return Err("Invalid indexed stage bitmap".into());
+        }
+        Ok(Self {
+            w,
+            h,
+            axis,
+            data: BitmapData::Indexed(indices, palette),
+        })
+    }
+    pub fn rgba(w: u32, h: u32, axis: (i16, i16), rgba: Vec<u8>) -> Result<Self, String> {
+        if rgba.len() != dimensions(w as usize, h as usize)? * 4 {
+            return Err("Invalid RGBA stage bitmap".into());
+        }
+        Ok(Self {
+            w,
+            h,
+            axis,
+            data: BitmapData::Rgba(rgba),
+        })
+    }
+    fn bytes(&self) -> usize {
+        match &self.data {
+            BitmapData::Indexed(p, c) => p.capacity() + c.capacity() * 4,
+            BitmapData::Rgba(p) => p.capacity(),
+        }
+    }
+    fn pixel(&self, x: usize, y: usize, mask: bool) -> [u8; 4] {
+        let i = y * self.w as usize + x;
+        match &self.data {
+            BitmapData::Indexed(p, c) => {
+                let ix = p[i] as usize;
+                let mut col = c[ix];
+                if ix == 0 {
+                    col[3] = if mask { 0 } else { 255 };
+                }
+                col
+            }
+            BitmapData::Rgba(p) => p[i * 4..i * 4 + 4].try_into().unwrap(),
+        }
+    }
+}
+
+pub struct StageScene {
+    definition: StageDefinition,
+    sprites: BTreeMap<Id, Bitmap>,
+    bytes: usize,
+    warnings: Vec<String>,
+    animated: bool,
+    // Static prefix in painter order, cached only at the fixed preview camera.
+    prefix: usize,
+    preview_base: OnceLock<Pixels>,
+}
+impl StageScene {
+    /// The caller owns the archive and can cancel between individual sprite reads.
+    pub fn load(
+        definition: StageDefinition,
+        mut decode: impl FnMut(Id) -> Result<Bitmap, String>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Self, String> {
+        let mut ids = BTreeSet::new();
+        // Prioritize actual layer sprites ahead of secondary animation frames.
+        let mut ordered = Vec::new();
+        let mut add = |id| {
+            if ids.insert(id) {
+                ordered.push(id);
+            }
+        };
+        for l in &definition.layers {
+            match l.source {
+                Source::Sprite(id) => add(id),
+                Source::Action(a) => {
+                    if let Some(f) = definition
+                        .actions
+                        .get(&a)
+                        .and_then(|a| a.frames.iter().find_map(|f| f.sprite))
+                    {
+                        add(Id(f.0, f.1));
+                    }
+                }
+            }
+        }
+        for action in definition.actions.values() {
+            for f in &action.frames {
+                if let Some(id) = f.sprite {
+                    add(Id(id.0, id.1));
+                }
+            }
+        }
+        let mut warnings = definition.warnings.clone();
+        let mut sprites = BTreeMap::new();
+        let mut bytes = 0;
+        if ordered.len() > MAX_SPRITES {
+            warn(&mut warnings, "Stage sprite count limit reached".into());
+        }
+        for id in ordered.into_iter().take(MAX_SPRITES) {
+            if cancelled() {
+                return Err("Cancelled".into());
+            }
+            match decode(id) {
+                Ok(bitmap) if bytes + bitmap.bytes() <= SCENE_BYTES => {
+                    bytes += bitmap.bytes();
+                    sprites.insert(id, bitmap);
+                }
+                Ok(_) => warn(
+                    &mut warnings,
+                    format!("Stage decoded-pixel budget reached at {},{}", id.0, id.1),
+                ),
+                Err(e) => warn(&mut warnings, format!("Sprite {},{}: {e}", id.0, id.1)),
+            }
+        }
+        if sprites.is_empty() {
+            return Err(format!(
+                "No compositable stage sprites: {}",
+                warnings.first().map_or("empty stage", String::as_str)
+            ));
+        }
+        let animated = !definition.controllers.is_empty()
+            || definition.layers.iter().any(|l| {
+                matches!(l.source, Source::Action(_))
+                    || l.velocity != (0., 0.)
+                    || l.sine_x[0] != 0.
+                    || l.sine_y[0] != 0.
+            });
+        // A controller or an inherited moving parent makes a layer dynamic.
+        // Only the leading static painter-order run is safe to flatten onto
+        // the opaque background: later layers can depend on earlier blends.
+        let mut dynamic = Vec::with_capacity(definition.layers.len());
+        let mut parent_dynamic = false;
+        for layer in &definition.layers {
+            let moving = matches!(layer.source, Source::Action(_))
+                || layer.velocity != (0., 0.)
+                || layer.sine_x[0] != 0.
+                || layer.sine_y[0] != 0.
+                || (layer.position_link && parent_dynamic)
+                || definition
+                    .controllers
+                    .iter()
+                    .any(|c| c.ids.is_empty() || c.ids.contains(&-1) || c.ids.contains(&layer.id));
+            dynamic.push(moving);
+            parent_dynamic = moving;
+        }
+        let prefix = if animated {
+            [false, true]
+                .into_iter()
+                .flat_map(|front| {
+                    definition
+                        .layers
+                        .iter()
+                        .enumerate()
+                        .filter(move |(_, l)| l.front == front)
+                        .map(|(i, _)| i)
+                })
+                .take_while(|&i| !dynamic[i])
+                .count()
+        } else {
+            0
+        };
+        Ok(Self {
+            definition,
+            sprites,
+            bytes,
+            warnings,
+            animated,
+            prefix,
+            preview_base: OnceLock::new(),
+        })
+    }
+    pub fn bytes(&self) -> usize {
+        // Account for the cached base even before it is populated.
+        let (w, h) = self.preview_size((256, 192));
+        self.bytes
+            + if self.prefix != 0 {
+                w as usize * h as usize * 4
+            } else {
+                0
+            }
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+    pub fn animated(&self) -> bool {
+        self.animated
+    }
+    pub fn layer_count(&self) -> usize {
+        self.definition.layers.len()
+    }
+    pub fn sprite_count(&self) -> usize {
+        self.sprites.len()
+    }
+    pub fn camera(&self) -> Camera {
+        self.definition.camera
+    }
+    pub fn preview_size(&self, limit: (u32, u32)) -> (u32, u32) {
+        let (w, h) = self.definition.localcoord;
+        let s = (limit.0 as f32 / w).min(limit.1 as f32 / h);
+        (
+            (w * s).round().clamp(1., limit.0 as f32) as u32,
+            (h * s).round().clamp(1., limit.1 as f32) as u32,
+        )
+    }
+}
+#[derive(Clone, Debug)]
+struct LayerState {
+    source: Source,
+    position: Pair,
+    velocity: Pair,
+    sine_x: [f32; 3],
+    sine_y: [f32; 3],
+    visible: bool,
+    enabled: bool,
+    tick: u64,
+}
+pub struct StageInstance {
+    tick: u64,
+    layers: Vec<LayerState>,
+}
+impl StageInstance {
+    pub fn new(scene: &StageScene) -> Self {
+        let mut s = Self {
+            tick: 0,
+            layers: scene
+                .definition
+                .layers
+                .iter()
+                .map(|l| LayerState {
+                    source: l.source,
+                    position: (0., 0.),
+                    velocity: l.velocity,
+                    sine_x: l.sine_x,
+                    sine_y: l.sine_y,
+                    visible: true,
+                    enabled: true,
+                    tick: 0,
+                })
+                .collect(),
+        };
+        s.controls(scene);
+        s
+    }
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+    fn controls(&mut self, scene: &StageScene) {
+        for c in &scene.definition.controllers {
+            let tick = if c.cycle > 0 {
+                self.tick % c.cycle
+            } else {
+                self.tick
+            };
+            if tick < c.from || tick > c.to {
+                continue;
+            }
+            for (i, l) in self.layers.iter_mut().enumerate() {
+                if !c.ids.is_empty()
+                    && !c.ids.contains(&-1)
+                    && !c.ids.contains(&scene.definition.layers[i].id)
+                {
+                    continue;
+                }
+                match c.kind {
+                    ControlKind::PositionSet => {
+                        if let Some(x) = c.x {
+                            l.position.0 = x;
+                        }
+                        if let Some(y) = c.y {
+                            l.position.1 = y;
+                        }
+                    }
+                    ControlKind::PositionAdd => {
+                        l.position.0 += c.x.unwrap_or(0.);
+                        l.position.1 += c.y.unwrap_or(0.);
+                    }
+                    ControlKind::VelocitySet => {
+                        if let Some(x) = c.x {
+                            l.velocity.0 = x;
+                        }
+                        if let Some(y) = c.y {
+                            l.velocity.1 = y;
+                        }
+                    }
+                    ControlKind::VelocityAdd => {
+                        l.velocity.0 += c.x.unwrap_or(0.);
+                        l.velocity.1 += c.y.unwrap_or(0.);
+                    }
+                    ControlKind::Visible => l.visible = c.value != 0,
+                    ControlKind::Enable => l.enabled = c.value != 0,
+                    ControlKind::Action => {
+                        if scene.definition.actions.contains_key(&c.value) {
+                            l.source = Source::Action(c.value);
+                            l.tick = 0;
+                        }
+                    }
+                    ControlKind::SineX => l.sine_x = c.sine,
+                    ControlKind::SineY => l.sine_y = c.sine,
+                }
+            }
+        }
+    }
+    pub fn advance(&mut self, scene: &StageScene, ticks: u32) {
+        for _ in 0..ticks.min(120) {
+            self.tick = self.tick.saturating_add(1);
+            for l in &mut self.layers {
+                if l.enabled {
+                    l.position.0 = (l.position.0 + l.velocity.0).clamp(-1e9, 1e9);
+                    l.position.1 = (l.position.1 + l.velocity.1).clamp(-1e9, 1e9);
+                    l.tick = l.tick.saturating_add(1);
+                }
+            }
+            self.controls(scene);
+        }
+    }
+}
+
+fn blend(dst: &mut [u8], src: [u8; 4], mode: StageBlend) {
+    let a = src[3] as i32;
+    if a == 0 {
+        return;
+    }
+    if a == 255 && mode == StageBlend::Normal {
+        dst[..3].copy_from_slice(&src[..3]);
+        return;
+    }
+    for i in 0..3 {
+        let s = src[i] as i32;
+        let d = dst[i] as i32;
+        let v = match mode {
+            StageBlend::Normal => (s * a + d * (255 - a) + 127) / 255,
+            StageBlend::Add(sf, df) => {
+                (s * a * sf as i32 + d * ((255 - a) * 256 + a * df as i32) + 32640) / 65280
+            }
+            StageBlend::Sub => d - (s * a + 127) / 255,
+        };
+        dst[i] = v.clamp(0, 255) as u8;
+    }
+}
+/// Inverse mapping: a tiled layer costs at most one sample per output pixel,
+/// even for tiny tile steps. Finite repeats extend right/down from the origin.
+fn sample_axis(
+    p: f32,
+    origin: f32,
+    scale: f32,
+    size: u32,
+    tile: i32,
+    step: f32,
+    flip: bool,
+) -> Option<usize> {
+    if scale <= 0. || !scale.is_finite() || !p.is_finite() || !origin.is_finite() {
+        return None;
+    }
+    let mut local = (p - origin) / scale;
+    if tile != 0 && step > 0. {
+        if tile > 1 && (local < 0. || local >= step * tile as f32) {
+            return None;
+        }
+        local = local.rem_euclid(step);
+    }
+    if local < 0. || local >= size as f32 {
+        return None;
+    }
+    let index = local.floor() as usize;
+    Some(if flip {
+        size as usize - 1 - index
+    } else {
+        index
+    })
+}
+fn tile_step(size: u32, spacing: f32, action: bool) -> f32 {
+    if action {
+        spacing.max(0.)
+    } else {
+        (size as f32 + spacing).max(0.)
+    }
+}
+
+impl StageScene {
+    /// Render at a bounded preview size. No full-size stage framebuffer or GPU
+    /// context is allocated; the output is opaque RGBA in painter's order.
+    pub fn render(
+        &self,
+        state: &StageInstance,
+        camera: Camera,
+        w: u32,
+        h: u32,
+    ) -> Result<Pixels, String> {
+        self.render_range(state, camera, w, h, 0..usize::MAX, None)
+    }
+
+    fn render_range(
+        &self,
+        state: &StageInstance,
+        camera: Camera,
+        w: u32,
+        h: u32,
+        range: std::ops::Range<usize>,
+        base: Option<&Pixels>,
+    ) -> Result<Pixels, String> {
+        if w == 0 || h == 0 || w > 256 || h > 192 {
+            return Err("Stage preview dimensions exceed bounds".into());
+        }
+        if state.layers.len() != self.definition.layers.len() {
+            return Err("Stage instance mismatch".into());
+        }
+        if !camera.x.is_finite() || !camera.y.is_finite() || !camera.zoom.is_finite() {
+            return Err("Invalid stage camera".into());
+        }
+        let d = &self.definition;
+        let mut rgba = if let Some(base) = base {
+            base.rgba.clone()
+        } else {
+            [d.background[0], d.background[1], d.background[2], 255].repeat(w as usize * h as usize)
+        };
+        let (lw, lh) = d.localcoord;
+        let (sx, sy) = (lw / w as f32, lh / h as f32);
+        let mut inherited = Vec::with_capacity(d.layers.len());
+        let mut parent = (0., 0.);
+        for (l, s) in d.layers.iter().zip(&state.layers) {
+            let own = (
+                l.start.0 + s.position.0 + oscillation(s.sine_x, s.tick),
+                l.start.1 + s.position.1 + oscillation(s.sine_y, s.tick),
+            );
+            let pos = if l.position_link {
+                (own.0 + parent.0, own.1 + parent.1)
+            } else {
+                own
+            };
+            inherited.push(pos);
+            parent = pos;
+        }
+        let mut order = 0;
+        for front in [false, true] {
+            for (i, (l, s)) in d.layers.iter().zip(&state.layers).enumerate() {
+                if l.front != front {
+                    continue;
+                }
+                let current = order;
+                order += 1;
+                if !range.contains(&current) || !s.visible || !s.enabled {
+                    continue;
+                }
+                let frame = match s.source {
+                    Source::Sprite(id) => Frame {
+                        sprite: Some(SpriteId(id.0, id.1)),
+                        x: 0,
+                        y: 0,
+                        duration: -1,
+                        flip_x: false,
+                        flip_y: false,
+                        blend: None,
+                        stage_blend: None,
+                    },
+                    Source::Action(a) => {
+                        let Some(action) = d.actions.get(&a) else {
+                            continue;
+                        };
+                        *action.frame_at(s.tick)
+                    }
+                };
+                let Some(id) = frame.sprite else {
+                    continue;
+                };
+                let Some(b) = self.sprites.get(&Id(id.0, id.1)) else {
+                    continue;
+                };
+                let pos = inherited[i];
+                let zoom = (1. + (camera.zoom.clamp(0.25, 4.) - 1.) * l.zoom_delta).clamp(0.05, 8.);
+                let px =
+                    lw * 0.5 + ((pos.0 + frame.x as f32) * d.hires - camera.x * l.delta.0) * zoom;
+                let py = d.zoffset
+                    + ((pos.1 + frame.y as f32) * d.hires - camera.y * l.delta.1 - d.zoffset)
+                        * zoom;
+                let scale_x = (l.scale.0.abs() * d.hires * zoom).clamp(0.01, 64.);
+                let mut scale_y = (l.scale.1.abs() * d.hires * zoom).clamp(0.01, 64.);
+                if let Some(p) = l.parallax {
+                    scale_y = (scale_y * (p.ystart + camera.y * p.ydelta)).clamp(0.01, 64.);
+                }
+                let ax = if frame.flip_x {
+                    b.w as f32 - b.axis.0 as f32
+                } else {
+                    b.axis.0 as f32
+                };
+                let ay = if frame.flip_y {
+                    b.h as f32 - b.axis.1 as f32
+                } else {
+                    b.axis.1 as f32
+                };
+                let origin_y = py - ay * scale_y;
+                let action = matches!(s.source, Source::Action(_));
+                let step_x = tile_step(b.w, l.spacing.0, action);
+                let step_y = tile_step(b.h, l.spacing.1, action);
+                let mode = frame.stage_blend.unwrap_or(l.blend);
+                let mask = l.mask || !matches!(mode, StageBlend::Normal);
+                let clip = l.clip.map(|c| {
+                    let cx = if c.centered { lw * 0.5 } else { 0. };
+                    let dx = cx - camera.x * l.clip_delta.0;
+                    let dy = -camera.y * l.clip_delta.1;
+                    (c.x1 + dx, c.y1 + dy, c.x2 + dx + 1., c.y2 + dy + 1.)
+                });
+                let x_samples = |row_scale: f32| {
+                    let origin_x = px - ax * row_scale;
+                    let mut samples = [None; 256];
+                    for (x, out) in samples.iter_mut().enumerate().take(w as usize) {
+                        let wx = (x as f32 + 0.5) * sx;
+                        if clip.is_some_and(|c| wx < c.0 || wx >= c.2) {
+                            continue;
+                        }
+                        *out = sample_axis(
+                            wx,
+                            origin_x,
+                            row_scale,
+                            b.w,
+                            l.tile.0,
+                            step_x,
+                            frame.flip_x,
+                        );
+                    }
+                    samples
+                };
+                let flat_samples = l.parallax.is_none().then(|| x_samples(scale_x));
+                for y in 0..h {
+                    let wy = (y as f32 + 0.5) * sy;
+                    if clip.is_some_and(|c| wy < c.1 || wy >= c.3) {
+                        continue;
+                    }
+                    let Some(iy) = sample_axis(
+                        wy,
+                        origin_y,
+                        scale_y,
+                        b.h,
+                        if l.parallax.is_some() { 0 } else { l.tile.1 },
+                        step_y,
+                        frame.flip_y,
+                    ) else {
+                        continue;
+                    };
+                    let mut row_scale = scale_x;
+                    if let Some(p) = l.parallax {
+                        let t = iy as f32 / (b.h.saturating_sub(1).max(1)) as f32;
+                        let pair = p
+                            .width
+                            .map_or(p.xscale, |v| (v.0 / b.w as f32, v.1 / b.w as f32));
+                        row_scale = (scale_x * (pair.0 + (pair.1 - pair.0) * t)).clamp(0.01, 64.);
+                    }
+                    let varying;
+                    let samples = if let Some(ref flat) = flat_samples {
+                        flat
+                    } else {
+                        varying = x_samples(row_scale);
+                        &varying
+                    };
+                    let row =
+                        &mut rgba[y as usize * w as usize * 4..(y as usize + 1) * w as usize * 4];
+                    for (dst, ix) in row.chunks_exact_mut(4).zip(samples.iter()) {
+                        if let Some(ix) = ix {
+                            blend(dst, b.pixel(*ix, iy, mask), mode);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Pixels {
+            width: w,
+            height: h,
+            rgba,
+        })
+    }
+    pub fn preview(&self, state: &StageInstance) -> Result<Pixels, String> {
+        let (w, h) = self.preview_size((256, 192));
+        if self.prefix == 0 {
+            return self.render(state, self.camera(), w, h);
+        }
+        // First caller is the stage loader, not the UI. Fall back to the full
+        // rendering path if a base ever fails to initialize.
+        let base = if let Some(base) = self.preview_base.get() {
+            base
+        } else {
+            let base = self.render_range(state, self.camera(), w, h, 0..self.prefix, None)?;
+            self.preview_base.get_or_init(|| base)
+        };
+        self.render_range(
+            state,
+            self.camera(),
+            w,
+            h,
+            self.prefix..usize::MAX,
+            Some(base),
+        )
+    }
+}

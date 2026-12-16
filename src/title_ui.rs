@@ -362,6 +362,7 @@ fn title(
         .map_err(|e| e.to_string())?;
     let creator = canvas.texture_creator();
     let mut cache = Cache::new(&creator);
+    let mut previews = crate::preview_ui::PreviewCache::new(root, &creator, log);
     let mut pump = sdl.event_pump().map_err(|e| e.to_string())?;
     let audio = sdl.audio().ok();
     let cues = audio
@@ -513,6 +514,7 @@ fn title(
             draw_layers(&mut canvas, &scene, a, &sprite_index, &mut cache, tick, log)?;
         }
         draw_interface(&mut canvas, catalog, &menu, fullscreen, cues.is_some())?;
+        previews.draw(&mut canvas, catalog, &menu, log)?;
         if !canvas.present() {
             return Err(sdl3::get_error().to_string());
         }
@@ -524,6 +526,7 @@ fn title(
             thread::sleep(delay);
         }
     }
+    previews.report(log);
     mouse.show_cursor(true);
     if smoke_frames.is_some_and(|n| frames < u64::from(n)) {
         return Err("Title smoke test ended early".into());
@@ -562,6 +565,9 @@ fn key_action(menu: &mut Menu, catalog: &Catalog, key: Keycode) -> Outcome {
 }
 
 fn click(menu: &mut Menu, catalog: &Catalog, x: i32, y: i32) -> Outcome {
+    if menu.screen == Screen::Stage && (360..620).contains(&x) && (104..374).contains(&y) {
+        return Outcome::None;
+    }
     if (430..466).contains(&y) {
         if (18..150).contains(&x) {
             return menu.back();
@@ -630,6 +636,7 @@ fn draw_layers(
                 flip_x: false,
                 flip_y: false,
                 blend: None,
+                stage_blend: None,
             },
             LayerSource::Action(id) => {
                 let Some(action) = scene.actions.get(&id) else {
@@ -1066,7 +1073,7 @@ fn draw_interface(
                 22.,
                 385.,
                 muted(),
-                "Stage previews and battle rendering are pending.",
+                "Stage previews enabled; battle rendering pending.",
                 74,
             )?;
         }

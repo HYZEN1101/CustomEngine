@@ -16,6 +16,30 @@ pub enum Blend {
     Alpha(u8),
 }
 
+/// Exact factors used by the independent stage compositor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageBlend {
+    Normal,
+    Add(u16, u16),
+    Sub,
+}
+
+fn stage_blend(value: &str) -> Option<StageBlend> {
+    let v = value.to_ascii_lowercase();
+    match v.as_str() {
+        "a" => Some(StageBlend::Add(256, 256)),
+        "a1" => Some(StageBlend::Add(256, 128)),
+        "s" => Some(StageBlend::Sub),
+        _ => {
+            let (src, dst) = v.strip_prefix("as")?.split_once('d')?;
+            Some(StageBlend::Add(
+                src.parse::<u16>().ok()?.min(256),
+                dst.parse::<u16>().ok()?.min(256),
+            ))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub sprite: Option<SpriteId>,
@@ -25,6 +49,7 @@ pub struct Frame {
     pub flip_x: bool,
     pub flip_y: bool,
     pub blend: Option<Blend>,
+    pub stage_blend: Option<StageBlend>,
 }
 
 #[derive(Debug)]
@@ -169,6 +194,7 @@ fn parse_frame(row: &str) -> Option<Frame> {
     let y = it.next()?.parse::<i32>().ok()?.clamp(-8192, 8192);
     let duration = it.next()?.parse::<i32>().ok()?.clamp(-1, 60_000);
     let flip = it.next().unwrap_or("").to_ascii_uppercase();
+    let transparency = it.next();
     Some(Frame {
         sprite: sprite_id(group, number),
         x,
@@ -176,7 +202,8 @@ fn parse_frame(row: &str) -> Option<Frame> {
         duration,
         flip_x: flip.contains('H'),
         flip_y: flip.contains('V'),
-        blend: it.next().and_then(frame_blend),
+        blend: transparency.and_then(frame_blend),
+        stage_blend: transparency.and_then(stage_blend),
     })
 }
 

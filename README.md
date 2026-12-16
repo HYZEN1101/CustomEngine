@@ -1,5 +1,5 @@
-# Custom Engine — Phase 2B
-Version 0.2.1. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 2C
+Version 0.2.5. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -90,7 +90,7 @@ Click tabs or rows in windowed mode only. Gamepad D-pad and right shoulder
 also browse. The unrelated Phase 1 diagnostic is available using --diagnostic.
 
 Memory: text files capped at 4 MiB each; sprite archive at 32 MiB; max sprite
-4096 per side and 4 Mi pixels, with one decoded preview and one GPU texture.
+8192 per side and 4 Mi pixels, with one decoded preview and one GPU texture.
 Only manifest paths are checked; character/stage sprite and sound archives
 are not opened. Legacy PNG decoding uses SDL 3.4 for trusted local assets
 with header, dimensions and chunk bounds/allowlist checks, not a hardened
@@ -134,3 +134,156 @@ full stage rendering, team order selection, or playable combat yet.
 
 See docs/PHASE2B-TESTS.md for the new validation checklist. --smoke-frames
 without --title continues to test the Phase 2A studio for backwards compatibility.
+
+
+## Phase 2C — Lazy artwork and display names (v0.2.2)
+
+The roster and match review now request actual small/large portrait sprites
+(9000,0 and 9000,1, falling back to the other portrait or a static idle frame).
+A stage panel shows a representative local background sprite, not a complete
+composited stage. Display names come from each selected definition's Info
+section. Stale, empty and unlisted slots remain disabled. No character
+script is evaluated and no roster entry is altered.
+
+The seekable sprite reader supports SFF V1 indexed PCX, linked images and
+shared 256-color palettes, plus SFF V2 indexed raw/RLE8/RLE5/LZ5, indexed
+PNG and RGB/RGBA raw or PNG. Indexed RLE5/LZ5 also extend the existing
+SFF V2 Asset Studio. RLE5 and truecolor need real-world compatibility
+validation beyond original fixtures. The V1 reader is used by the preview
+path, not yet the complete screenpack renderer. Palette selections and
+external ACT overrides are not implemented yet.
+
+Preview work is isolated in one background worker, with at most six pending
+jobs and two main-thread uploads per rendered frame. It seeks into only the
+requested file's directory, chosen sprite payload and palette; an entire
+character sprite archive is never copied into RAM. The texture cache for
+these previews is separately capped at 8 MiB and 256 entries, additional to
+the existing 32 MiB title cache. Temporary encoded/decoded memory and native
+renderer overhead are separate. The 8192-pixel per-side limit still keeps
+the 4 Mi-pixel area cap. A selected unavailable image produces a placeholder
+and a log message; it does not prevent a present character definition from
+being confirmed.
+
+Legacy FNT, exact parallax/blends, animated fighter portraits, full stage
+composition, BGM, team lineup/order and combat remain pending. See
+docs/PHASE2C-TESTS.md.
+
+## Phase 2D.1 — Preview loading performance (v0.2.3)
+
+The original selection UI is unchanged. Preview loading now uses a bounded
+priority scheduler, a small configurable worker pool, shared SFF indexes,
+direct indexed-pixel thumbnail sampling and a disposable, versioned disk
+cache. The title warms the first roster page in the background by default.
+Selected fighters and the highlighted character/stage take priority over
+visible thumbnails and one adjacent roster page. Obsolete queued requests
+are dropped; in-flight work is cooperatively cancelled between loading
+steps and stale results are discarded. A decoder already running is not
+forcibly interrupted.
+
+The engine writes only into its own state directory, e.g.
+`%LOCALAPPDATA%\CustomEngine\cache\previews-v1` on Windows. Entries are
+keyed by sprite type/size and manifest, archive and optional AIR paths,
+sizes and modification times; a change preserving both size and timestamp
+can require clearing the cache. The disk allowance is 128 MiB per cache
+directory (best-effort pruning), archive-index estimate is 16 MiB, and the
+previous 8 MiB/256-entry preview GPU cap remains separate from the title's
+32 MiB cap. Worker count and bounded completion queue limit concurrent
+decodes, not total process RAM. Neither original content files nor the
+single-EXE packaging requirements change.
+
+Optional PowerShell environment settings for tuning or comparison:
+
+```powershell
+$env:CUSTOM_ENGINE_PREVIEW_WORKERS = "4"    # 1–4, default 1–2 based on CPU
+$env:CUSTOM_ENGINE_PREVIEW_CACHE = "off"   # skip disk reads/writes
+$env:CUSTOM_ENGINE_PREVIEW_WARMUP = "off"  # skip title-screen warming
+```
+
+Unset each variable to restore defaults. Logs emit cumulative completed,
+failed, cancelled, disk/index hits, queue and active counts, average
+milliseconds per job and estimated cache usage. Windows process private
+bytes and working set are sampled separately. A real-roster benchmark on
+the user's machine remains necessary. Full stage composition is Phase
+2D.2; this build still displays representative stage artwork.
+
+## Phase 2D.2 — Live stage composition (v0.2.4)
+
+Stage selection and match review now load and compose the selected stage's
+background and foreground layers, using actual sprite axes, the initial
+camera, local coordinates, tiling, masking, AIR loop/hold frames, velocity,
+sinusoidal motion, common blend modes, basic parallax and common BG
+controllers. The renderer is independent of SDL; decoding and initial
+composition run in the preview worker pool. A dedicated one-frame-in-flight
+worker updates animated scenes (60 Hz stage ticks, up to 15 preview frames
+per second), while the existing main thread uploads the small RGBA output.
+The Background Animation option pauses further animation requests.
+
+Only the highlighted/confirmed stage retains its decoded images; moving to
+another stage or screen releases that scene. Decoded stage pixel/palette
+data has a 16 MiB per-scene limit, with 128 layers, 256 distinct sprites,
+8,192 retained AIR frames and 256 controllers. Stage outputs fit 256x192
+pixels and preserve the stage aspect ratio. Active worker jobs, one
+in-flight animation, decoder temporaries and native textures can
+temporarily use additional memory. Portraits retain the previous disk and
+GPU cache strategy. Stages bypass the old single-sprite disk cache.
+
+Missing or unsupported sprites/layers, exceeded budgets and unsupported
+controller types are logged and label the scene as partial. If no scene
+can be made, a representative sprite is used only as an explicitly labelled
+fallback. SFF1 directory reading uses fixed 32-byte subheaders rather than
+trusting the advisory subheader-size field, with existing offset/count
+validation retained. Both SFF versions preserve the selected sprite axis,
+including linked sprites.
+
+The preview compositor is not a complete match renderer: legacy hires,
+camera/zoom/parallax projection, position linking, clipping, overlapping
+tiles and controller timing are approximations. Advanced extensions,
+stage music, combat camera tracking, shadows, reflections and characters
+in stages remain future work. No original roster assets are modified or
+distributed by the patch. See docs/PHASE2D2-TESTS.md.
+
+## Phase 2D.2 performance follow-up (v0.2.5)
+
+Stage preview animation now targets the menu's 60 Hz frame loop. The
+animation worker has one frame in flight and advances the 60 Hz stage clock
+using elapsed time when a frame is late. Static leading layers are
+flattened once at the fixed preview camera (only if unaffected by
+motion/controllers/inherited motion); flat layer horizontal source indices
+are reused across scanlines. Animated previews use streaming SDL textures.
+The default development build optimizes the engine's hot paths while
+retaining debug information.
+
+A dedicated stage I/O/decoding worker warms the first ten stages and two
+wraparound neighbors during title/fighter selection. While browsing, the
+highlighted stage is highest priority, followed by up to six neighbors in
+each direction and the visible page. An urgent uncached stage cooperatively
+preempts ongoing neighbor prefetch. The portrait worker pool is independent.
+
+Stage memory is bounded separately from portraits:
+- 48 MiB of retained decoded stage image/palette and cached-base data,
+  including only animated scenes; static stages retain their texture only.
+- 32 stage snapshot entries / 8 MiB of estimated GPU snapshot pixels.
+- 64 MiB best-effort disk cache of complete, versioned first frames in
+  `CustomEngine/cache/stage-stills-v1`. Metadata of the stage DEF and SFF
+  participates in its key. Old single-sprite cache files are never used.
+- Scene LRU eviction preserves the stage snapshot; revisiting that stage
+  shows the snapshot while decoding the live scene again.
+- One stage loader, a two-result stage channel and one animation frame in
+  flight bound queued work. Temporary decoders and outstanding scene
+  references can exceed the retained-cache estimates.
+
+The existing portrait cache limits and the single-EXE packaging remain
+unchanged. `CUSTOM_ENGINE_PREVIEW_CACHE=off` disables both disk caches.
+`CUSTOM_ENGINE_PREVIEW_WARMUP=off` disables title-screen warming (fighter
+selection and stage browsing still prefetch). The selected stage shows a
+loading label only if no usable image is available after 125 ms. Genuine
+cold loads and unusually expensive stages may still take longer.
+
+Stage statistics show selection hits/misses, disk stills, cache evictions,
+retained CPU/GPU/disk estimates, delivered animation frames per reporting
+window and mean worker render time. Window FPS is averaged over the
+reporting window, including any time spent on a static/other screen, so use
+a stationary animated stage for comparison. This remains a CPU preview
+compositor, not the future full-resolution battle renderer.
+
+See docs/PHASE2D2-PERFORMANCE-TESTS.md.

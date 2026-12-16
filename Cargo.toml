@@ -1,6 +1,6 @@
 [package]
 name = "custom-engine"
-version = "0.2.1"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.93"
 publish = false
@@ -25,3 +25,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Syst
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+# Keep hot pixel loops fast in the default cargo run workflow, with debug info.
+[profile.dev.package.custom-engine]
+opt-level = 2

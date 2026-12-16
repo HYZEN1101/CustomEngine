@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.3 — Phase 2D.1: priority preview loading
+- Shared byte-budgeted SFF metadata cache, positional header reads and indexed-pixel sampling.
+- Parallel preview workers, replaceable prioritized queue, nearby page and title warmup, cooperative cancellation.
+- Versioned disposable disk cache, bounded GPU uploads and timing/cache/process-memory reporting.
+- No added dependencies. Full stage composition and real-roster Windows latency validation remain pending.
+
+## 0.2.2 — Phase 2C: lazy portrait and stage artwork
+- Seekable SFF V1 PCX and V2 sprite/palette reader; RLE5/LZ5 preview decoders, bounded raw/PNG truecolor imports.
+- Progressively load visible roster portraits plus selected large image, representative stage image and match-review art.
+- Manifest display names, stale slots preserved, one asynchronous worker and 8 MiB preview texture cache.
+- Increased narrow sprite dimension cap to 8192 while retaining 4 Mi-pixel area limit.
+- No additional dependencies or asset files. Rust/Windows validation for this increment pending.
+
 ## 0.2.1 — Phase 2B: original animated match hub
 - Local title scene layer and AIR frame import with bounded animation timing, flat parallax fallback, tiling, palette previews and GPU cache.
 - Original title menu, two-fighter/stage selection and static match review; stale/empty/unlisted slots preserved and disabled.
