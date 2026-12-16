@@ -241,17 +241,24 @@ fn action_sections(def: &Def) -> impl Iterator<Item = (i32, &Section)> {
 }
 
 /// Parse only the requested character action; do not allocate the entire AIR library.
+/// Keep the first parseable definition when an AIR file repeats an action ID.
+/// A later duplicate must not silently replace the original animation.
 pub fn animation(def: &Def, id: i32) -> Option<Animation> {
     action_sections(def)
         .filter(|(n, _)| *n == id)
-        .filter_map(|(_, s)| action_section(s))
-        .last()
+        .find_map(|(_, s)| action_section(s))
 }
 
 pub fn animations(def: &Def) -> BTreeMap<i32, Animation> {
-    action_sections(def)
-        .filter_map(|(id, s)| Some((id, action_section(s)?)))
-        .collect()
+    let mut actions = BTreeMap::new();
+    for (id, section) in action_sections(def) {
+        if let std::collections::btree_map::Entry::Vacant(slot) = actions.entry(id)
+            && let Some(action) = action_section(section)
+        {
+            slot.insert(action);
+        }
+    }
+    actions
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,6 +430,24 @@ mod tests {
         assert_eq!(a[&1].frame_at(5).sprite, Some(SpriteId(1, 1)));
         assert_eq!(a[&1].frame_at(6).sprite, Some(SpriteId(1, 0)));
         assert_eq!(a[&2].frame_at(999).sprite, Some(SpriteId(1, 1)));
+    }
+    #[test]
+    fn duplicate_air_actions_keep_first_parseable_definition() {
+        let def = Def::parse(
+            "[Begin Action 0]\n1,2,0,0,3\n1,3,0,0,4\n[Begin Action 0]\n5,6,0,0,0\n[Begin Action 7]\n; empty\n[Begin Action 7]\n9,2,0,0,-1",
+        );
+        let all = animations(&def);
+        for a in [&all[&0], &animation(&def, 0).unwrap()] {
+            assert_eq!(a.frames.len(), 2);
+            assert_eq!(a.frame_at(0).sprite, Some(SpriteId(1, 2)));
+            assert_eq!(a.frame_at(3).sprite, Some(SpriteId(1, 3)));
+            assert_eq!(a.frame_at(7).sprite, Some(SpriteId(1, 2)));
+        }
+        assert_eq!(all[&7].frame_at(0).sprite, Some(SpriteId(9, 2)));
+        assert_eq!(
+            animation(&def, 7).unwrap().frame_at(0).sprite,
+            Some(SpriteId(9, 2))
+        );
     }
     #[test]
     fn repeated_layers_remain_in_file_order_and_tile_is_bounded() {

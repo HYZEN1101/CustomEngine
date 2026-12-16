@@ -167,3 +167,23 @@ fn too_many_visuals_falls_back_before_any_sprite_decode() {
         .is_err()
     );
 }
+
+// A late zero-time duplicate must not turn a legitimate idle into a still.
+#[test]
+fn duplicate_zero_duration_action_does_not_disable_portrait() {
+    let a = action("[Begin Action 0]\n1,2,0,0,5\n1,3,0,0,8\n[Begin Action 0]\n8,4,0,0,0");
+    let p = portrait::prepare(
+        0,
+        a,
+        |id| {
+            assert_eq!(id.0, 1, "must never decode the duplicate action");
+            Ok(pixels(2, 2, (1, 2), [id.1 as u8, 0, 0, 255]))
+        },
+        || false,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(p.visual_count(), 2);
+    assert_ne!(p.visual_at(0), p.visual_at(5));
+    assert_eq!(p.visual_at(0), p.visual_at(13));
+}

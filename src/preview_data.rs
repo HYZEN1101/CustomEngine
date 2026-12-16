@@ -190,9 +190,9 @@ impl Prepared {
         // Never reuse Phase 2C's representative single-sprite thumbnails.
         use std::{fs, time::UNIX_EPOCH};
         let mut key = if self.kind == Kind::Stage {
-            b"CE-stage-still-v1".to_vec()
+            b"CE-stage-still-v2".to_vec()
         } else {
-            b"CE-thumbnail-v1".to_vec()
+            b"CE-thumbnail-v2".to_vec()
         };
         key.push(self.kind as u8);
         let (w, h) = self.kind.limit();
