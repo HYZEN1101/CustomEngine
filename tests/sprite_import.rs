@@ -313,6 +313,84 @@ fn act_remaps_shared_v1_colors_without_affecting_independent_sprite_or_other_rea
 }
 
 #[test]
+fn v1_portrait_first_archives_remap_idle_palette_not_portrait_owner() {
+    use custom_engine::{catalog::Def, palette};
+    let fixture = Fixture::new();
+    let path = fixture.0.join("chars/original/hero.sff");
+    // 9000,0 first, 9000,1 links it; then an independent 0,0
+    // shared with 0,1, as observed in legacy roster archives.
+    let mut bytes = original_v1();
+    let first_link = u32::from_le_bytes(bytes[512..516].try_into().unwrap()) as usize;
+    let mut stand = bytes[544..first_link].to_vec();
+    let len = stand.len();
+    stand[len - 765..len - 762].copy_from_slice(&[200, 90, 10]);
+    let idle_at = bytes.len();
+    let idle_link = idle_at + 32 + stand.len();
+    let effect_at = idle_link + 32;
+    let mut effect = stand.clone();
+    effect[len - 765..len - 762].copy_from_slice(&[30, 40, 50]);
+    put32(&mut bytes, 20, 5);
+    put32(&mut bytes, first_link, idle_at as u32);
+    bytes.resize(effect_at + 32, 0);
+    put32(&mut bytes, idle_at, idle_link as u32);
+    put32(&mut bytes, idle_at + 4, stand.len() as u32);
+    bytes[idle_at + 32..idle_link].copy_from_slice(&stand);
+    put32(&mut bytes, idle_link, effect_at as u32);
+    put16(&mut bytes, idle_link + 14, 1);
+    put16(&mut bytes, idle_link + 16, 2);
+    bytes[idle_link + 18] = 1;
+    put32(&mut bytes, effect_at + 4, effect.len() as u32);
+    put16(&mut bytes, effect_at + 12, 1000);
+    bytes.extend(effect);
+    fs::write(&path, &bytes).unwrap();
+    let mut act = vec![0; 768];
+    act[762..765].copy_from_slice(&[10, 20, 30]);
+    fs::write(path.with_file_name("test.act"), act).unwrap();
+    let def = Def::parse("[Files]\npal1=test.act\npal7=test.act");
+    let mut file = SpriteFile::open(&path).unwrap();
+    assert_eq!(file.character_palette_base(), Some(2));
+    for (id, recolor) in [
+        (Id(9000, 0), false),
+        (Id(9000, 1), false),
+        (Id(0, 0), true),
+        (Id(0, 1), true),
+        (Id(1000, 0), false),
+    ] {
+        assert_eq!(file.uses_character_palette(file.find(id).unwrap()), recolor);
+    }
+    let info = palette::configure(
+        &fixture.0,
+        &path.with_extension("def"),
+        &def,
+        &mut file,
+        Some(7),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(info.slots, vec![1, 7]); // Keep deliberate slot aliases.
+    assert_eq!(info.chosen, Some(7));
+    for (id, expected) in [
+        (Id(9000, 0), [75, 210, 190, 255]),
+        (Id(9000, 1), [75, 210, 190, 255]),
+        (Id(0, 0), [10, 20, 30, 255]),
+        (Id(0, 1), [10, 20, 30, 255]),
+        (Id(1000, 0), [30, 40, 50, 255]),
+    ] {
+        let ImageData::Indexed(_, pal) = file.decode(file.find(id).unwrap()).unwrap().data else {
+            panic!("expected indexed");
+        };
+        assert_eq!(pal[1], expected, "sprite {id:?}");
+    }
+    // If 0,0 is absent, another group 0 sprite still selects its owner.
+    put16(&mut bytes, idle_at + 14, 2);
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        SpriteFile::open(&path).unwrap().character_palette_base(),
+        Some(2)
+    );
+}
+
+#[test]
 fn embedded_v2_palette_slots_remap_only_main_palette_and_resolve_links() {
     use custom_engine::{catalog::Def, palette};
     let fixture = Fixture::new();

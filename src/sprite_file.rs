@@ -481,7 +481,22 @@ impl SpriteFile {
     /// Character colors are scoped to the main palette, not every indexed sprite.
     pub fn character_palette_base(&self) -> Option<usize> {
         if self.directory.major == 1 {
-            self.directory.records.first()?.palette
+            // Many legacy SFF archives put 9000-series portraits first,
+            // followed by a separate shared PCX palette for group 0 poses.
+            // Prefer the base stance's palette owner, not record order.
+            // A linked 0,0 already carries its resolved palette owner.
+            self.find(Id(0, 0))
+                .and_then(|i| self.directory.records.get(i)?.palette)
+                .or_else(|| {
+                    self.directory
+                        .records
+                        .iter()
+                        .filter(|r| r.id.0 == 0)
+                        .find_map(|r| r.palette)
+                })
+                // Preserve the previous fallback for partial archives without
+                // group 0. Do not assign ACT colors to all independent sprites.
+                .or_else(|| self.directory.records.first()?.palette)
         } else {
             self.canonical_palette(self.named_palette(1)?).ok()
         }

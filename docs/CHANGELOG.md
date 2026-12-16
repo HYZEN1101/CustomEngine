@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.9 — Phase 2E: legacy portrait-first palette ownership
+- SFF1 character palette selection prefers the base stance (0,0) owner, or the first available group 0 owner, instead of assuming the first archive record belongs to the fighter. Independent portrait/effect palettes remain untouched.
+- Preserve authored duplicate ACT slot aliases and SFF2 behavior. No new dependencies or asset edits.
+
 ## 0.2.8 — Phase 2E: cache and preview responsiveness
 - Share one bounded indexed stance animation across all valid palettes for each roster slot; palette swaps reuse the playback clock and texture. Independent RGBA artwork keeps authored colors.
 - Keep a budgeted warm idle pose after eviction, prefetch initial roster slots and avoid unrelated static portrait flashes during pending animation work.

@@ -1,5 +1,5 @@
 # Custom Engine — Phase 2C
-Version 0.2.8. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+Version 0.2.9. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -372,3 +372,14 @@ neighboring jobs finish if still useful. No added dependencies or asset edits.
 Neither a cold load nor a specific Windows refresh rate is guaranteed.
 
 See docs/PHASE2E-PERFORMANCE-TESTS.md for checks and remaining scope.
+
+
+## Phase 2E palette ownership follow-up (v0.2.9)
+
+Legacy SFF1 archives may put an independently paletted roster portrait before
+the fighter's stance. The palette remap now prefers the owner of sprite
+(0,0), or the first available group 0 sprite. Linked sprites inherit their
+palette owner; unrelated owners stay unchanged. Archives without group 0
+retain their earlier first-record fallback. Duplicate color slots from the
+DEF stay selectable and are not deduplicated. The v0.2.8 cache and playback
+behavior are preserved.

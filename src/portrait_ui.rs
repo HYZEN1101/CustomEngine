@@ -998,6 +998,60 @@ mod tests {
             shared.bytes() as f64 / 1048576.
         );
     }
+    /// Compare all authored palette slots using a hash over the visible pixels
+    /// of every prepared idle frame. Separate duplicate ACT tables from cases
+    /// where a genuinely different table has no effect on the stance.
+    #[test]
+    #[ignore = "requires a local character DEF and content root"]
+    fn local_palette_variation_diagnostic() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let root = PathBuf::from(std::env::var_os("CE_PALETTE_ROOT").expect("CE_PALETTE_ROOT"));
+        let manifest = PathBuf::from(std::env::var_os("CE_PALETTE_DEF").expect("CE_PALETTE_DEF"));
+        let actual = load(
+            &root,
+            Claim {
+                key: 0,
+                value: manifest,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                waited: Duration::ZERO,
+            },
+            &ArchiveCache::default(),
+        );
+        let stance = actual.animation.unwrap().unwrap();
+        let mut tables: BTreeMap<u64, Vec<u16>> = BTreeMap::new();
+        let mut visuals: BTreeMap<u64, Vec<u16>> = BTreeMap::new();
+        let mut scratch = Vec::new();
+        for slot in actual.palette.info.slots.iter().copied() {
+            let colors = actual.palette.colors(Some(slot)).unwrap();
+            let mut table = DefaultHasher::new();
+            colors.hash(&mut table);
+            tables.entry(table.finish()).or_default().push(slot);
+            let mut visual = DefaultHasher::new();
+            for i in 0..stance.visual_count() {
+                let rgba = stance
+                    .frame(i)
+                    .unwrap()
+                    .rgba(Some(colors), &mut scratch)
+                    .unwrap();
+                for pixel in rgba.chunks_exact(4) {
+                    (if pixel[3] == 0 { &[0; 4] } else { pixel }).hash(&mut visual);
+                }
+            }
+            visuals.entry(visual.finish()).or_default().push(slot);
+        }
+        let mut table_groups: Vec<_> = tables.into_values().collect();
+        table_groups.sort();
+        let mut visual_groups: Vec<_> = visuals.into_values().collect();
+        visual_groups.sort();
+        println!(
+            "{}: action {}, {} visuals, palette tables {:?}, rendered variants {:?}",
+            actual.name,
+            stance.action(),
+            stance.visual_count(),
+            table_groups,
+            visual_groups
+        );
+    }
     #[test]
     fn request_set_is_bounded_and_only_shows_valid_selected_fighters() {
         let f = Fixture::new();
