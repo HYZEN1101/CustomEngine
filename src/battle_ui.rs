@@ -1,7 +1,12 @@
 //! Same-window workbench. Decode on a cancellable loader; simulation and native
 //! SDL texture rendering run on the same UI thread and fixed clock.
-use crate::{battle_gpu::NativeRenderer, preview_ui::sprite_bitmap};
+use crate::{
+    battle_audio::{BattleAudio, Command as AudioCommand},
+    battle_gpu::NativeRenderer,
+    preview_ui::sprite_bitmap,
+};
 use custom_engine::{
+    audio::{AudioPlan, AudioSettings},
     battle::{BattleLayout, BattleState, FighterAsset, FighterGeometry, Stance, VisualInput},
     catalog::{Catalog, Def, resolve},
     core::FixedClock,
@@ -62,6 +67,7 @@ struct Assets {
     stage: Arc<StageScene>,
     stage_name: String,
     layout: BattleLayout,
+    audio: AudioPlan,
 }
 fn load_fighter(
     root: &Path,
@@ -158,12 +164,19 @@ fn load(
         )?)
     };
     let layout = BattleLayout::parse(prepared.definition(), &stage);
+    let audio = AudioPlan::load(
+        &request.root,
+        &request.fighters,
+        &request.stage,
+        prepared.definition(),
+    );
     Ok(Assets {
         fighters: [first, second],
         palettes: request.palettes,
         stage,
         stage_name,
         layout,
+        audio,
     })
 }
 struct Info {
@@ -257,9 +270,15 @@ pub struct Workbench<'a> {
     measured_fps: f64,
     measured_ms: f64,
     backend: String,
+    audio: Option<BattleAudio>,
+    audio_available: bool,
+    audio_settings: AudioSettings,
+    audio_notice: String,
+    audio_notice_until: Option<Instant>,
 }
 impl Drop for Workbench<'_> {
     fn drop(&mut self) {
+        drop(self.audio.take());
         self.cancelled.store(true, Ordering::Release);
         drop(self.receive.take());
         if let Some(worker) = self.worker.take() {
@@ -275,6 +294,7 @@ impl<'a> Workbench<'a> {
         creator: &'a TextureCreator<WindowContext>,
         archives: Arc<ArchiveCache>,
         cached: Option<Arc<StageScene>>,
+        audio_available: bool,
     ) -> Result<Self, String> {
         let request = Request::from_menu(root, catalog, menu)?;
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -311,23 +331,70 @@ impl<'a> Workbench<'a> {
             measured_fps: 0.,
             measured_ms: 0.,
             backend: String::new(),
+            audio: None,
+            audio_available,
+            audio_settings: menu.audio,
+            audio_notice: String::new(),
+            audio_notice_until: None,
         })
     }
     pub fn input(&mut self, input: VisualInput) {
         self.input = input;
     }
+    pub fn audio_settings(&self) -> AudioSettings {
+        self.audio_settings
+    }
+    fn audio_cmd(&mut self, c: AudioCommand) {
+        if let Some(audio) = &mut self.audio {
+            audio.send(c);
+        }
+    }
     pub fn key(&mut self, key: Keycode) {
         match key {
             Keycode::Space => {
                 self.paused = !self.paused;
+                self.audio_cmd(AudioCommand::Pause(self.paused));
                 self.clock.reset_fraction();
                 self.last_frame = Instant::now();
             }
             Keycode::N => {
                 self.paused = true;
+                self.audio_cmd(AudioCommand::Pause(true));
                 self.step = true;
             }
             Keycode::R => self.reset = true,
+            Keycode::F5 | Keycode::F6 => {
+                self.audio_cmd(AudioCommand::Audition(usize::from(key == Keycode::F6)));
+                self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
+            }
+            Keycode::F7 => {
+                self.audio_cmd(AudioCommand::Stop {
+                    owner: 0,
+                    channel: None,
+                });
+                self.audio_cmd(AudioCommand::Stop {
+                    owner: 1,
+                    channel: None,
+                });
+                self.audio_notice = "Sound channels stopped".into();
+                self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
+            }
+            Keycode::Minus | Keycode::Equals | Keycode::Comma | Keycode::Period => {
+                self.audio_settings.adjust(
+                    matches!(key, Keycode::Minus | Keycode::Equals),
+                    if matches!(key, Keycode::Minus | Keycode::Comma) {
+                        -5
+                    } else {
+                        5
+                    },
+                );
+                self.audio_cmd(AudioCommand::Settings(self.audio_settings));
+                self.audio_notice = format!(
+                    "MUSIC {}%  SFX {}%",
+                    self.audio_settings.music, self.audio_settings.effects
+                );
+                self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
+            }
             Keycode::F2 => self.debug = !self.debug,
             Keycode::F3 => {
                 if let (Some(a), Some(s)) = (&self.assets, &mut self.state) {
@@ -364,6 +431,18 @@ impl<'a> Workbench<'a> {
                 for w in &info.warnings {
                     log.info(format!("Battle stage: {w}"));
                 }
+                for warning in &assets.audio.warnings {
+                    log.info(format!("Battle audio: {warning}"));
+                }
+                if self.audio_available {
+                    self.audio = Some(BattleAudio::start(
+                        assets.audio.clone(),
+                        self.audio_settings,
+                        self.paused,
+                    ));
+                } else {
+                    log.info("Battle audio subsystem unavailable");
+                }
                 self.state = Some(BattleState::new(&assets.stage, assets.layout));
                 self.assets = Some(assets);
                 self.info = Some(info);
@@ -391,6 +470,9 @@ impl<'a> Workbench<'a> {
             return;
         };
         if std::mem::take(&mut self.reset) {
+            if let Some(audio) = &mut self.audio {
+                audio.send(AudioCommand::Reset);
+            }
             *s = BattleState::new(&a.stage, a.layout);
             self.clock = FixedClock::default();
             self.step = false;
@@ -518,6 +600,14 @@ impl<'a> Workbench<'a> {
     }
     pub fn draw(&mut self, canvas: &mut WindowCanvas, log: &mut Logger) -> Result<(), String> {
         self.poll(log);
+        if let Some(audio) = &mut self.audio {
+            let old = audio.status.clone();
+            audio.poll(log);
+            if audio.status != old {
+                self.audio_notice = audio.status.clone();
+                self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
+            }
+        }
         self.advance();
         canvas.set_draw_color(Color::RGB(5, 8, 12));
         canvas.clear();
@@ -602,6 +692,35 @@ impl<'a> Workbench<'a> {
                 )?;
             }
         }
+        if self.debug || self.audio_notice_until.is_some_and(|t| Instant::now() < t) {
+            let state = if let Some(a) = &self.audio {
+                a.status.as_str()
+            } else {
+                "No audio device"
+            };
+            let notice = if self.audio_notice_until.is_some_and(|t| Instant::now() < t)
+                && !self.audio_notice.is_empty()
+            {
+                &self.audio_notice
+            } else {
+                state
+            };
+            // Short debug aid above the existing timing readout.
+            canvas.set_draw_color(Color::RGB(17, 23, 32));
+            canvas
+                .fill_rect(FRect::new(0., 393., 640., 19.))
+                .map_err(|e| e.to_string())?;
+            label(
+                canvas,
+                12.,
+                398.,
+                &format!(
+                    "M{}% S{}% | {}",
+                    self.audio_settings.music, self.audio_settings.effects, notice
+                ),
+                76,
+            )?;
+        }
         if let Some(e) = &self.error {
             label(canvas, 20., 200., "Unable to prepare battle scene", 74)?;
             for (i, line) in e
@@ -634,7 +753,11 @@ impl<'a> Workbench<'a> {
             canvas,
             12.,
             466.,
-            "SPACE PAUSE  N STEP  R RESET  F2 INFO  F4 CPU  F11 SCREEN",
+            if self.debug {
+                "F5/6 SND  F7 STOP  -/= BGM  ,/. SFX  F2 INFO"
+            } else {
+                "SPACE PAUSE N STEP R RESET F2 INFO F4 CPU F11 SCREEN"
+            },
             65,
         )?;
         canvas.set_draw_color(Color::RGB(32, 76, 75));
@@ -784,6 +907,7 @@ mod tests {
             &creator,
             Arc::new(ArchiveCache::default()),
             None,
+            false,
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -858,6 +982,7 @@ mod tests {
             &creator,
             Arc::new(ArchiveCache::default()),
             None,
+            false,
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -881,6 +1006,7 @@ mod tests {
             &creator,
             Arc::new(ArchiveCache::default()),
             None,
+            false,
         )
         .unwrap();
         drop(cancelled);

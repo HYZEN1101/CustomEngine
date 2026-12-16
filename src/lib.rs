@@ -1,4 +1,5 @@
 //! Platform-independent foundation for the original engine.
+pub mod audio;
 pub mod battle;
 pub mod catalog;
 pub mod cli;

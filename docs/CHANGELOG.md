@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 — Phase 3C: streaming battle audio
+- Stage music, sample loop points, independent music/effects levels, pause/resume/reset and safe missing-file handling.
+- Indexed SND banks, separate cancellable cue loader, shared 24 MiB decoded clip cache, typed 32-channel mixer and audition controls.
+- Pinned pure-Rust Symphonia decoders and static SDL device conversion. No external audio DLLs or gameplay sound-controller execution.
+
 ## 0.3.1 — Phase 3B: native texture renderer and camera
 - Native SDL geometry and source-resolution texture cache; normal/add/AS/sub blends, clipping, tiling, parallax, mirror palette keys and CPU fallback (F4).
 - Automatic horizontal tracking, screen/player limits, stage-authored zoom, F3 manual camera with safe downward pan, separate workbench viewport and precise battle frame pacing.

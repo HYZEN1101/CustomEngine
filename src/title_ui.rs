@@ -569,7 +569,13 @@ fn title(
                     if let Some(index) = menu.stage {
                         let (archives, cached) = previews.battle_resources(index);
                         match crate::battle_ui::Workbench::start(
-                            root, catalog, &menu, &creator, archives, cached,
+                            root,
+                            catalog,
+                            &menu,
+                            &creator,
+                            archives,
+                            cached,
+                            audio.is_some(),
                         ) {
                             Ok(workbench) => battle = Some(workbench),
                             Err(e) => {
@@ -607,6 +613,7 @@ fn title(
             }
             workbench.input(input);
             workbench.draw(&mut canvas, log)?;
+            menu.audio = workbench.audio_settings();
         } else {
             let (r, g, b) = scene.background;
             canvas.set_draw_color(Color::RGB(r, g, b));
@@ -653,8 +660,12 @@ fn key_action(menu: &mut Menu, catalog: &Catalog, key: Keycode) -> Outcome {
         Keycode::Return | Keycode::KpEnter | Keycode::Space => menu.confirm(catalog),
         Keycode::Up => menu.move_by(catalog, if roster { -(COLUMNS as isize) } else { -1 }),
         Keycode::Down => menu.move_by(catalog, if roster { COLUMNS as isize } else { 1 }),
-        Keycode::Left => menu.move_by(catalog, -1),
-        Keycode::Right => menu.move_by(catalog, 1),
+        Keycode::Left => menu
+            .option_adjust(-5)
+            .unwrap_or_else(|| menu.move_by(catalog, -1)),
+        Keycode::Right => menu
+            .option_adjust(5)
+            .unwrap_or_else(|| menu.move_by(catalog, 1)),
         Keycode::PageUp => menu.move_by(
             catalog,
             if roster {
@@ -711,9 +722,20 @@ fn click(menu: &mut Menu, catalog: &Catalog, x: i32, y: i32) -> Outcome {
                 page * STAGE_ROWS + ((y - STAGE_Y) / STAGE_H) as usize,
             )
         }
-        Screen::Options if (20..620).contains(&x) && (112..208).contains(&y) => {
-            menu.select(catalog, ((y - 112) / 48) as usize);
-            menu.confirm(catalog)
+        Screen::Options if (20..620).contains(&x) && (112..304).contains(&y) => {
+            let index = ((y - 112) / 48) as usize;
+            menu.select(catalog, index);
+            if index >= 2 {
+                // Left/right ends of a numeric row adjust the setting.
+                if x >= 450 {
+                    menu.option_adjust(if x < 535 { -5 } else { 5 })
+                        .unwrap_or(Outcome::None)
+                } else {
+                    Outcome::Move
+                }
+            } else {
+                menu.confirm(catalog)
+            }
         }
         _ => Outcome::None,
     }
@@ -1221,11 +1243,25 @@ fn draw_interface(
             )?;
         }
         Screen::Options => {
-            rect(canvas, panel(), 14., 100., 612., 162.)?;
-            for (i, (name, enabled)) in
-                [("MENU SOUNDS", menu.cues), ("MENU ANIMATION", menu.animate)]
-                    .into_iter()
-                    .enumerate()
+            rect(canvas, panel(), 14., 100., 612., 255.)?;
+            for (i, (name, value)) in [
+                (
+                    "MENU SOUNDS",
+                    if menu.cues { "ON".into() } else { "OFF".into() },
+                ),
+                (
+                    "MENU ANIMATION",
+                    if menu.animate {
+                        "ON".into()
+                    } else {
+                        "OFF".into()
+                    },
+                ),
+                ("BATTLE MUSIC", format!("-  {}%  +", menu.audio.music)),
+                ("BATTLE SFX", format!("-  {}%  +", menu.audio.effects)),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let y = 112. + i as f32 * 48.;
                 rect(
@@ -1243,22 +1279,22 @@ fn draw_interface(
                 heading(canvas, 30., y + 12., ink(), name, 2.)?;
                 heading(
                     canvas,
-                    550.,
+                    if i >= 2 { 450. } else { 550. },
                     y + 12.,
                     accent(),
-                    if enabled { "ON" } else { "OFF" },
+                    &value,
                     2.,
                 )?;
             }
             text(
                 canvas,
                 24.,
-                222.,
+                314.,
                 muted(),
                 if audio_available {
-                    "Changes apply to the current session."
+                    "Left/right adjusts battle volume; Enter mutes/restores."
                 } else {
-                    "No menu audio device or decodable cues found."
+                    "Menu cues unavailable; battle audio tested on launch."
                 },
                 74,
             )?;

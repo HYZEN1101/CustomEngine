@@ -1,6 +1,6 @@
 [package]
 name = "custom-engine"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.93"
 publish = false
@@ -16,6 +16,7 @@ desktop = ["dep:sdl3"]
 linux-console = ["desktop", "sdl3/build-from-source-unix-console"]
 
 [dependencies]
+symphonia = { version = "=0.5.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "pcm", "adpcm", "flac"] }
 sdl3 = { version = "=0.17.3", optional = true, default-features = false, features = ["build-from-source", "static-link"] }
 
 [target.'cfg(windows)'.dependencies]

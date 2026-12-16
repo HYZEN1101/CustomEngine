@@ -1,5 +1,5 @@
 //! Original match-setup navigation. It selects manifests, never runs character scripts.
-use crate::catalog::Catalog;
+use crate::{audio::AudioSettings, catalog::Catalog};
 
 pub const COLUMNS: usize = 12;
 pub const ROSTER_ROWS: usize = 8;
@@ -36,6 +36,7 @@ pub struct Menu {
     pub status: String,
     pub cues: bool,
     pub animate: bool,
+    pub audio: AudioSettings,
 }
 
 impl Default for Menu {
@@ -50,6 +51,7 @@ impl Default for Menu {
             status: String::new(),
             cues: true,
             animate: true,
+            audio: AudioSettings::default(),
         }
     }
 }
@@ -65,7 +67,7 @@ impl Menu {
                 .min(16_384),
             Screen::Stage => catalog.stages.len(),
             Screen::Review => 1,
-            Screen::Options => 2,
+            Screen::Options => 4,
         }
     }
 
@@ -155,17 +157,24 @@ impl Menu {
                 self.status = "Select two installed fighters and an arena.".into();
                 return Outcome::None;
             }
-            Screen::Options => {
-                if self.cursor == 0 {
-                    self.cues = !self.cues;
-                } else {
-                    self.animate = !self.animate;
-                }
-            }
+            Screen::Options => match self.cursor {
+                0 => self.cues = !self.cues,
+                1 => self.animate = !self.animate,
+                2 => self.audio.music = if self.audio.music == 0 { 65 } else { 0 },
+                _ => self.audio.effects = if self.audio.effects == 0 { 80 } else { 0 },
+            },
         }
         Outcome::Confirm
     }
 
+    pub fn option_adjust(&mut self, delta: i16) -> Option<Outcome> {
+        if self.screen == Screen::Options && self.cursor >= 2 {
+            self.audio.adjust(self.cursor == 2, delta);
+            Some(Outcome::Move)
+        } else {
+            None
+        }
+    }
     pub fn back(&mut self) -> Outcome {
         match self.screen {
             Screen::Home => return Outcome::Exit,

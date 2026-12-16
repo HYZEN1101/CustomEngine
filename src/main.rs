@@ -9,6 +9,8 @@ use custom_engine::{
 use std::process::ExitCode;
 
 #[cfg(feature = "desktop")]
+mod battle_audio;
+#[cfg(feature = "desktop")]
 mod battle_gpu;
 #[cfg(feature = "desktop")]
 mod battle_ui;

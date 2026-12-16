@@ -1,5 +1,5 @@
-# Custom Engine — Phase 2C
-Version 0.3.1. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 3C
+Version 0.3.2. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -446,3 +446,32 @@ Battle frame pacing uses SDL's precise delay; F2 and latest.log report draw
 rate, dropped simulation ticks and CPU submission time, not measured GPU
 execution time. Real Windows hardware and large-stage frame rates still need
 testing. See docs/PHASE3B-TESTS.md.
+
+
+## Phase 3C — Battle audio (v0.3.2)
+
+The workbench now streams the selected stage's [Music] bgmusic (MP3, OGG
+Vorbis, WAV/PCM/ADPCM, FLAC; mono or stereo), including stage volume and
+loop settings. It resolves paths within the installation only, including
+safe relative paths such as ../sound/music.mp3. Missing/unsupported files
+are logged without stopping the visual scene. Audio uses the native device
+via SDL's conversion stream; the mixer runs at 48 kHz stereo on a dedicated
+worker with a 60 ms input queue limit. The separate SND loader reads only
+headers until a cue is requested. A 24 MiB/256-entry decoded clip cache
+shares mirror-match data and pins live samples; up to 16 channels per side,
+30 seconds per clip. Music is packet-decoded rather than loaded as a whole.
+The SND loader and mixer are torn down on leaving the workbench.
+
+During the visual workbench: F5/F6 audition the next actual cue in each
+fighter's SND bank; F7 stops both sides' channels; -/= adjusts battle music,
+comma/period adjusts battle effects. F2 shows current audio status. Space
+pauses/resumes audio and visual ticks; R resets cues and restarts BGM.
+Options provides independent session-only battle music/effects volume;
+menu cues are unchanged. Music and sound volumes are not persisted yet.
+
+This is audio infrastructure, not execution of CNS PlaySnd, StopSnd,
+hit triggers, common sounds, or character AI. Stage DEF music only;
+select.def music overrides and menu BGM remain future work. Compressed loop
+seek accuracy depends on codec; driver and hardware output latency vary.
+Symphonia is a statically linked Rust dependency; no codec DLLs needed.
+See docs/PHASE3C-TESTS.md and --licenses.
