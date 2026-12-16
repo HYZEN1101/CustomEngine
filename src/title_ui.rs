@@ -625,7 +625,15 @@ fn title(
             break;
         }
         if let Some(delay) = FRAME_INTERVAL.checked_sub(frame_start.elapsed()) {
-            thread::sleep(delay);
+            if battle.is_some() {
+                // SDL's precise timer avoids Windows sleep overshoot while
+                // gameplay is active. The fixed simulation clock remains exact.
+                unsafe {
+                    sdl3::sys::timer::SDL_DelayPrecise(delay.as_nanos() as u64);
+                }
+            } else {
+                thread::sleep(delay);
+            }
         }
     }
     drop(battle);

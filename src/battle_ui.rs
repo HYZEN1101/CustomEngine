@@ -1,6 +1,6 @@
-//! Same-window battle rendering workbench: loading and compositing are
-//! isolated to one cancellable worker. SDL textures live only on the UI thread.
-use crate::preview_ui::sprite_bitmap;
+//! Same-window workbench. Decode on a cancellable loader; simulation and native
+//! SDL texture rendering run on the same UI thread and fixed clock.
+use crate::{battle_gpu::NativeRenderer, preview_ui::sprite_bitmap};
 use custom_engine::{
     battle::{BattleLayout, BattleState, FighterAsset, FighterGeometry, Stance, VisualInput},
     catalog::{Catalog, Def, resolve},
@@ -9,7 +9,6 @@ use custom_engine::{
     menu::Menu,
     palette::load_bank,
     preview_data::{self, Kind},
-    preview_disk::Pixels,
     sprite_file::{ArchiveCache, Id},
     stage_scene::{BattleSurface, StageDefinition, StageScene, project_origin},
 };
@@ -22,14 +21,13 @@ use sdl3::{
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
 struct Request {
     root: PathBuf,
@@ -168,14 +166,6 @@ fn load(
         layout,
     })
 }
-#[derive(Default)]
-struct Controls {
-    cancel: AtomicBool,
-    paused: AtomicBool,
-    step: AtomicBool,
-    reset: AtomicBool,
-    input: Mutex<VisualInput>,
-}
 struct Info {
     names: [String; 2],
     palettes: [Option<u16>; 2],
@@ -183,16 +173,8 @@ struct Info {
     warnings: Vec<String>,
     details: String,
 }
-struct FramePacket {
-    pixels: Pixels,
-    origins: [(f32, f32); 2], // normalized relative to stage viewport
-    tick: u64,
-    dropped: u64,
-    render_ms: f64,
-}
 enum WorkerMessage {
-    Ready(Info),
-    Frame(FramePacket),
+    Ready(Assets, Info),
     Error(String),
 }
 
@@ -200,10 +182,10 @@ fn run_worker(
     request: Request,
     archives: Arc<ArchiveCache>,
     cached: Option<Arc<StageScene>>,
-    controls: Arc<Controls>,
+    cancelled: Arc<AtomicBool>,
     send: SyncSender<WorkerMessage>,
 ) {
-    let cancel = || controls.cancel.load(Ordering::Acquire);
+    let cancel = || cancelled.load(Ordering::Acquire);
     let start = Instant::now();
     let assets = match load(request, &archives, cached, &cancel) {
         Ok(a) => a,
@@ -240,99 +222,33 @@ fn run_worker(
             start.elapsed().as_secs_f64() * 1000.
         ),
     };
-    if cancel() || send.send(WorkerMessage::Ready(info)).is_err() {
-        return;
-    }
-    let mut state = BattleState::new(stage, assets.layout);
-    let mut surface = BattleSurface::new(stage);
-    let mut clock = FixedClock::default();
-    let mut last = Instant::now();
-    let mut first = true;
-    loop {
-        if cancel() {
-            return;
-        }
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(last);
-        last = now;
-        let reset = controls.reset.swap(false, Ordering::AcqRel);
-        let paused = controls.paused.load(Ordering::Acquire);
-        let step = controls.step.swap(false, Ordering::AcqRel);
-        let ticks = if reset {
-            state = BattleState::new(stage, assets.layout);
-            clock = FixedClock::default();
-            0
-        } else if paused {
-            clock.reset_fraction();
-            u32::from(step)
-        } else {
-            clock.advance(elapsed)
-        };
-        if ticks > 0 || reset || first {
-            let input = *controls.input.lock().unwrap();
-            state.advance(stage, assets.layout, input, ticks);
-            let local = stage.localcoord();
-            let actors: Vec<_> = assets
-                .fighters
-                .iter()
-                .enumerate()
-                .filter_map(|(i, f)| {
-                    f.pose(
-                        state.tick,
-                        local.0,
-                        state.positions[i],
-                        state.facing[i],
-                        assets.palettes[i],
-                    )
-                })
-                .collect();
-            let render_start = Instant::now();
-            let pixels = match surface.render(&state.stage, state.camera, &actors) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = send.send(WorkerMessage::Error(e));
-                    return;
-                }
-            };
-            let origins = std::array::from_fn(|i| {
-                let (x, y) =
-                    project_origin(local, stage.ground(), state.camera, state.positions[i]);
-                (x / local.0, y / local.1)
-            });
-            let packet = FramePacket {
-                pixels,
-                origins,
-                tick: state.tick,
-                dropped: clock.dropped_ticks,
-                render_ms: render_start.elapsed().as_secs_f64() * 1000.,
-            };
-            match send.try_send(WorkerMessage::Frame(packet)) {
-                Ok(()) => first = false,
-                Err(TrySendError::Full(_)) => {
-                    if reset || paused {
-                        first = true;
-                    }
-                }
-                Err(TrySendError::Disconnected(_)) => return,
-            }
-        }
-        if let Some(delay) = FRAME_INTERVAL.checked_sub(now.elapsed()) {
-            thread::sleep(delay);
-        }
+    if !cancel() {
+        let _ = send.send(WorkerMessage::Ready(assets, info));
     }
 }
 
 pub struct Workbench<'a> {
     creator: &'a TextureCreator<WindowContext>,
     receive: Option<Receiver<WorkerMessage>>,
-    controls: Arc<Controls>,
+    cancelled: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    assets: Option<Assets>,
+    state: Option<BattleState>,
+    renderer: NativeRenderer<'a>,
+    cpu: bool,
+    surface: Option<BattleSurface<Arc<StageScene>>>,
     texture: Option<Texture<'a>>,
     size: (u32, u32),
     info: Option<Info>,
     error: Option<String>,
     debug: bool,
-    origins: [(f32, f32); 2],
+    paused: bool,
+    step: bool,
+    reset: bool,
+    dirty: bool,
+    input: VisualInput,
+    clock: FixedClock,
+    last_frame: Instant,
     tick: u64,
     dropped: u64,
     metrics_since: Instant,
@@ -340,10 +256,11 @@ pub struct Workbench<'a> {
     render_ms: f64,
     measured_fps: f64,
     measured_ms: f64,
+    backend: String,
 }
 impl Drop for Workbench<'_> {
     fn drop(&mut self) {
-        self.controls.cancel.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
         drop(self.receive.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -360,22 +277,32 @@ impl<'a> Workbench<'a> {
         cached: Option<Arc<StageScene>>,
     ) -> Result<Self, String> {
         let request = Request::from_menu(root, catalog, menu)?;
-        let controls = Arc::new(Controls::default());
-        let worker_controls = Arc::clone(&controls);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let token = Arc::clone(&cancelled);
         let (send, receive) = mpsc::sync_channel(1);
-        let worker =
-            thread::spawn(move || run_worker(request, archives, cached, worker_controls, send));
+        let worker = thread::spawn(move || run_worker(request, archives, cached, token, send));
         Ok(Self {
             creator,
             receive: Some(receive),
-            controls,
+            cancelled,
             worker: Some(worker),
+            assets: None,
+            state: None,
+            renderer: NativeRenderer::new(creator),
+            cpu: false,
+            surface: None,
             texture: None,
             size: (0, 0),
             info: None,
             error: None,
             debug: false,
-            origins: [(0., 0.); 2],
+            paused: false,
+            step: false,
+            reset: false,
+            dirty: true,
+            input: VisualInput::default(),
+            clock: FixedClock::default(),
+            last_frame: Instant::now(),
             tick: 0,
             dropped: 0,
             metrics_since: Instant::now(),
@@ -383,40 +310,165 @@ impl<'a> Workbench<'a> {
             render_ms: 0.,
             measured_fps: 0.,
             measured_ms: 0.,
+            backend: String::new(),
         })
     }
-    pub fn input(&self, input: VisualInput) {
-        *self.controls.input.lock().unwrap() = input;
+    pub fn input(&mut self, input: VisualInput) {
+        self.input = input;
     }
     pub fn key(&mut self, key: Keycode) {
         match key {
             Keycode::Space => {
-                self.controls.paused.fetch_xor(true, Ordering::AcqRel);
+                self.paused = !self.paused;
+                self.clock.reset_fraction();
+                self.last_frame = Instant::now();
             }
             Keycode::N => {
-                self.controls.paused.store(true, Ordering::Release);
-                self.controls.step.store(true, Ordering::Release);
+                self.paused = true;
+                self.step = true;
             }
-            Keycode::R => {
-                self.controls.reset.store(true, Ordering::Release);
-            }
+            Keycode::R => self.reset = true,
             Keycode::F2 => self.debug = !self.debug,
+            Keycode::F3 => {
+                if let (Some(a), Some(s)) = (&self.assets, &mut self.state) {
+                    s.manual_camera = !s.manual_camera;
+                    if !s.manual_camera {
+                        s.constrain_and_follow(a.layout);
+                    }
+                    self.dirty = true;
+                }
+            }
+            Keycode::F4 => {
+                self.cpu = !self.cpu;
+                self.dirty = true;
+                if self.cpu {
+                    self.renderer.clear();
+                } else {
+                    self.texture = None;
+                    self.surface = None;
+                }
+            }
+            Keycode::PageUp | Keycode::PageDown => {
+                if let (Some(a), Some(s)) = (&self.assets, &mut self.state) {
+                    s.zoom_by(a.layout, if key == Keycode::PageUp { 0.05 } else { -0.05 });
+                    self.dirty = true;
+                }
+            }
             _ => {}
         }
     }
-    fn poll(&mut self, log: &mut Logger) -> Result<(), String> {
+    fn poll(&mut self, log: &mut Logger) {
         match self.receive.as_ref().map(Receiver::try_recv) {
-            Some(Ok(WorkerMessage::Ready(info))) => {
+            Some(Ok(WorkerMessage::Ready(assets, info))) => {
                 log.info(&info.details);
                 for w in &info.warnings {
                     log.info(format!("Battle stage: {w}"));
                 }
+                self.state = Some(BattleState::new(&assets.stage, assets.layout));
+                self.assets = Some(assets);
                 self.info = Some(info);
-                self.metrics_since = Instant::now();
+                self.last_frame = Instant::now();
+                self.metrics_since = self.last_frame;
+                self.receive = None;
             }
-            Some(Ok(WorkerMessage::Frame(packet))) => {
-                let size = (packet.pixels.width, packet.pixels.height);
-                if self.texture.is_none() || size != self.size {
+            Some(Ok(WorkerMessage::Error(e))) => {
+                log.info(format!("Battle workbench: {e}"));
+                self.error = Some(e);
+                self.receive = None;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.error = Some("Battle loading worker stopped unexpectedly".into());
+                self.receive = None;
+            }
+            _ => {}
+        }
+    }
+    fn advance(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_frame);
+        self.last_frame = now;
+        let (Some(a), Some(s)) = (&self.assets, &mut self.state) else {
+            return;
+        };
+        if std::mem::take(&mut self.reset) {
+            *s = BattleState::new(&a.stage, a.layout);
+            self.clock = FixedClock::default();
+            self.step = false;
+            self.dirty = true;
+        } else {
+            let step = std::mem::take(&mut self.step);
+            let ticks = if self.paused {
+                self.clock.reset_fraction();
+                u32::from(step)
+            } else {
+                self.clock.advance(elapsed)
+            };
+            if ticks > 0 {
+                s.advance(&a.stage, a.layout, self.input, ticks);
+                self.dirty = true;
+            }
+        }
+        self.tick = s.tick;
+        self.dropped = self.clock.dropped_ticks;
+    }
+    fn scene(&mut self, canvas: &mut WindowCanvas, log: &mut Logger) -> Result<(), String> {
+        let (Some(a), Some(s)) = (&self.assets, &self.state) else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let local = a.stage.localcoord();
+        // Reserve space for the workbench controls instead of painting them
+        // over fighters' feet. The game view can use the full window later.
+        let scale = (640. / local.0).min(408. / local.1);
+        let (w, h) = (local.0 * scale, local.1 * scale);
+        let (x, y) = ((640. - w) * 0.5, 38. + (408. - h) * 0.5);
+        let viewport = FRect::new(x, y, w, h);
+        let actors: Vec<_> = a
+            .fighters
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                f.pose(s.tick, local.0, s.positions[i], s.facing[i], a.palettes[i])
+            })
+            .collect();
+        if self.backend.is_empty() {
+            // SAFETY: Canvas owns a live renderer on this thread. SDL owns
+            // the name pointer; copy immediately.
+            let ptr = unsafe { sdl3::sys::render::SDL_GetRendererName(canvas.raw()) };
+            self.backend = if ptr.is_null() {
+                "unknown".into()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            log.info(format!("Battle native renderer: {}", self.backend));
+        }
+        if !self.cpu {
+            let result = a
+                .stage
+                .native_draws(&s.stage, s.camera, &actors)
+                .and_then(|draws| {
+                    self.renderer
+                        .render(canvas, viewport, local, a.stage.background(), &draws)
+                });
+            if let Err(e) = result {
+                log.info(format!("Native renderer fallback: {e}"));
+                self.cpu = true;
+                self.dirty = true;
+                self.renderer.clear();
+                canvas.set_draw_color(Color::RGB(5, 8, 12));
+                canvas.clear();
+            }
+        }
+        if self.cpu {
+            if self.dirty || self.texture.is_none() {
+                let surface = self
+                    .surface
+                    .get_or_insert_with(|| BattleSurface::new(Arc::clone(&a.stage)));
+                let pixels = surface.render(&s.stage, s.camera, &actors)?;
+                let size = (pixels.width, pixels.height);
+                if self.texture.is_none() || self.size != size {
                     let mut texture = self
                         .creator
                         .create_texture_streaming(PixelFormat::RGBA32, size.0, size.1)
@@ -428,59 +480,51 @@ impl<'a> Workbench<'a> {
                 self.texture
                     .as_mut()
                     .unwrap()
-                    .update(None, &packet.pixels.rgba, size.0 as usize * 4)
+                    .update(None, &pixels.rgba, size.0 as usize * 4)
                     .map_err(|e| e.to_string())?;
-                self.origins = packet.origins;
-                self.tick = packet.tick;
-                self.dropped = packet.dropped;
-                self.frames += 1;
-                self.render_ms += packet.render_ms;
             }
-            Some(Ok(WorkerMessage::Error(e))) => {
-                log.info(format!("Battle workbench: {e}"));
-                self.error = Some(e);
-            }
-            Some(Err(TryRecvError::Disconnected)) if self.error.is_none() => {
-                self.error = Some("Battle worker stopped unexpectedly".into());
-            }
-            _ => {}
+            canvas
+                .copy(self.texture.as_ref().unwrap(), None, viewport)
+                .map_err(|e| e.to_string())?;
         }
+        self.dirty = false;
+        self.frames += 1;
+        self.render_ms += start.elapsed().as_secs_f64() * 1000.;
         if self.metrics_since.elapsed() >= Duration::from_secs(2) {
-            if self.frames > 0 {
-                self.measured_fps = self.frames as f64 / self.metrics_since.elapsed().as_secs_f64();
-                self.measured_ms = self.render_ms / self.frames as f64;
-                log.info(format!("Battle workbench: {:.1} presented frames/s, mean compositor {:.2} ms, tick {}, dropped {}", self.measured_fps,self.measured_ms,self.tick,self.dropped));
-            }
+            self.measured_fps = self.frames as f64 / self.metrics_since.elapsed().as_secs_f64();
+            self.measured_ms = self.render_ms / self.frames as f64;
+            let (entries, bytes, uploads, evictions) = self.renderer.stats();
+            log.info(format!("Battle workbench: {:.1} draws/s, mean submission {:.2} ms, tick {}, dropped {}, mode {}, {} textures {:.2} MiB, uploads {}, evictions {}",self.measured_fps,self.measured_ms,self.tick,self.dropped,if self.cpu {"CPU"} else {&self.backend},entries,bytes as f64/1048576.,uploads,evictions));
             self.frames = 0;
             self.render_ms = 0.;
             self.metrics_since = Instant::now();
         }
+        if self.debug {
+            canvas.set_draw_color(Color::RGB(255, 224, 70));
+            for pos in s.positions {
+                let (ox, oy) = project_origin(local, a.stage.ground(), s.camera, pos);
+                if (0. ..=local.0).contains(&ox) && (0. ..=local.1).contains(&oy) {
+                    let (px, py) = (x + ox / local.0 * w, y + oy / local.1 * h);
+                    canvas
+                        .fill_rect(FRect::new(px - 8., py, 16., 1.))
+                        .map_err(|e| e.to_string())?;
+                    canvas
+                        .fill_rect(FRect::new(px, py - 8., 1., 16.))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
         Ok(())
     }
     pub fn draw(&mut self, canvas: &mut WindowCanvas, log: &mut Logger) -> Result<(), String> {
-        self.poll(log)?;
+        self.poll(log);
+        self.advance();
         canvas.set_draw_color(Color::RGB(5, 8, 12));
         canvas.clear();
-        if let Some(texture) = &self.texture {
-            let scale = (640. / self.size.0 as f32).min(480. / self.size.1 as f32);
-            let (w, h) = (self.size.0 as f32 * scale, self.size.1 as f32 * scale);
-            let (x, y) = ((640. - w) * 0.5, (480. - h) * 0.5);
-            canvas
-                .copy(texture, None, FRect::new(x, y, w, h))
-                .map_err(|e| e.to_string())?;
-            if self.debug {
-                canvas.set_draw_color(Color::RGB(255, 224, 70));
-                for (ox, oy) in self.origins {
-                    if (0. ..=1.).contains(&ox) && (0. ..=1.).contains(&oy) {
-                        let (px, py) = (x + ox * w, y + oy * h);
-                        canvas
-                            .fill_rect(FRect::new(px - 10., py, 20., 1.))
-                            .map_err(|e| e.to_string())?;
-                        canvas
-                            .fill_rect(FRect::new(px, py - 10., 1., 20.))
-                            .map_err(|e| e.to_string())?;
-                    }
-                }
+        if self.error.is_none() {
+            if let Err(e) = self.scene(canvas, log) {
+                log.info(format!("Battle renderer: {e}"));
+                self.error = Some(e);
             }
         }
         canvas.set_draw_color(Color::RGB(17, 23, 32));
@@ -490,16 +534,27 @@ impl<'a> Workbench<'a> {
         canvas
             .fill_rect(FRect::new(0., 446., 640., 34.))
             .map_err(|e| e.to_string())?;
-        let paused = self.controls.paused.load(Ordering::Acquire);
+        let paused = self.paused;
         label(
             canvas,
             12.,
             8.,
-            if paused {
-                "BATTLE RENDERER - PAUSED"
-            } else {
-                "BATTLE RENDERER - VISUAL TEST"
-            },
+            &format!(
+                "BATTLE {} | {} | {}",
+                if paused { "PAUSED" } else { "VISUAL TEST" },
+                if self.cpu {
+                    "CPU REFERENCE"
+                } else if self.backend.is_empty() {
+                    "NATIVE"
+                } else {
+                    &self.backend
+                },
+                if self.state.as_ref().is_some_and(|s| s.manual_camera) {
+                    "MANUAL CAMERA"
+                } else {
+                    "AUTO CAMERA"
+                }
+            ),
             75,
         )?;
         if let Some(info) = &self.info {
@@ -524,8 +579,12 @@ impl<'a> Workbench<'a> {
                     12.,
                     416.,
                     &format!(
-                        "TICK {} | {:.1} FPS | {:.2} MS | DROPPED {}",
-                        self.tick, self.measured_fps, self.measured_ms, self.dropped
+                        "TICK {} | {:.1} FPS | {:.2} MS | DROP {} | Z {:.2}",
+                        self.tick,
+                        self.measured_fps,
+                        self.measured_ms,
+                        self.dropped,
+                        self.state.as_ref().map_or(1., |s| s.camera.zoom)
                     ),
                     75,
                 )?;
@@ -555,7 +614,7 @@ impl<'a> Workbench<'a> {
                 let line: String = line.iter().collect();
                 label(canvas, 20., 220. + i as f32 * 12., &line, 74)?;
             }
-        } else if self.texture.is_none() {
+        } else if self.assets.is_none() {
             label(
                 canvas,
                 20.,
@@ -568,14 +627,14 @@ impl<'a> Workbench<'a> {
             canvas,
             12.,
             451.,
-            "A/D P1  LEFT/RIGHT P2  J/L I/K CAMERA  SPACE PAUSE  N STEP",
+            "A/D P1  ARROWS P2  F3 CAMERA  J/L I/K PAN  PGUP/DN ZOOM",
             66,
         )?;
         label(
             canvas,
             12.,
             466.,
-            "R RESET   F2 AXES/TIMING   F11 SCREEN   ESC RETURN",
+            "SPACE PAUSE  N STEP  R RESET  F2 INFO  F4 CPU  F11 SCREEN",
             65,
         )?;
         canvas.set_draw_color(Color::RGB(32, 76, 75));
@@ -664,7 +723,7 @@ mod tests {
             act[762..765].copy_from_slice(&[200, 20, 30]);
             std::fs::write(root.join("chars/alt.act"), act).unwrap();
             std::fs::write(root.join("chars/test.def"),"[Info]\nname=Original\n[Files]\nsprite=test.sff\nanim=test.air\npal2=alt.act\n[CustomEngine Preview]\naction=-1").unwrap();
-            std::fs::write(root.join("stages/test.def"),"[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[BGDef]\nspr=test.sff\n[BG tile]\nspriteno=0,0\ntile=1,1").unwrap();
+            std::fs::write(root.join("stages/test.def"),"[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[BGDef]\nspr=test.sff\n[BG tile]\nspriteno=0,0\ntile=1,1\nscalestart=16,16").unwrap();
             Self(root)
         }
         fn catalog(&self) -> Catalog {
@@ -728,7 +787,7 @@ mod tests {
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while b.texture.is_none() || b.tick < 2 {
+        while b.assets.is_none() || b.tick < 2 {
             assert!(
                 Instant::now() < deadline,
                 "workbench startup timed out: {:?}",
@@ -739,6 +798,27 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(b.info.as_ref().unwrap().palettes, [Some(1), Some(2)]);
+        assert!(
+            !b.cpu,
+            "native renderer unexpectedly fell back: {:?}",
+            b.error
+        );
+        assert!(b.error.is_none());
+        assert!(b.renderer.stats().0 >= 3);
+        let uploads = b.renderer.stats().2;
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert_eq!(b.renderer.stats().2, uploads);
+        b.key(Keycode::F4);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert!(b.cpu && b.texture.is_some());
+        assert_eq!(b.renderer.stats().1, 0);
+        b.key(Keycode::F4);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert!(!b.cpu && b.texture.is_none());
+        b.key(Keycode::F3);
+        assert!(b.state.as_ref().unwrap().manual_camera);
+        b.key(Keycode::F3);
+        assert!(!b.state.as_ref().unwrap().manual_camera);
         b.key(Keycode::Space); // pause and flush the final in-flight frame
         for _ in 0..20 {
             b.draw(&mut canvas, &mut log).unwrap();
@@ -768,6 +848,32 @@ mod tests {
         assert!(canvas.present());
         assert!(b.debug);
         drop(b); // cancel worker and release SDL texture before creator
+        // Force a bounded geometry failure using a deliberately tiny tile.
+        // The same fixture must still draw through the reference path.
+        std::fs::write(f.0.join("stages/test.def"),"[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[BGDef]\nspr=test.sff\n[BG tile]\nspriteno=0,0\ntile=1,1").unwrap();
+        let mut fallback = Workbench::start(
+            &f.0,
+            &catalog,
+            &menu,
+            &creator,
+            Arc::new(ArchiveCache::default()),
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fallback.texture.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "fallback timed out {:?}",
+                fallback.error
+            );
+            fallback.draw(&mut canvas, &mut log).unwrap();
+            assert!(canvas.present());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fallback.cpu && fallback.error.is_none());
+        assert_eq!(fallback.renderer.stats().1, 0);
+        drop(fallback);
         let cancelled = Workbench::start(
             &f.0,
             &catalog,
@@ -802,7 +908,7 @@ mod tests {
         )
         .unwrap();
         let mut state = BattleState::new(&assets.stage, assets.layout);
-        let mut surface = BattleSurface::new(&assets.stage);
+        let mut surface = BattleSurface::new(assets.stage.as_ref());
         let mut count = 0;
         let start = Instant::now();
         for _ in 0..120 {
@@ -825,13 +931,45 @@ mod tests {
             count += 1;
             state.advance(&assets.stage, assets.layout, VisualInput::default(), 1);
         }
+        let cpu_elapsed = start.elapsed();
+        let mut state = BattleState::new(&assets.stage, assets.layout);
+        let start_native = Instant::now();
+        let mut most_quads = 0;
+        let mut most_layers = 0;
+        for _ in 0..120 {
+            let actors: Vec<_> = assets
+                .fighters
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| {
+                    f.pose(
+                        state.tick,
+                        assets.stage.localcoord().0,
+                        state.positions[i],
+                        state.facing[i],
+                        assets.palettes[i],
+                    )
+                })
+                .collect();
+            let draws = assets
+                .stage
+                .native_draws(&state.stage, state.camera, &actors)
+                .expect("native stage plan");
+            most_layers = most_layers.max(draws.len());
+            most_quads = most_quads.max(draws.iter().map(|d| d.quads.len()).sum::<usize>());
+            state.advance(&assets.stage, assets.layout, VisualInput::default(), 1);
+        }
+        println!(
+            "Native command preparation: 120 frames, {:.3} mean ms, max {most_layers} draw groups, {most_quads} quads",
+            start_native.elapsed().as_secs_f64() * 1000. / 120.
+        );
         println!(
             "{} / {} on {}: {count} frames in {:.2} ms, {:.2} mean ms, {} stage warnings",
             assets.fighters[0].name,
             assets.fighters[1].name,
             assets.stage_name,
-            start.elapsed().as_secs_f64() * 1000.,
-            start.elapsed().as_secs_f64() * 1000. / count as f64,
+            cpu_elapsed.as_secs_f64() * 1000.,
+            cpu_elapsed.as_secs_f64() * 1000. / count as f64,
             assets.stage.warnings().len()
         );
     }

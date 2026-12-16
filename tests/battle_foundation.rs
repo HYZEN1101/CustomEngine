@@ -159,6 +159,7 @@ fn world_tick_and_reset_use_stage_spawn_and_bounded_motion() {
     let layout = BattleLayout::parse(&d, &s);
     let mut state = BattleState::new(&s, layout);
     assert_eq!(state.positions, [(-4., -2.), (4., 0.)]);
+    state.manual_camera = true;
     state.advance(
         &s,
         layout,
@@ -230,4 +231,166 @@ fn raw_idle_deduplicates_native_sprites_and_preserves_blank_frames() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn automatic_camera_keeps_axes_inside_stage_screen_margins_and_bounds() {
+    let d = Def::parse(
+        "[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[PlayerInfo]\np1startx=-70\np2startx=70\nleftbound=-1000\nrightbound=1000\n[Camera]\nboundleft=-200\nboundright=200\nboundhigh=-40\nboundlow=120\nzoomin=1.2\nzoomout=0.75\n[Bound]\nscreenleft=24\nscreenright=30\n[BG back]\nspriteno=0,0",
+    );
+    let scene = scene(&d, |_| Ok(solid(1, 1, (0, 0), [0, 0, 0, 255])));
+    let layout = BattleLayout::parse(&d, &scene);
+    let mut state = BattleState::new(&scene, layout);
+    let inputs = [[-1, 1], [1, 1], [-1, -1], [1, -1], [1, 0], [0, -1]];
+    for h in inputs {
+        for _ in 0..160 {
+            state.advance(
+                &scene,
+                layout,
+                VisualInput {
+                    horizontal: h,
+                    camera_x: 1,
+                    camera_y: 1,
+                },
+                1,
+            );
+            assert!(state.camera.x >= -200. && state.camera.x <= 200.);
+            assert_eq!(state.camera.y, 0.);
+            assert!((0.75..=1.2).contains(&state.camera.zoom));
+            for p in state.positions {
+                let x = custom_engine::stage_scene::project_origin(
+                    scene.localcoord(),
+                    scene.ground(),
+                    state.camera,
+                    p,
+                )
+                .0;
+                assert!(
+                    (23.99..=290.01).contains(&x),
+                    "x={x} camera={:?} positions={:?}",
+                    state.camera,
+                    state.positions
+                );
+            }
+        }
+    }
+    state.zoom_by(layout, 100.);
+    assert!(state.camera.zoom <= 1.2);
+    state.manual_camera = true;
+    for _ in 0..20 {
+        state.advance(
+            &scene,
+            layout,
+            VisualInput {
+                camera_y: 1,
+                ..Default::default()
+            },
+            8,
+        );
+    }
+    assert_eq!(
+        state.camera.y, 0.,
+        "do not expose scenery below authored ground"
+    );
+    state.zoom_by(layout, -100.);
+    assert_eq!(state.camera.zoom, 0.75);
+}
+
+#[test]
+fn native_plan_preserves_cpu_order_clip_tiles_parallax_and_flips() {
+    let d = Def::parse(
+        "[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[BG base]\nspriteno=0,0\nstart=-160,0\ntile=1,1\ntilespacing=1,-1\n[BG parallax]\ntype=parallax\nspriteno=1,0\nstart=0,190\nxscale=1,2\ntile=1,0\nwindow=100,180,219,199\n[BG front]\nlayerno=1\ntype=anim\nactionno=5\nstart=-3,197\n[Begin Action 5]\n2,0,0,0,-1,H",
+    );
+    let s = scene(&d, |id| {
+        let (w, h) = match id.0 {
+            0 => (13, 11),
+            1 => (23, 10),
+            _ => (7, 4),
+        };
+        let data = (0..w * h)
+            .flat_map(|i| {
+                [
+                    id.0 as u8 * 80 + 10,
+                    (i % w * 9) as u8,
+                    (i / w * 11) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        Bitmap::rgba(w, h, (0, 0), data)
+    });
+    let actor_bitmap = solid(8, 8, (4, 8), [255, 0, 25, 255]);
+    let actor = WorldSprite {
+        bitmap: &actor_bitmap,
+        frame: frame(),
+        position: (0., 0.),
+        scale: (1., 1.),
+        facing: -1,
+        palette: None,
+    };
+    let state = StageInstance::new(&s);
+    let camera = Camera {
+        x: 5.25,
+        y: 0.,
+        zoom: 1.,
+    };
+    let cpu = BattleSurface::new(&s)
+        .render(&state, camera, &[actor])
+        .unwrap();
+    let draws = s.native_draws(&state, camera, &[actor]).unwrap();
+    assert_eq!(draws.len(), 4);
+    assert!(std::ptr::eq(draws[2].bitmap, &actor_bitmap));
+    assert!(draws[2].quads[0].uv[0] > draws[2].quads[0].uv[2]);
+    // Independently rasterize command UVs at reference pixel centers.
+    // This compares the shared camera and per-layer clipping, spacing, flip
+    // and painter order without needing a particular SDL driver.
+    let mut out = [0, 0, 0, 255].repeat(320 * 240);
+    for draw in &draws {
+        let tex = draw.bitmap.native_rgba(draw.mask, draw.palette);
+        let (w, h) = draw.bitmap.size();
+        for q in &draw.quads {
+            let [l, t, r, b] = q.rect;
+            let [u, v, u1, v1] = q.uv;
+            assert!(l >= 0. && t >= 0. && r <= 320. && b <= 240.);
+            for y in t.floor() as usize..(b.ceil() as usize).min(240) {
+                let py = y as f32 + 0.5;
+                if py < t || py >= b {
+                    continue;
+                }
+                let iy = ((v + (v1 - v) * (py - t) / (b - t)) * h as f32)
+                    .floor()
+                    .clamp(0., h as f32 - 1.) as usize;
+                for x in l.floor() as usize..(r.ceil() as usize).min(320) {
+                    let px = x as f32 + 0.5;
+                    if px < l || px >= r {
+                        continue;
+                    }
+                    let ix = ((u + (u1 - u) * (px - l) / (r - l)) * w as f32)
+                        .floor()
+                        .clamp(0., w as f32 - 1.) as usize;
+                    let i = (iy * w as usize + ix) * 4;
+                    out[(y * 320 + x) * 4..(y * 320 + x + 1) * 4].copy_from_slice(&tex[i..i + 4]);
+                }
+            }
+        }
+    }
+    let mismatches = out
+        .chunks_exact(4)
+        .zip(cpu.rgba.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    // Nearest-sample ties in varying-scale strips may round to either pixel.
+    assert!(mismatches < 40, "geometry differed on {mismatches} pixels");
+}
+
+#[test]
+fn pathological_tiling_is_bounded_and_cpu_reference_still_works() {
+    let d = Def::parse("[StageInfo]\nlocalcoord=320,240\n[BG tile]\nspriteno=0,0\ntile=1,1");
+    let s = scene(&d, |_| Ok(solid(1, 1, (0, 0), [5, 6, 7, 255])));
+    let state = StageInstance::new(&s);
+    assert!(s.native_draws(&state, s.camera(), &[]).is_err());
+    let p = BattleSurface::new(&s)
+        .render(&state, s.camera(), &[])
+        .unwrap();
+    assert_eq!(pixel(&p, 319, 239), [5, 6, 7, 255]);
 }

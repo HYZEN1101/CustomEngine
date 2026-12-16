@@ -1,5 +1,5 @@
 # Custom Engine — Phase 2C
-Version 0.3.0. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+Version 0.3.1. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -384,7 +384,7 @@ retain their earlier first-record fallback. Duplicate color slots from the
 DEF stay selectable and are not deduplicated. The v0.2.8 cache and playback
 behavior are preserved.
 
-## Phase 3A — Battle renderer workbench (v0.3.0)
+## Phase 3A — Battle renderer workbench (v0.3.0, historical)
 
 From Match Preview, press Enter (or select the confirmation button) to launch
 the selected fighters and arena in the same window. This is a live visual
@@ -410,3 +410,39 @@ tables. Mirror selections share one asset; only playback state and color
 choices differ. Camera movement invalidates only the cached static background.
 Foreground layers always compose after actors. Asset files remain read only.
 See docs/PHASE3A-TESTS.md.
+
+
+## Phase 3B — Native SDL rendering and automatic camera (v0.3.1)
+
+Battle scenes now submit source-resolution textures and clipped sprite geometry
+directly to the SDL renderer. On an accelerated driver (e.g. Direct3D), the
+driver draws into the physical presentation surface, rather than first
+flattening the stage into 320x240. Stage and actor axes, AIR timing and layer
+projection are shared with the CPU reference. The GPU path supports normal,
+additive, arbitrary AS and subtractive blending, tiling, clipping and
+row-strip parallax. Backend rounding can differ slightly from the reference.
+
+A 96 MiB estimated RGBA texture cache / 1024 entry limit and a 16,384-quad
+per-frame limit bound this path. Indexed sprites expand only when creating the
+native texture; subsequent draws reuse it. Selected palette, source bitmap,
+mask and blend define cache identity. Assets and textures are released on exit.
+An unsupported driver's blend operation, upload or geometry budget falls back
+to the CPU reference for that battle, with the reason logged. F4 toggles the
+render paths (and can retry native). No new dependencies or DLLs.
+
+The auto camera tracks both horizontal axes within authored camera bounds and
+screen margins; movement is restricted to a reachable shared view. Zoom uses
+authored zoomin/zoomout limits (fixed at startzoom when absent). F3 toggles
+manual diagnostic pan; J/L and I/K pan only in manual mode. PageUp/Down request
+more/less zoom. Downward pan is limited to the initial authored floor; auto
+camera Y stays at the start value. Manual mode can deliberately move fighters
+out of frame. This is not the full MUGEN camera/physics/zoom implementation.
+The test-scene viewport now leaves space for the header/footer instead of
+obscuring the stage floor.
+
+The worker loads assets once and hands ownership to the UI. The same UI
+thread advances a fixed 60 Hz simulation clock and submits the draw commands.
+Battle frame pacing uses SDL's precise delay; F2 and latest.log report draw
+rate, dropped simulation ticks and CPU submission time, not measured GPU
+execution time. Real Windows hardware and large-stage frame rates still need
+testing. See docs/PHASE3B-TESTS.md.

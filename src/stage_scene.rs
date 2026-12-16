@@ -447,6 +447,25 @@ impl Bitmap {
         }
         self.pixel(x, y, true)
     }
+    /// Expand original pixels only when creating a native texture. Palette
+    /// replacements and index-zero masking obey the CPU reader.
+    pub fn native_rgba(&self, mask: bool, palette: Option<&[[u8; 4]]>) -> Vec<u8> {
+        if let BitmapData::Rgba(pixels) = &self.data {
+            return pixels.clone();
+        }
+        let mut rgba = Vec::with_capacity(self.w as usize * self.h as usize * 4);
+        for y in 0..self.h as usize {
+            for x in 0..self.w as usize {
+                let c = if palette.is_some() {
+                    self.actor_pixel(x, y, palette)
+                } else {
+                    self.pixel(x, y, mask)
+                };
+                rgba.extend_from_slice(&c);
+            }
+        }
+        rgba
+    }
     pub(crate) fn pixel(&self, x: usize, y: usize, mask: bool) -> [u8; 4] {
         let i = y * self.w as usize + x;
         match &self.data {
@@ -959,15 +978,299 @@ fn draw_world_sprite(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProjectedLayer<'a> {
+    order: usize,
+    front: bool,
+    bitmap: &'a Bitmap,
+    px: f32,
+    ax: f32,
+    origin_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    step_x: f32,
+    step_y: f32,
+    tile: (i32, i32),
+    parallax: Option<Parallax>,
+    flip_x: bool,
+    flip_y: bool,
+    mode: StageBlend,
+    mask: bool,
+    clip: Option<(f32, f32, f32, f32)>,
+}
+/// Native drawing commands never contain resampled pixels. Rectangles and UVs
+/// are clipped together in stage-local coordinates; each group shares a texture.
+pub const MAX_NATIVE_QUADS: usize = 16_384;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeQuad {
+    pub rect: [f32; 4], // left, top, right, bottom
+    pub uv: [f32; 4],   // corresponding texture coordinates (may be reversed)
+}
+pub struct NativeDraw<'a> {
+    pub bitmap: &'a Bitmap,
+    pub palette: Option<&'a [[u8; 4]]>,
+    pub mask: bool,
+    pub mode: StageBlend,
+    pub quads: Vec<NativeQuad>,
+}
+#[derive(Clone, Copy)]
+struct AxisSpan {
+    a: f32,
+    b: f32,
+    u: f32,
+    v: f32,
+}
+/// Match the CPU inverse sampler: repeated tiles with negative spacing take
+/// only the visible prefix of each tile, never blend an overlapping duplicate.
+fn axis_spans(
+    origin: f32,
+    scale: f32,
+    size: u32,
+    tile: i32,
+    step: f32,
+    flip: bool,
+    lo: f32,
+    hi: f32,
+    limit: usize,
+) -> Result<Vec<AxisSpan>, String> {
+    if ![origin, scale, step, lo, hi].iter().all(|v| v.is_finite()) || scale <= 0. || hi <= lo {
+        return Ok(Vec::new());
+    }
+    let extent = size as f64 * scale as f64;
+    let step = step as f64 * scale as f64;
+    let origin = origin as f64;
+    let (lo, hi) = (lo as f64, hi as f64);
+    let repeat = tile != 0 && step > 0.;
+    let (first, last, visible) = if repeat {
+        let first = ((lo - origin) / step).floor();
+        let last = ((hi - origin) / step).ceil() - 1.;
+        let (first, last) = if tile > 1 {
+            (first.max(0.), last.min((tile - 1) as f64))
+        } else {
+            (first, last)
+        };
+        (first, last, extent.min(step))
+    } else {
+        (0., 0., extent)
+    };
+    if last < first {
+        return Ok(Vec::new());
+    }
+    let count = last - first + 1.;
+    if count > limit as f64 || first.abs() > 1e14 || last.abs() > 1e14 {
+        return Err("Native tile geometry budget exceeded".into());
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let start = origin
+            + if repeat {
+                (first + i as f64) * step
+            } else {
+                0.
+            };
+        let a = start.max(lo);
+        let b = (start + visible).min(hi);
+        if a >= b {
+            continue;
+        }
+        let uv = |x: f64| {
+            let u = ((x - start) / extent).clamp(0., 1.) as f32;
+            if flip { 1. - u } else { u }
+        };
+        out.push(AxisSpan {
+            a: a as f32,
+            b: b as f32,
+            u: uv(a),
+            v: uv(b),
+        });
+    }
+    Ok(out)
+}
+fn append_quads(
+    quads: &mut Vec<NativeQuad>,
+    xs: &[AxisSpan],
+    ys: &[AxisSpan],
+    remaining: usize,
+) -> Result<(), String> {
+    if xs
+        .len()
+        .saturating_mul(ys.len())
+        .saturating_add(quads.len())
+        > remaining
+    {
+        return Err("Native frame geometry budget exceeded".into());
+    }
+    for y in ys {
+        for x in xs {
+            quads.push(NativeQuad {
+                rect: [x.a, y.a, x.b, y.b],
+                uv: [x.u, y.u, x.v, y.v],
+            });
+        }
+    }
+    Ok(())
+}
+impl ProjectedLayer<'_> {
+    fn native_quads(&self, local: Pair, remaining: usize) -> Result<Vec<NativeQuad>, String> {
+        let (x0, y0, x1, y1) = self.clip.unwrap_or((0., 0., local.0, local.1));
+        let (x0, y0, x1, y1) = (x0.max(0.), y0.max(0.), x1.min(local.0), y1.min(local.1));
+        let b = self.bitmap;
+        let xs = |scale: f32| {
+            axis_spans(
+                self.px - self.ax * scale,
+                scale,
+                b.w,
+                self.tile.0,
+                self.step_x,
+                self.flip_x,
+                x0,
+                x1,
+                remaining,
+            )
+        };
+        let mut quads = Vec::new();
+        let ys = axis_spans(
+            self.origin_y,
+            self.scale_y,
+            b.h,
+            if self.parallax.is_some() {
+                0
+            } else {
+                self.tile.1
+            },
+            self.step_y,
+            self.flip_y,
+            y0,
+            y1,
+            remaining,
+        )?;
+        if let Some(p) = self.parallax {
+            // Native texture scan strips. One strip per source row (clipped
+            // to view); matches the row scale in the CPU reference renderer.
+            // A maliciously wide repeated strip is bounded by remaining quads.
+            let pair = p
+                .width
+                .map_or(p.xscale, |v| (v.0 / b.w as f32, v.1 / b.w as f32));
+            for y in ys {
+                let start = ((y.a - self.origin_y) / self.scale_y)
+                    .floor()
+                    .clamp(0., b.h as f32) as u32;
+                let end = ((y.b - self.origin_y) / self.scale_y)
+                    .ceil()
+                    .clamp(0., b.h as f32) as u32;
+                if end.saturating_sub(start) as usize > MAX_NATIVE_QUADS {
+                    return Err("Native parallax strip limit exceeded".into());
+                }
+                for row in start..end {
+                    let a = (self.origin_y + row as f32 * self.scale_y).max(y.a);
+                    let e = (self.origin_y + (row + 1) as f32 * self.scale_y).min(y.b);
+                    if e <= a {
+                        continue;
+                    }
+                    let iy = if self.flip_y { b.h - 1 - row } else { row };
+                    let t = iy as f32 / b.h.saturating_sub(1).max(1) as f32;
+                    let scale = (self.scale_x * (pair.0 + (pair.1 - pair.0) * t)).clamp(0.01, 64.);
+                    let uv = |p: f32| {
+                        let v = ((p - self.origin_y) / (self.scale_y * b.h as f32)).clamp(0., 1.);
+                        if self.flip_y { 1. - v } else { v }
+                    };
+                    let row = AxisSpan {
+                        a,
+                        b: e,
+                        u: uv(a),
+                        v: uv(e),
+                    };
+                    append_quads(&mut quads, &xs(scale)?, &[row], remaining)?;
+                }
+            }
+        } else {
+            append_quads(&mut quads, &xs(self.scale_x)?, &ys, remaining)?;
+        }
+        Ok(quads)
+    }
+}
+impl StageScene {
+    /// Back layers, actors, then front layers in the same order as CPU. GPU
+    /// consumers scale these commands into the window, not a 320x240 bitmap.
+    pub fn native_draws<'a>(
+        &'a self,
+        state: &StageInstance,
+        camera: Camera,
+        actors: &[WorldSprite<'a>],
+    ) -> Result<Vec<NativeDraw<'a>>, String> {
+        let projected = self.project_layers(state, camera)?;
+        let local = self.localcoord();
+        let mut remaining = MAX_NATIVE_QUADS;
+        let mut out = Vec::new();
+        for front in [false, true] {
+            if front {
+                for actor in actors {
+                    let p = actor.project(local, self.ground(), camera);
+                    let (x, y, w, h) = p.rect;
+                    let (bw, bh) = actor.bitmap.size();
+                    let xs = axis_spans(
+                        x,
+                        w / bw as f32,
+                        bw,
+                        0,
+                        0.,
+                        p.flip_x,
+                        0.,
+                        local.0,
+                        remaining,
+                    )?;
+                    let ys = axis_spans(
+                        y,
+                        h / bh as f32,
+                        bh,
+                        0,
+                        0.,
+                        p.flip_y,
+                        0.,
+                        local.1,
+                        remaining,
+                    )?;
+                    let mut quads = Vec::new();
+                    append_quads(&mut quads, &xs, &ys, remaining)?;
+                    remaining -= quads.len();
+                    if !quads.is_empty() {
+                        out.push(NativeDraw {
+                            bitmap: actor.bitmap,
+                            palette: actor.palette,
+                            mask: true,
+                            mode: actor.frame.stage_blend.unwrap_or(StageBlend::Normal),
+                            quads,
+                        });
+                    }
+                }
+            }
+            for layer in projected.iter().filter(|l| l.front == front) {
+                let quads = layer.native_quads(local, remaining)?;
+                remaining -= quads.len();
+                if !quads.is_empty() {
+                    out.push(NativeDraw {
+                        bitmap: layer.bitmap,
+                        palette: None,
+                        mask: layer.mask,
+                        mode: layer.mode,
+                        quads,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Independent match framebuffer cache. Camera changes invalidate only the
 /// flattened static background, not the stage's sprite data or animation.
-pub struct BattleSurface<'a> {
-    scene: &'a StageScene,
+pub struct BattleSurface<S: std::borrow::Borrow<StageScene>> {
+    scene: S,
     camera: Option<Camera>,
     base: Option<Pixels>,
 }
-impl<'a> BattleSurface<'a> {
-    pub fn new(scene: &'a StageScene) -> Self {
+impl<S: std::borrow::Borrow<StageScene>> BattleSurface<S> {
+    pub fn new(scene: S) -> Self {
         Self {
             scene,
             camera: None,
@@ -980,7 +1283,7 @@ impl<'a> BattleSurface<'a> {
         camera: Camera,
         actors: &[WorldSprite<'_>],
     ) -> Result<Pixels, String> {
-        let scene = self.scene;
+        let scene = self.scene.borrow();
         let (w, h) = scene.preview_size(BATTLE_SIZE);
         if self.camera != Some(camera) {
             self.base = None;
@@ -1010,34 +1313,11 @@ impl<'a> BattleSurface<'a> {
 }
 
 impl StageScene {
-    /// Render at a bounded preview size. No full-size stage framebuffer or GPU
-    /// context is allocated; the output is opaque RGBA in painter's order.
-    pub fn render(
+    fn project_layers(
         &self,
         state: &StageInstance,
         camera: Camera,
-        w: u32,
-        h: u32,
-    ) -> Result<Pixels, String> {
-        if w == 0 || h == 0 || w > 256 || h > 192 {
-            return Err("Stage preview dimensions exceed bounds".into());
-        }
-        self.render_range(state, camera, w, h, 0..usize::MAX, None, None)
-    }
-
-    fn render_range(
-        &self,
-        state: &StageInstance,
-        camera: Camera,
-        w: u32,
-        h: u32,
-        range: std::ops::Range<usize>,
-        base: Option<&Pixels>,
-        actors: Option<&[WorldSprite<'_>]>,
-    ) -> Result<Pixels, String> {
-        if w == 0 || h == 0 || w > BATTLE_SIZE.0 || h > BATTLE_SIZE.1 {
-            return Err("Stage framebuffer dimensions exceed bounds".into());
-        }
+    ) -> Result<Vec<ProjectedLayer<'_>>, String> {
         if state.layers.len() != self.definition.layers.len() {
             return Err("Stage instance mismatch".into());
         }
@@ -1045,13 +1325,7 @@ impl StageScene {
             return Err("Invalid stage camera".into());
         }
         let d = &self.definition;
-        let mut rgba = if let Some(base) = base {
-            base.rgba.clone()
-        } else {
-            [d.background[0], d.background[1], d.background[2], 255].repeat(w as usize * h as usize)
-        };
-        let (lw, lh) = d.localcoord;
-        let (sx, sy) = (lw / w as f32, lh / h as f32);
+        let lw = d.localcoord.0;
         let mut inherited = Vec::with_capacity(d.layers.len());
         let mut parent = (0., 0.);
         for (l, s) in d.layers.iter().zip(&state.layers) {
@@ -1068,28 +1342,15 @@ impl StageScene {
             parent = pos;
         }
         let mut order = 0;
+        let mut projected = Vec::with_capacity(d.layers.len());
         for front in [false, true] {
-            if front {
-                if let Some(actors) = actors {
-                    for actor in actors {
-                        draw_world_sprite(
-                            &mut rgba,
-                            (w, h),
-                            d.localcoord,
-                            d.zoffset,
-                            camera,
-                            actor,
-                        );
-                    }
-                }
-            }
             for (i, (l, s)) in d.layers.iter().zip(&state.layers).enumerate() {
                 if l.front != front {
                     continue;
                 }
                 let current = order;
                 order += 1;
-                if !range.contains(&current) || !s.visible || !s.enabled {
+                if !s.visible || !s.enabled {
                     continue;
                 }
                 let frame = match s.source {
@@ -1150,6 +1411,112 @@ impl StageScene {
                     let dy = -camera.y * l.clip_delta.1;
                     (c.x1 + dx, c.y1 + dy, c.x2 + dx + 1., c.y2 + dy + 1.)
                 });
+                projected.push(ProjectedLayer {
+                    order: current,
+                    front,
+                    bitmap: b,
+                    px,
+                    ax,
+                    origin_y,
+                    scale_x,
+                    scale_y,
+                    step_x,
+                    step_y,
+                    tile: l.tile,
+                    parallax: l.parallax,
+                    flip_x: frame.flip_x,
+                    flip_y: frame.flip_y,
+                    mode,
+                    mask,
+                    clip,
+                });
+            }
+        }
+        Ok(projected)
+    }
+    pub fn background(&self) -> [u8; 3] {
+        self.definition.background
+    }
+    /// Render at a bounded preview size. No full-size stage framebuffer or GPU
+    /// context is allocated; the output is opaque RGBA in painter's order.
+    pub fn render(
+        &self,
+        state: &StageInstance,
+        camera: Camera,
+        w: u32,
+        h: u32,
+    ) -> Result<Pixels, String> {
+        if w == 0 || h == 0 || w > 256 || h > 192 {
+            return Err("Stage preview dimensions exceed bounds".into());
+        }
+        self.render_range(state, camera, w, h, 0..usize::MAX, None, None)
+    }
+
+    fn render_range(
+        &self,
+        state: &StageInstance,
+        camera: Camera,
+        w: u32,
+        h: u32,
+        range: std::ops::Range<usize>,
+        base: Option<&Pixels>,
+        actors: Option<&[WorldSprite<'_>]>,
+    ) -> Result<Pixels, String> {
+        if w == 0 || h == 0 || w > BATTLE_SIZE.0 || h > BATTLE_SIZE.1 {
+            return Err("Stage framebuffer dimensions exceed bounds".into());
+        }
+        if state.layers.len() != self.definition.layers.len() {
+            return Err("Stage instance mismatch".into());
+        }
+        if !camera.x.is_finite() || !camera.y.is_finite() || !camera.zoom.is_finite() {
+            return Err("Invalid stage camera".into());
+        }
+        let d = &self.definition;
+        let mut rgba = if let Some(base) = base {
+            base.rgba.clone()
+        } else {
+            [d.background[0], d.background[1], d.background[2], 255].repeat(w as usize * h as usize)
+        };
+        let (lw, lh) = d.localcoord;
+        let (sx, sy) = (lw / w as f32, lh / h as f32);
+        let projected = self.project_layers(state, camera)?;
+        for front in [false, true] {
+            if front {
+                if let Some(actors) = actors {
+                    for actor in actors {
+                        draw_world_sprite(
+                            &mut rgba,
+                            (w, h),
+                            d.localcoord,
+                            d.zoffset,
+                            camera,
+                            actor,
+                        );
+                    }
+                }
+            }
+            for layer in projected
+                .iter()
+                .filter(|l| l.front == front && range.contains(&l.order))
+            {
+                let ProjectedLayer {
+                    bitmap: b,
+                    px,
+                    ax,
+                    origin_y,
+                    scale_x,
+                    scale_y,
+                    step_x,
+                    step_y,
+                    tile,
+                    parallax,
+                    flip_x,
+                    flip_y,
+                    mode,
+                    mask,
+                    clip,
+                    ..
+                } = *layer;
                 let x_samples = |row_scale: f32| {
                     let origin_x = px - ax * row_scale;
                     let mut samples = [None; BATTLE_SIZE.0 as usize];
@@ -1158,19 +1525,11 @@ impl StageScene {
                         if clip.is_some_and(|c| wx < c.0 || wx >= c.2) {
                             continue;
                         }
-                        *out = sample_axis(
-                            wx,
-                            origin_x,
-                            row_scale,
-                            b.w,
-                            l.tile.0,
-                            step_x,
-                            frame.flip_x,
-                        );
+                        *out = sample_axis(wx, origin_x, row_scale, b.w, tile.0, step_x, flip_x);
                     }
                     samples
                 };
-                let flat_samples = l.parallax.is_none().then(|| x_samples(scale_x));
+                let flat_samples = parallax.is_none().then(|| x_samples(scale_x));
                 for y in 0..h {
                     let wy = (y as f32 + 0.5) * sy;
                     if clip.is_some_and(|c| wy < c.1 || wy >= c.3) {
@@ -1181,14 +1540,14 @@ impl StageScene {
                         origin_y,
                         scale_y,
                         b.h,
-                        if l.parallax.is_some() { 0 } else { l.tile.1 },
+                        if parallax.is_some() { 0 } else { tile.1 },
                         step_y,
-                        frame.flip_y,
+                        flip_y,
                     ) else {
                         continue;
                     };
                     let mut row_scale = scale_x;
-                    if let Some(p) = l.parallax {
+                    if let Some(p) = parallax {
                         let t = iy as f32 / (b.h.saturating_sub(1).max(1)) as f32;
                         let pair = p
                             .width

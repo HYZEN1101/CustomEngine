@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 — Phase 3B: native texture renderer and camera
+- Native SDL geometry and source-resolution texture cache; normal/add/AS/sub blends, clipping, tiling, parallax, mirror palette keys and CPU fallback (F4).
+- Automatic horizontal tracking, screen/player limits, stage-authored zoom, F3 manual camera with safe downward pan, separate workbench viewport and precise battle frame pacing.
+- Decoding remains on a cancellable loader; fixed ticks and rendering share the UI thread. No new DLLs or combat/audio implementation.
+
 ## 0.3.0 — Phase 3A: battle rendering workbench
 - Match Review launches a same-window, cancellable native-sprite workbench with selected fighter palettes, shared mirror assets, stage start positions, AIR idle clocks, world-facing/axes, literal character size scaling, and background/foreground draw passes.
 - 60 Hz bounded worker with a 320x240 aspect-preserving CPU reference compositor, static background and camera invalidation, SDL texture presentation, pause/step/reset and visual movement controls.
