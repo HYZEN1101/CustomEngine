@@ -20,6 +20,74 @@ const MAX_HEIGHT: u32 = 200;
 pub struct PortraitFrame {
     pub pixels: Pixels,
     pub blend: Blend,
+    indices: Option<Vec<u8>>,
+}
+impl PortraitFrame {
+    /// Only the visible indexed frame is expanded, using a reusable upload buffer.
+    pub fn rgba<'a>(
+        &'a self,
+        colors: Option<&[[u8; 4]]>,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], String> {
+        if let Some(indices) = &self.indices {
+            let colors = colors
+                .filter(|c| c.len() == 256)
+                .ok_or("Missing preview color table")?;
+            scratch.clear();
+            scratch.reserve(indices.len() * 4);
+            for &i in indices {
+                let mut c = colors[i as usize];
+                if i == 0 {
+                    c[3] = 0;
+                }
+                scratch.extend_from_slice(&c);
+            }
+            Ok(scratch)
+        } else {
+            Ok(&self.pixels.rgba)
+        }
+    }
+    /// A small real stance frame for evicted animations. Never substitutes
+    /// authored 9000 artwork while a full stance is being prepared.
+    fn thumbnail(&self) -> Self {
+        let (sw, sh) = (self.pixels.width, self.pixels.height);
+        let scale = (96.0 / sw.max(sh) as f64).min(1.0);
+        let (w, h) = (
+            ((sw as f64 * scale) as u32).max(1),
+            ((sh as f64 * scale) as u32).max(1),
+        );
+        let sample = |x: u32, y: u32| (y * sh / h * sw + x * sw / w) as usize;
+        let mut rgba = Vec::new();
+        let mut indices = self
+            .indices
+            .as_ref()
+            .map(|_| Vec::with_capacity((w * h) as usize));
+        if indices.is_none() {
+            rgba.reserve_exact((w * h * 4) as usize);
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let at = sample(x, y);
+                if let (Some(src), Some(dst)) = (&self.indices, &mut indices) {
+                    dst.push(src[at]);
+                } else {
+                    rgba.extend_from_slice(&self.pixels.rgba[at * 4..at * 4 + 4]);
+                }
+            }
+        }
+        Self {
+            pixels: Pixels {
+                width: w,
+                height: h,
+                rgba,
+            },
+            blend: self.blend,
+            indices,
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        self.pixels.rgba.capacity() + self.indices.as_ref().map_or(0, Vec::capacity)
+    }
 }
 
 pub struct PortraitAnimation {
@@ -33,6 +101,9 @@ pub struct PortraitAnimation {
     bytes: usize,
 }
 impl PortraitAnimation {
+    pub fn warm_pose(&self) -> Option<PortraitFrame> {
+        self.frames.first().map(PortraitFrame::thumbnail)
+    }
     pub fn action(&self) -> i32 {
         self.action
     }
@@ -119,6 +190,22 @@ pub fn prepare(
     action: i32,
     timeline: Animation,
     mut decode: impl FnMut(Id) -> Result<Bitmap, String>,
+    cancelled: impl FnMut() -> bool,
+) -> Result<Option<PortraitAnimation>, String> {
+    prepare_shared(
+        action,
+        timeline,
+        |id| decode(id).map(|b| (b, false)),
+        cancelled,
+    )
+}
+
+/// Indexed frames that use the character's main palette keep just one byte
+/// per pixel. Independent and truecolor frames retain their authored RGBA.
+pub fn prepare_shared(
+    action: i32,
+    timeline: Animation,
+    mut decode: impl FnMut(Id) -> Result<(Bitmap, bool), String>,
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<Option<PortraitAnimation>, String> {
     if timeline.frames.len() > MAX_FRAMES {
@@ -156,12 +243,13 @@ pub fn prepare(
     let mut raw_bytes = 0;
     for id in ids {
         check_cancel(&mut cancelled)?;
-        let b = decode(id).map_err(|e| format!("Preview sprite {},{}: {e}", id.0, id.1))?;
+        let (b, recolor) =
+            decode(id).map_err(|e| format!("Preview sprite {},{}: {e}", id.0, id.1))?;
         raw_bytes += b.bytes();
         if raw_bytes > RAW_BYTES {
             return Err("Preview source pixel budget exceeded".into());
         }
-        bitmaps.insert(id, b);
+        bitmaps.insert(id, (b, recolor));
     }
     let bitmap = |f: &Frame| {
         let id = f.sprite.expect("visual sprite");
@@ -169,7 +257,7 @@ pub fn prepare(
     };
     let union = unique
         .iter()
-        .map(|f| Bounds::frame(f, bitmap(f)))
+        .map(|f| Bounds::frame(f, &bitmap(f).0))
         .reduce(Bounds::union)
         .ok_or("No preview bounds")?;
     let world_w = union.right - union.left;
@@ -200,10 +288,16 @@ pub fn prepare(
     let mut frames = Vec::with_capacity(unique.len());
     for f in &unique {
         check_cancel(&mut cancelled)?;
-        let b = bitmap(f);
+        let (b, recolor) = bitmap(f);
         let bounds = Bounds::frame(f, b);
         let (bw, bh) = b.size();
-        let mut rgba = vec![0; w as usize * h as usize * 4];
+        let count = w as usize * h as usize;
+        let mut indices = recolor.then(|| vec![0; count]);
+        let mut rgba = if *recolor {
+            Vec::new()
+        } else {
+            vec![0; count * 4]
+        };
         for y in 0..h {
             let iy = (union.top as f64 + (y as f64 + 0.5) * sy - bounds.top as f64).floor() as i32;
             if iy < 0 || iy >= bh as i32 {
@@ -217,9 +311,15 @@ pub fn prepare(
                     continue;
                 }
                 let ix = if f.flip_x { bw as i32 - 1 - ix } else { ix };
-                let pixel = b.pixel(ix as usize, iy as usize, true);
-                let at = (y as usize * w as usize + x as usize) * 4;
-                rgba[at..at + 4].copy_from_slice(&pixel);
+                let at = y as usize * w as usize + x as usize;
+                if let Some(indices) = &mut indices {
+                    indices[at] = b
+                        .palette_index(ix as usize, iy as usize)
+                        .ok_or("Expected indexed preview bitmap")?;
+                } else {
+                    let pixel = b.pixel(ix as usize, iy as usize, true);
+                    rgba[at * 4..at * 4 + 4].copy_from_slice(&pixel);
+                }
             }
         }
         frames.push(PortraitFrame {
@@ -229,10 +329,11 @@ pub fn prepare(
                 rgba,
             },
             blend: f.blend.unwrap_or(Blend::Normal),
+            indices,
         });
     }
     check_cancel(&mut cancelled)?;
-    let bytes = w as usize * h as usize * 4 * frames.len();
+    let bytes = frames.iter().map(PortraitFrame::bytes).sum();
     Ok(Some(PortraitAnimation {
         action,
         timeline,

@@ -212,3 +212,53 @@ fn duplicate_zero_duration_action_does_not_disable_portrait() {
     assert_ne!(p.visual_at(0), p.visual_at(5));
     assert_eq!(p.visual_at(0), p.visual_at(13));
 }
+
+#[test]
+fn shared_indexed_frames_recolor_without_touching_independent_color_frames() {
+    let a = action("[Begin Action 0]\n0,0,0,0,1\n0,1,0,0,1\n-1,0,0,0,1");
+    let mut base = vec![[0; 4]; 256];
+    base[1] = [10, 20, 30, 255];
+    let mut alt = base.clone();
+    alt[0] = [200, 200, 200, 255];
+    alt[1] = [80, 90, 100, 128];
+    let p = portrait::prepare_shared(
+        0,
+        a,
+        |id| {
+            Ok(if id == Id(0, 0) {
+                (
+                    Bitmap::indexed(2, 1, (0, 0), vec![0, 1], base.clone()).unwrap(),
+                    true,
+                )
+            } else {
+                (pixels(2, 1, (0, 0), [1, 2, 3, 255]), false)
+            })
+        },
+        || false,
+    )
+    .unwrap()
+    .unwrap();
+    let mut scratch = Vec::new();
+    assert_eq!(p.bytes(), 2 + 8);
+    let main = p.frame(0).unwrap();
+    assert_eq!(
+        main.rgba(Some(&base), &mut scratch).unwrap(),
+        &[0, 0, 0, 0, 10, 20, 30, 255]
+    );
+    assert_eq!(
+        main.rgba(Some(&alt), &mut scratch).unwrap(),
+        &[200, 200, 200, 0, 80, 90, 100, 128]
+    );
+    assert_eq!(
+        p.frame(1).unwrap().rgba(Some(&alt), &mut scratch).unwrap(),
+        &[1, 2, 3, 255, 1, 2, 3, 255]
+    );
+    assert_eq!(p.visual_at(2), None);
+    assert_eq!(
+        p.warm_pose()
+            .unwrap()
+            .rgba(Some(&alt), &mut scratch)
+            .unwrap(),
+        &[200, 200, 200, 0, 80, 90, 100, 128]
+    );
+}

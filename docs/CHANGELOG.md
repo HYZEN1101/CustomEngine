@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.8 — Phase 2E: cache and preview responsiveness
+- Share one bounded indexed stance animation across all valid palettes for each roster slot; palette swaps reuse the playback clock and texture. Independent RGBA artwork keeps authored colors.
+- Keep a budgeted warm idle pose after eviction, prefetch initial roster slots and avoid unrelated static portrait flashes during pending animation work.
+- No new dependencies. Cold loads, legacy palette ownership edge cases and real GPU/Windows timing still require roster validation.
+
 ## 0.2.7 — Phase 2E: character palettes
 - Legacy ACT and named SFF2 palette import, deterministic defaults, per-player selection and preview-specific color cache identity.
 - Read-only local content; no stage cache invalidation or new dependencies. Combat palette controllers remain pending.

@@ -427,6 +427,12 @@ impl Bitmap {
     pub fn axis(&self) -> (i16, i16) {
         self.axis
     }
+    pub(crate) fn palette_index(&self, x: usize, y: usize) -> Option<u8> {
+        match &self.data {
+            BitmapData::Indexed(p, _) => Some(p[y * self.w as usize + x]),
+            BitmapData::Rgba(_) => None,
+        }
+    }
     pub(crate) fn pixel(&self, x: usize, y: usize, mask: bool) -> [u8; 4] {
         let i = y * self.w as usize + x;
         match &self.data {

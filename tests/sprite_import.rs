@@ -290,6 +290,9 @@ fn act_remaps_shared_v1_colors_without_affecting_independent_sprite_or_other_rea
     let def = Def::parse("[Info]\npal.defaults=3,2\n[Files]\npal2=alt.act\npal3=missing.act");
     let cache = ArchiveCache::default();
     let (mut remapped, _) = cache.open(&path).unwrap();
+    assert!(remapped.uses_character_palette(remapped.find(Id(9000, 0)).unwrap()));
+    assert!(remapped.uses_character_palette(remapped.find(Id(9000, 1)).unwrap()));
+    assert!(!remapped.uses_character_palette(remapped.find(Id(12, 0)).unwrap()));
     let info =
         palette::configure(&fixture.0, &manifest, &def, &mut remapped, None, || false).unwrap();
     assert_eq!(info.slots, vec![2]);

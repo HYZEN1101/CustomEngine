@@ -1,5 +1,5 @@
 # Custom Engine — Phase 2C
-Version 0.2.7. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+Version 0.2.8. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -354,3 +354,21 @@ ordinary roster portraits stay authored; the remap is local to the stance
 worker. No new dependencies or content files are needed. The complete
 legacy combat palette runtime and arbitrary palette effects remain pending.
 See docs/PHASE2E-TESTS.md for scope and verification steps.
+
+
+## Phase 2E performance follow-up (v0.2.8)
+
+One animation per roster slot now serves all palette selections; the indexed
+visuals remain one byte per pixel when remappable, and only the current visible
+frame is expanded for SDL. Palette switches retain the playback clock and
+do not start a new archive job. Mirror matches use separate visible textures.
+
+The 24 MiB retained frame/color budget remains, with up to 256 result entries.
+A new 8 MiB / 512-entry reserve stores a small actual idle pose after eviction.
+During unfinished loads a warm pose is used when available; otherwise the
+preview is empty and marked loading. Authored static portrait fallback is used
+only for unavailable/disabled stances. Initial valid slots warm on the title;
+neighboring jobs finish if still useful. No added dependencies or asset edits.
+Neither a cold load nor a specific Windows refresh rate is guaranteed.
+
+See docs/PHASE2E-PERFORMANCE-TESTS.md for checks and remaining scope.

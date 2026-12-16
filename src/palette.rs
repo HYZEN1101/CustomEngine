@@ -28,16 +28,55 @@ pub fn parse_act(bytes: &[u8]) -> Result<Vec<[u8; 4]>, String> {
     Ok(colors)
 }
 
+/// Immutable color tables shared by all playback variants of a fighter.
+#[derive(Default)]
+pub struct PaletteBank {
+    pub info: PaletteInfo,
+    options: BTreeMap<u16, Vec<[u8; 4]>>,
+}
+impl PaletteBank {
+    pub fn chosen(&self, requested: Option<u16>) -> Option<u16> {
+        requested
+            .filter(|p| self.options.contains_key(p))
+            .or(self.info.default)
+    }
+    pub fn colors(&self, requested: Option<u16>) -> Option<&[[u8; 4]]> {
+        self.options
+            .get(&self.chosen(requested)?)
+            .map(Vec::as_slice)
+    }
+    pub fn bytes(&self) -> usize {
+        self.options.values().map(|c| c.capacity() * 4).sum()
+    }
+}
 pub fn configure(
     root: &Path,
     manifest: &Path,
     def: &Def,
     sprites: &mut SpriteFile,
     requested: Option<u16>,
-    mut cancelled: impl FnMut() -> bool,
+    cancelled: impl FnMut() -> bool,
 ) -> Result<PaletteInfo, String> {
+    let bank = load_bank(root, manifest, def, sprites, cancelled)?;
+    let chosen = bank.chosen(requested);
+    if let Some(colors) = bank.colors(requested) {
+        sprites.set_character_palette(colors.to_vec());
+    }
+    Ok(PaletteInfo {
+        chosen,
+        ..bank.info
+    })
+}
+
+pub fn load_bank(
+    root: &Path,
+    manifest: &Path,
+    def: &Def,
+    sprites: &mut SpriteFile,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<PaletteBank, String> {
     if sprites.character_palette_base().is_none() {
-        return Ok(PaletteInfo::default());
+        return Ok(PaletteBank::default());
     }
     let base = manifest.parent().ok_or("Manifest has no parent")?;
     let mut options = BTreeMap::new();
@@ -74,15 +113,14 @@ pub fn configure(
         .filter_map(|v| v.trim().parse::<u16>().ok())
         .find(|p| options.contains_key(p))
         .or_else(|| options.keys().next().copied());
-    let chosen = requested.filter(|p| options.contains_key(p)).or(default);
     let slots = options.keys().copied().collect();
-    if let Some(slot) = chosen {
-        sprites.set_character_palette(options.remove(&slot).expect("chosen palette"));
-    }
-    Ok(PaletteInfo {
-        slots,
-        chosen,
-        default,
+    Ok(PaletteBank {
+        info: PaletteInfo {
+            slots,
+            chosen: default,
+            default,
+        },
+        options,
     })
 }
 

@@ -487,6 +487,35 @@ impl SpriteFile {
         }
     }
 
+    /// Match the same palette-owner rules as decode; independent effects,
+    /// portraits and truecolor sprites must never receive a fighter's colors.
+    pub fn uses_character_palette(&self, index: usize) -> bool {
+        let Some(base) = self.character_palette_base() else {
+            return false;
+        };
+        let Some(selected) = self.directory.records.get(index) else {
+            return false;
+        };
+        let Ok(source) = self.source(index) else {
+            return false;
+        };
+        if self.directory.major == 1 {
+            selected.palette.or(source.palette) == Some(base)
+        } else if matches!(
+            (source.format, source.depth),
+            (0 | 2 | 3 | 4, 5 | 8) | (10, 8)
+        ) {
+            selected
+                .palette
+                .filter(|&p| p != usize::from(u16::MAX))
+                .or(source.palette.filter(|&p| p != usize::from(u16::MAX)))
+                .and_then(|p| self.canonical_palette(p).ok())
+                == Some(base)
+        } else {
+            false
+        }
+    }
+
     pub fn embedded_character_palette(&mut self, slot: u16) -> Result<Option<Palette>, String> {
         let Some(index) = self.named_palette(slot) else {
             return Ok(None);
