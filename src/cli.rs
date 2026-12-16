@@ -4,6 +4,10 @@ pub const HELP: &str = "Custom Engine - Match hub\n\
 Usage: custom-engine [--content-root PATH] [--software] [--diagnostic | --studio | --title] [--smoke-frames N]\n\
        custom-engine [--content-root PATH] --inspect | --inventory\n\
        custom-engine [--content-root PATH] --script-audit | --character-scripts RELATIVE_DEF\n\
+       custom-engine [--content-root PATH] --expression-audit | --character-expressions RELATIVE_DEF\n\
+       custom-engine --eval-expr EXPRESSION\n\
+       custom-engine [--content-root PATH] --command-audit | --character-commands RELATIVE_DEF\n\
+       custom-engine [--content-root PATH] --command-trace RELATIVE_DEF TRACE\n\
        custom-engine --headless-ticks N\n\
        custom-engine --help | --version | --licenses\n\
 \nContent is read-only. Default root is beside this executable.\n\
@@ -11,6 +15,12 @@ Usage: custom-engine [--content-root PATH] [--software] [--diagnostic | --studio
 --inventory       Read the motif, roster and SFF v2 index (no GUI).\n\
 --script-audit    Audit installed roster scripts without executing them (no GUI).\n\
 --character-scripts RELATIVE_DEF  Inspect one character DEF relative to content root.\n\
+--expression-audit  Compile installed roster trigger rows (no gameplay execution).\n\
+--character-expressions RELATIVE_DEF  Inspect one character trigger compilation.\n\
+--eval-expr EXPRESSION  Evaluate an expression with synthetic two-entity context.\n\
+--command-audit  Compile installed character command definitions (no moves).\n\
+--character-commands RELATIVE_DEF  List recognized command names and diagnostics.\n\
+--command-trace RELATIVE_DEF TRACE  Replay input, e.g. D*3,DF*2,F+a,N*5 (facing right).\n\
 --diagnostic      Force the Phase 1 diagnostic.\n\
 --studio          Open the original content inspector.\n\
 --title           Open the title hub (also with --smoke-frames).\n\
@@ -25,6 +35,12 @@ pub enum Action {
     Inventory,
     ScriptAudit,
     CharacterScripts,
+    ExpressionAudit,
+    CharacterExpressions,
+    EvalExpression,
+    CommandAudit,
+    CharacterCommands,
+    CommandTrace,
     Headless(u64),
     Help,
     Version,
@@ -36,6 +52,8 @@ pub struct Options {
     pub action: Action,
     pub content_root: Option<PathBuf>,
     pub script_character: Option<PathBuf>,
+    pub expression_text: Option<String>,
+    pub command_trace: Option<String>,
     pub software: bool,
     pub diagnostic: bool,
     pub studio: bool,
@@ -49,6 +67,8 @@ impl Default for Options {
             action: Action::Desktop,
             content_root: None,
             script_character: None,
+            expression_text: None,
+            command_trace: None,
             software: false,
             diagnostic: false,
             studio: false,
@@ -71,6 +91,45 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
             "--inspect" => Some(Action::Inspect),
             "--inventory" => Some(Action::Inventory),
             "--script-audit" => Some(Action::ScriptAudit),
+            "--expression-audit" => Some(Action::ExpressionAudit),
+            "--command-audit" => Some(Action::CommandAudit),
+            "--character-commands" | "--command-trace" => {
+                let value = args
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Expected a relative DEF path")?;
+                options.script_character = Some(PathBuf::from(value));
+                if flag == "--command-trace" {
+                    let trace = args
+                        .next()
+                        .and_then(|s| s.into_string().ok())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("--command-trace requires a Unicode input trace")?;
+                    options.command_trace = Some(trace);
+                    Some(Action::CommandTrace)
+                } else {
+                    Some(Action::CharacterCommands)
+                }
+            }
+            "--character-expressions" => {
+                let value = args
+                    .next()
+                    .ok_or("--character-expressions requires a relative DEF path")?;
+                if value.is_empty() {
+                    return Err("--character-expressions cannot be empty".into());
+                }
+                options.script_character = Some(PathBuf::from(value));
+                Some(Action::CharacterExpressions)
+            }
+            "--eval-expr" => {
+                let value = args
+                    .next()
+                    .and_then(|s| s.into_string().ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("--eval-expr requires a Unicode expression")?;
+                options.expression_text = Some(value);
+                Some(Action::EvalExpression)
+            }
             "--character-scripts" => {
                 let value = args
                     .next()

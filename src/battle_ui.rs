@@ -9,8 +9,10 @@ use custom_engine::{
     audio::{AudioPlan, AudioSettings},
     battle::{BattleLayout, BattleState, FighterAsset, FighterGeometry, Stance, VisualInput},
     catalog::{Catalog, Def, resolve},
+    command::{CommandBank, CommandState, InputFrame},
     core::FixedClock,
     diagnostics::Logger,
+    expression_import::CompiledTriggers,
     menu::Menu,
     palette::load_bank,
     preview_data::{self, Kind},
@@ -70,6 +72,8 @@ struct Assets {
     layout: BattleLayout,
     audio: AudioPlan,
     scripts: [Option<Arc<CharacterScripts>>; 2],
+    expressions: [Option<Arc<CompiledTriggers>>; 2],
+    commands: [Option<Arc<CommandBank>>; 2],
     script_errors: [Option<String>; 2],
 }
 fn load_fighter(
@@ -176,6 +180,8 @@ fn load(
     // Script import runs on the existing cancellable asset worker, never the
     // 60 Hz render loop. Unusable scripts must not break the visual workbench.
     let mut scripts = [None, None];
+    let mut expressions = [None, None];
+    let mut commands = [None, None];
     let mut script_errors = [None, None];
     for i in 0..2 {
         if cancel() {
@@ -183,11 +189,18 @@ fn load(
         }
         if i == 1 && request.fighters[0] == request.fighters[1] {
             scripts[1] = scripts[0].clone();
+            expressions[1] = expressions[0].clone();
+            commands[1] = commands[0].clone();
             script_errors[1] = script_errors[0].clone();
             continue;
         }
         match CharacterScripts::load(&request.root, &request.fighters[i], cancel) {
-            Ok(package) => scripts[i] = Some(Arc::new(package)),
+            Ok(package) => {
+                let compiled = CompiledTriggers::compile(&package, cancel)?;
+                expressions[i] = Some(Arc::new(compiled));
+                commands[i] = Some(Arc::new(CommandBank::compile(&package, cancel)?));
+                scripts[i] = Some(Arc::new(package));
+            }
             Err(e) => {
                 if cancel() {
                     return Err("Cancelled".into());
@@ -204,6 +217,8 @@ fn load(
         layout,
         audio,
         scripts,
+        expressions,
+        commands,
         script_errors,
     })
 }
@@ -288,6 +303,11 @@ pub struct Workbench<'a> {
     reset: bool,
     dirty: bool,
     input: VisualInput,
+    command_frames: [InputFrame; 2],
+    pending_buttons: [u16; 2],
+    command_states: [Option<CommandState>; 2],
+    command_debug: bool,
+    command_focused: bool,
     clock: FixedClock,
     last_frame: Instant,
     tick: u64,
@@ -349,6 +369,11 @@ impl<'a> Workbench<'a> {
             reset: false,
             dirty: true,
             input: VisualInput::default(),
+            command_frames: [InputFrame::default(); 2],
+            pending_buttons: [0; 2],
+            command_states: [None, None],
+            command_debug: false,
+            command_focused: true,
             clock: FixedClock::default(),
             last_frame: Instant::now(),
             tick: 0,
@@ -366,8 +391,26 @@ impl<'a> Workbench<'a> {
             audio_notice_until: None,
         })
     }
-    pub fn input(&mut self, input: VisualInput) {
+    pub fn input(&mut self, input: VisualInput, frames: [InputFrame; 2], focused: bool) {
         self.input = input;
+        self.command_frames = frames;
+        if focused != self.command_focused {
+            self.clear_command_input();
+        }
+        self.command_focused = focused;
+    }
+    // Capture a short button tap arriving between simulation samples. It is
+    // consumed on the next tick only; held state is sampled independently.
+    pub fn latch_button(&mut self, player: usize, button: u16) {
+        if self.assets.is_some() && self.command_focused && !self.paused {
+            self.pending_buttons[player] |= button;
+        }
+    }
+    pub fn clear_command_input(&mut self) {
+        self.pending_buttons = [0; 2];
+        for state in self.command_states.iter_mut().flatten() {
+            state.rebase();
+        }
     }
     pub fn audio_settings(&self) -> AudioSettings {
         self.audio_settings
@@ -381,6 +424,7 @@ impl<'a> Workbench<'a> {
         match key {
             Keycode::Space => {
                 self.paused = !self.paused;
+                self.pending_buttons = [0; 2];
                 self.audio_cmd(AudioCommand::Pause(self.paused));
                 self.clock.reset_fraction();
                 self.last_frame = Instant::now();
@@ -424,6 +468,7 @@ impl<'a> Workbench<'a> {
                 self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
             }
             Keycode::F2 => self.debug = !self.debug,
+            Keycode::F8 => self.command_debug = !self.command_debug,
             Keycode::F3 => {
                 if let (Some(a), Some(s)) = (&self.assets, &mut self.state) {
                     s.manual_camera = !s.manual_camera;
@@ -485,6 +530,43 @@ impl<'a> Workbench<'a> {
                         log.info(format!("P{} scripts unavailable: {error}", i + 1));
                     }
                 }
+                for (i, compiled) in assets.expressions.iter().enumerate() {
+                    if let Some(c) = compiled {
+                        log.info(format!(
+                            "P{} expressions: {} (compile only; runtime not connected)",
+                            i + 1,
+                            c.stats
+                        ));
+                        if !shared || i == 0 {
+                            for d in c.diagnostics.iter().take(6) {
+                                log.info(format!("Expression warning: {d}"));
+                            }
+                            let n =
+                                c.stats.syntax_errors + c.stats.budget_skips + c.stats.invalid_keys;
+                            if n > 6 {
+                                log.info(format!("{} additional expression diagnostics; see --character-expressions",n-6));
+                            }
+                        }
+                    }
+                }
+                for (i, bank) in assets.commands.iter().enumerate() {
+                    if let Some(bank) = bank {
+                        log.info(format!(
+                            "P{} CMD: {} (matching only; controllers not run)",
+                            i + 1,
+                            bank.stats
+                        ));
+                        if !shared || i == 0 {
+                            for warning in bank.diagnostics.iter().take(6) {
+                                log.info(format!("CMD warning: {warning}"));
+                            }
+                        }
+                        let mut state = CommandState::new(Arc::clone(bank));
+                        state.rebase();
+                        self.command_states[i] = Some(state);
+                    }
+                }
+                self.pending_buttons = [0; 2];
                 for warning in &assets.audio.warnings {
                     log.info(format!("Battle audio: {warning}"));
                 }
@@ -516,7 +598,7 @@ impl<'a> Workbench<'a> {
             _ => {}
         }
     }
-    fn advance(&mut self) {
+    fn advance(&mut self, log: &mut Logger) {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
@@ -528,6 +610,10 @@ impl<'a> Workbench<'a> {
                 audio.send(AudioCommand::Reset);
             }
             *s = BattleState::new(&a.stage, a.layout);
+            self.pending_buttons = [0; 2];
+            for command in self.command_states.iter_mut().flatten() {
+                command.rebase();
+            }
             self.clock = FixedClock::default();
             self.step = false;
             self.dirty = true;
@@ -540,7 +626,32 @@ impl<'a> Workbench<'a> {
                 self.clock.advance(elapsed)
             };
             if ticks > 0 {
-                s.advance(&a.stage, a.layout, self.input, ticks);
+                for _ in 0..ticks {
+                    if self.command_focused {
+                        for (i, commands) in self.command_states.iter_mut().enumerate() {
+                            if let Some(c) = commands {
+                                let mut frame = self.command_frames[i];
+                                frame.buttons |= std::mem::take(&mut self.pending_buttons[i]);
+                                c.advance(frame, s.facing[i]);
+                                if self.command_debug && c.new_names().next().is_some() {
+                                    let names =
+                                        c.new_names().take(8).collect::<Vec<_>>().join(", ");
+                                    let total = c.new_names().count();
+                                    let clipped: String = names.chars().take(200).collect();
+                                    log.info(format!(
+                                        "CMD P{} tick {} {}: {}{}",
+                                        i + 1,
+                                        s.tick + 1,
+                                        frame.held(s.facing[i]),
+                                        clipped,
+                                        if total > 8 { " ..." } else { "" }
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    s.advance(&a.stage, a.layout, self.input, 1);
+                }
                 self.dirty = true;
             }
         }
@@ -662,7 +773,7 @@ impl<'a> Workbench<'a> {
                 self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
             }
         }
-        self.advance();
+        self.advance(log);
         canvas.set_draw_color(Color::RGB(5, 8, 12));
         canvas.clear();
         if self.error.is_none() {
@@ -746,6 +857,77 @@ impl<'a> Workbench<'a> {
                 )?;
             }
         }
+        if self.command_debug {
+            canvas.set_draw_color(Color::RGB(17, 23, 32));
+            canvas
+                .fill_rect(FRect::new(0., 303., 640., 71.))
+                .map_err(|e| e.to_string())?;
+            label(
+                canvas,
+                12.,
+                307.,
+                "CMD DEBUG | INPUT / ACTIVE / LAST MATCH (NO MOVES)",
+                76,
+            )?;
+            for (i, state) in self.command_states.iter().enumerate() {
+                let y = 321. + i as f32 * 25.;
+                if let Some(c) = state {
+                    let facing = self.state.as_ref().map_or(1, |s| s.facing[i]);
+                    let active = c.active_names().take(4).collect::<Vec<_>>().join(", ");
+                    let recent = c.recent_names().take(4).collect::<Vec<_>>().join(", ");
+                    let age = c.recent_age().map_or("-".into(), |n| format!("{n}t"));
+                    label(
+                        canvas,
+                        12.,
+                        y,
+                        &format!(
+                            "P{} {} | ACTIVE {}",
+                            i + 1,
+                            self.command_frames[i].held(facing),
+                            if active.is_empty() { "-" } else { &active }
+                        ),
+                        76,
+                    )?;
+                    label(
+                        canvas,
+                        12.,
+                        y + 12.,
+                        &format!(
+                            "LAST ({age}): {}",
+                            if recent.is_empty() { "-" } else { &recent }
+                        ),
+                        76,
+                    )?;
+                } else {
+                    label(canvas, 12., y, &format!("P{} CMD UNAVAILABLE", i + 1), 76)?;
+                }
+            }
+        }
+        if self.debug
+            && let Some(a) = &self.assets
+        {
+            let stats = |i: usize| match (&a.scripts[i], &a.expressions[i]) {
+                (Some(s), Some(c)) => format!(
+                    "P{} {}ST {}/{}TRG",
+                    i + 1,
+                    s.stats.states,
+                    c.stats.compiled,
+                    c.stats.rows
+                ),
+                _ => format!("P{} NO SCRIPTS", i + 1),
+            };
+            canvas.set_draw_color(Color::RGB(17, 23, 32));
+            canvas
+                .fill_rect(FRect::new(0., 374., 640., 19.))
+                .map_err(|e| e.to_string())?;
+            label(
+                canvas,
+                12.,
+                379.,
+                &format!("{} | {} | NOT RUN", stats(0), stats(1)),
+                76,
+            )?;
+        }
         if self.debug || self.audio_notice_until.is_some_and(|t| Instant::now() < t) {
             let state = if let Some(a) = &self.audio {
                 a.status.as_str()
@@ -800,7 +982,7 @@ impl<'a> Workbench<'a> {
             canvas,
             12.,
             451.,
-            "A/D P1  ARROWS P2  F3 CAMERA  J/L I/K PAN  PGUP/DN ZOOM",
+            "WASD P1  ARROWS P2  F8 CMD  F3 CAMERA  J/L I/K PAN",
             66,
         )?;
         label(
@@ -808,9 +990,9 @@ impl<'a> Workbench<'a> {
             12.,
             466.,
             if self.debug {
-                "F5/6 SND  F7 STOP  -/= BGM  ,/. SFX  F2 INFO"
+                "F5/6 SND F7 STOP -/= BGM ,/. SFX F2 INFO F8 CMD"
             } else {
-                "SPACE PAUSE N STEP R RESET F2 INFO F4 CPU F11 SCREEN"
+                "SPACE PAUSE N STEP R RESET F2 INFO F4 CPU F8 CMD"
             },
             65,
         )?;
@@ -899,10 +1081,15 @@ mod tests {
             let mut act = vec![0; 768];
             act[762..765].copy_from_slice(&[200, 20, 30]);
             std::fs::write(root.join("chars/alt.act"), act).unwrap();
-            std::fs::write(root.join("chars/test.def"),"[Info]\nname=Original\n[Files]\nsprite=test.sff\nanim=test.air\npal2=alt.act\nst=test.cns\n[CustomEngine Preview]\naction=-1").unwrap();
+            std::fs::write(root.join("chars/test.def"),"[Info]\nname=Original\n[Files]\nsprite=test.sff\nanim=test.air\npal2=alt.act\nst=test.cns\ncmd=test.cmd\n[CustomEngine Preview]\naction=-1").unwrap();
             std::fs::write(
                 root.join("chars/test.cns"),
                 "[Statedef 0]\n[State 0, fixture]\ntype=Null\ntrigger1=1\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("chars/test.cmd"),
+                "[Command]\nname=\"tap\"\ncommand=a\nbuffer.time=3",
             )
             .unwrap();
             std::fs::write(root.join("stages/test.def"),"[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[BGDef]\nspr=test.sff\n[BG tile]\nspriteno=0,0\ntile=1,1\nscalestart=16,16").unwrap();
@@ -953,6 +1140,16 @@ mod tests {
             assets.scripts[1].as_ref().unwrap()
         ));
         assert_eq!(assets.scripts[0].as_ref().unwrap().stats.states, 1);
+        assert!(Arc::ptr_eq(
+            assets.expressions[0].as_ref().unwrap(),
+            assets.expressions[1].as_ref().unwrap()
+        ));
+        assert_eq!(assets.expressions[0].as_ref().unwrap().stats.compiled, 1);
+        assert!(Arc::ptr_eq(
+            assets.commands[0].as_ref().unwrap(),
+            assets.commands[1].as_ref().unwrap()
+        ));
+        assert_eq!(assets.commands[0].as_ref().unwrap().stats.ready, 1);
 
         assert_eq!(assets.fighters[0].palette.chosen(Some(2)), Some(2));
         assert_eq!(assets.fighters[0].stance.action, 0); // preview opt-out must not disable battle stance
@@ -1019,6 +1216,18 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(b.tick, paused);
+        b.key(Keycode::F8);
+        b.input(
+            VisualInput::default(),
+            [
+                InputFrame {
+                    buttons: custom_engine::command::button_bit('a'),
+                    ..InputFrame::default()
+                },
+                InputFrame::default(),
+            ],
+            true,
+        );
         b.key(Keycode::N);
         while b.tick == paused {
             assert!(Instant::now() < deadline);
@@ -1026,12 +1235,15 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(b.tick, paused + 1);
+        assert!(b.command_states[0].as_ref().unwrap().active("tap"));
+        assert!(!b.command_states[1].as_ref().unwrap().active("tap"));
         b.key(Keycode::R);
         while b.tick != 0 {
             assert!(Instant::now() < deadline);
             b.draw(&mut canvas, &mut log).unwrap();
             thread::sleep(Duration::from_millis(5));
         }
+        assert!(!b.command_states[0].as_ref().unwrap().active("tap"));
         b.key(Keycode::F2);
         b.draw(&mut canvas, &mut log).unwrap();
         assert!(canvas.present());

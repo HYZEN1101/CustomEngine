@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.2 — Phase 4C: command recognition
+
+- Compile authored CMD sequences into shared immutable banks, with independent
+  per-player fixed-tick motion prefixes, charge counters and buffered names.
+- Support taps, holds, releases, directional families, chords, strict
+  successors, timing overrides/defaults and button remaps.
+- Route keyboard and two stable gamepad slots; clear pending input on focus
+  loss or device removal. F8 displays/logs command recognition.
+- Add read-only roster command audit, per-character name report and bounded
+  deterministic input trace. No live state-controller execution yet.
+
+## 0.4.1 — Phase 4B: compiled expressions and grouped triggers
+- Bounded original expression compiler/evaluator; arithmetic, string comparisons, intervals, typed variables, deterministic RNG, math, conditional and legacy query syntax.
+- Context adapter for game-dependent queries/redirections; missing bindings fail explicitly. Numeric cns constant metadata and grouped triggers.
+- Deduplicate compilation per selected fighter on asset worker; mirror sharing, memory/step limits, source diagnostics, F2 status and roster audit.
+- Synthetic console evaluation only; controller parameters/gameplay execution pending. No new dependencies.
+
 ## 0.4.0 — Phase 4A: character script importer
 - Bounded, read-only DEF-driven CNS/CMD/ST loader, including unconventional extensions, repeated file references and root-contained common-state lookup.
 - Source-backed ordered script records, duplicate state IDs, signed special states, trigger groups, command alternatives and typed command syntax.

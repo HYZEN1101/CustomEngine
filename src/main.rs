@@ -1,9 +1,12 @@
 use custom_engine::{
     catalog::Catalog,
     cli::{self, Action},
+    command::{CommandBank, CommandState, parse_trace},
     content::{ContentReport, resolve_root},
     core::run_headless,
     diagnostics::Logger,
+    expression::{self, Evaluator},
+    expression_import::{CompiledTriggers, DemoContext},
     script::{CharacterScripts, resolve_manifest},
     sff::Archive,
 };
@@ -190,6 +193,310 @@ fn run() -> Result<(), String> {
                 totals[0], totals[1], totals[2], totals[3]
             );
             println!("Read-only parse; no expressions, commands or controllers executed.");
+        }
+        Action::EvalExpression => {
+            let text = options
+                .expression_text
+                .as_deref()
+                .ok_or("Missing expression")?;
+            let program = expression::compile(text).map_err(|e| e.to_string())?;
+            let mut eval = Evaluator::new(42);
+            let mut ctx = DemoContext::default();
+            let value = eval
+                .eval(&program, &mut ctx, 0)
+                .map_err(|e| e.to_string())?;
+            println!("Demo context only: P1 time=12, life=1000; enemy life=750; seed=42");
+            println!("Expression: {text}");
+            println!(
+                "Result: {value} ({:?}); {} compiled nodes",
+                value,
+                program.node_count()
+            );
+        }
+        Action::CharacterExpressions => {
+            let root = resolve_root(options.content_root).map_err(|e| e.to_string())?;
+            let reference = options
+                .script_character
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .ok_or("Expected a Unicode relative DEF path")?;
+            let path = resolve_manifest(&root, reference)?;
+            let package = CharacterScripts::load(&root, &path, &|| false)?;
+            let start = std::time::Instant::now();
+            let compiled = CompiledTriggers::compile(&package, &|| false)?;
+            println!("Character expressions: {}", path.display());
+            println!("{}", compiled.stats);
+            println!(
+                "Compilation: {:.2} ms; script dependencies: {} missing, {} skipped",
+                start.elapsed().as_secs_f64() * 1000.,
+                package.stats.missing,
+                package.stats.skipped
+            );
+            for d in &compiled.diagnostics {
+                println!("  Expression warning: {d}");
+            }
+            let issues = compiled.stats.syntax_errors
+                + compiled.stats.budget_skips
+                + compiled.stats.invalid_keys;
+            if issues > compiled.diagnostics.len() {
+                println!(
+                    "  {} additional expression diagnostics omitted",
+                    issues - compiled.diagnostics.len()
+                );
+            }
+            println!("Runtime context requirements (occurrences in unique IR programs):");
+            for ((selector, name), count) in compiled.context_requirements() {
+                println!(
+                    "  {} {name}: {count}",
+                    if selector { "selector" } else { "query" }
+                );
+            }
+            println!(
+                "Syntax/IR compile only; gameplay queries and controller execution are not validated."
+            );
+        }
+        Action::ExpressionAudit => {
+            let root = resolve_root(options.content_root).map_err(|e| e.to_string())?;
+            let catalog = Catalog::load(&root)?;
+            let mut seen = std::collections::BTreeSet::new();
+            let (mut parsed, mut incomplete, mut failed, mut stale, mut duplicate, mut with_issues) =
+                (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+            let mut totals = [0usize; 8];
+            let mut requirements = std::collections::BTreeMap::<(bool, String), usize>::new();
+            let mut omitted_requirements = 0usize;
+            for slot in &catalog.slots {
+                let Some(path) = &slot.resolved else {
+                    if !slot.empty {
+                        stale += 1;
+                    }
+                    continue;
+                };
+                if !seen.insert(path.clone()) {
+                    duplicate += 1;
+                    continue;
+                }
+                match CharacterScripts::load(&root, path, &|| false).and_then(|p| {
+                    let c = CompiledTriggers::compile(&p, &|| false)?;
+                    Ok((p, c))
+                }) {
+                    Ok((p, c)) => {
+                        parsed += 1;
+                        incomplete += usize::from(
+                            p.stats.missing != 0 || p.stats.skipped != 0 || p.stats.files == 0,
+                        );
+                        for (name, count) in c.context_requirements() {
+                            if requirements.len() < 4096 || requirements.contains_key(&name) {
+                                *requirements.entry(name).or_insert(0) += count;
+                            } else {
+                                omitted_requirements += count;
+                            }
+                        }
+                        let t = &c.stats;
+                        let issues = t.syntax_errors + t.budget_skips + t.invalid_keys;
+                        with_issues += usize::from(issues != 0);
+                        for (sum, value) in totals.iter_mut().zip([
+                            t.rows,
+                            t.compiled,
+                            t.syntax_errors,
+                            t.budget_skips,
+                            t.invalid_keys,
+                            t.distinct_programs,
+                            t.controllers,
+                            t.ready,
+                        ]) {
+                            *sum += value;
+                        }
+                        println!(
+                            "{}: {}",
+                            path.strip_prefix(&root).unwrap_or(path).display(),
+                            t
+                        );
+                        for d in c.diagnostics.iter().take(3) {
+                            println!("  Expression warning: {d}");
+                        }
+                        if issues > 3 {
+                            println!(
+                                "  {} more diagnostics (use --character-expressions)",
+                                issues - 3
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        println!("{}: FAILED: {e}", path.display());
+                    }
+                }
+                // One character package/IR at a time; no roster-wide cache.
+            }
+            println!(
+                "Expression audit: {parsed} unique parsed, {with_issues} with expression issues, {incomplete} incomplete dependencies, {failed} failed, {stale} stale/unresolved slots, {duplicate} repeated installed slots"
+            );
+            println!(
+                "Totals: {}/{} trigger rows compiled, {} syntax errors, {} budget skips, {} invalid keys, {} unique programs, {}/{} controllers with compiled groups",
+                totals[1],
+                totals[0],
+                totals[2],
+                totals[3],
+                totals[4],
+                totals[5],
+                totals[7],
+                totals[6]
+            );
+            let mut requirements = requirements.into_iter().collect::<Vec<_>>();
+            requirements.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            println!(
+                "Most frequent runtime context requirements (unique IR occurrences; not execution support):"
+            );
+            for ((selector, name), count) in requirements.into_iter().take(20) {
+                println!(
+                    "  {} {name}: {count}",
+                    if selector { "selector" } else { "query" }
+                );
+            }
+            if omitted_requirements > 0 {
+                println!(
+                    "  {omitted_requirements} additional occurrences over symbol inventory limit"
+                );
+            }
+            println!(
+                "Syntax/IR compile only; gameplay queries and controller execution are not validated."
+            );
+        }
+        Action::CharacterCommands | Action::CommandTrace => {
+            let root = resolve_root(options.content_root).map_err(|e| e.to_string())?;
+            let reference = options
+                .script_character
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .ok_or("Expected a Unicode relative DEF path")?;
+            let path = resolve_manifest(&root, reference)?;
+            let package = CharacterScripts::load(&root, &path, &|| false)?;
+            let bank = CommandBank::compile(&package, &|| false)?;
+            println!("Character commands: {}", path.display());
+            println!("{}", bank.stats);
+            println!(
+                "Dependencies: {} missing, {} skipped",
+                package.stats.missing, package.stats.skipped
+            );
+            for d in &bank.diagnostics {
+                println!("  CMD warning: {d}");
+            }
+            if bank.stats.issues > bank.diagnostics.len() {
+                println!(
+                    "  {} more diagnostics omitted",
+                    bank.stats.issues - bank.diagnostics.len()
+                );
+            }
+            if options.action == Action::CommandTrace {
+                let trace = parse_trace(
+                    options
+                        .command_trace
+                        .as_deref()
+                        .ok_or("Missing input trace")?,
+                )?;
+                let mut state = CommandState::new(std::sync::Arc::new(bank));
+                let mut events = 0usize;
+                for (frame, ticks) in trace {
+                    for _ in 0..ticks {
+                        state.advance(frame, 1);
+                        let names = state.new_names().collect::<Vec<_>>();
+                        if !names.is_empty() {
+                            events += names.len();
+                            println!(
+                                "Tick {} input {}: {}",
+                                state.tick(),
+                                frame.held(1),
+                                names
+                                    .iter()
+                                    .take(12)
+                                    .copied()
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                        }
+                    }
+                }
+                println!(
+                    "Trace: {} ticks, {events} command activations; active at end: {}",
+                    state.tick(),
+                    state.active_names().take(12).collect::<Vec<_>>().join(", ")
+                );
+            } else {
+                println!(
+                    "Recognized names (case-sensitive, alternate definitions share a buffer):"
+                );
+                for name in bank.names() {
+                    println!("  {name}");
+                }
+            }
+            println!("Input recognition only; moves and AI are not executed.");
+        }
+        Action::CommandAudit => {
+            let root = resolve_root(options.content_root).map_err(|e| e.to_string())?;
+            let catalog = Catalog::load(&root)?;
+            let mut seen = std::collections::BTreeSet::new();
+            let (mut parsed, mut incomplete, mut failed, mut stale, mut duplicates, mut issues) =
+                (0, 0, 0, 0, 0, 0);
+            let mut totals = [0usize; 5];
+            for slot in &catalog.slots {
+                let Some(path) = &slot.resolved else {
+                    if !slot.empty {
+                        stale += 1;
+                    }
+                    continue;
+                };
+                if !seen.insert(path.clone()) {
+                    duplicates += 1;
+                    continue;
+                }
+                match CharacterScripts::load(&root, path, &|| false).and_then(|p| {
+                    let c = CommandBank::compile(&p, &|| false)?;
+                    Ok((p, c))
+                }) {
+                    Ok((p, c)) => {
+                        parsed += 1;
+                        incomplete += usize::from(
+                            p.stats.missing != 0 || p.stats.skipped != 0 || p.stats.files == 0,
+                        );
+                        issues += usize::from(c.stats.issues != 0);
+                        for (sum, value) in totals.iter_mut().zip([
+                            c.stats.authored,
+                            c.stats.ready,
+                            c.stats.names,
+                            c.stats.steps,
+                            c.stats.issues,
+                        ]) {
+                            *sum += value;
+                        }
+                        println!(
+                            "{}: {}",
+                            path.strip_prefix(&root).unwrap_or(path).display(),
+                            c.stats
+                        );
+                        for warning in c.diagnostics.iter().take(3) {
+                            println!("  CMD warning: {warning}");
+                        }
+                        if c.stats.issues > 3 {
+                            println!(
+                                "  {} more diagnostics (use --character-commands)",
+                                c.stats.issues - 3
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        println!("{}: FAILED: {e}", path.display());
+                    }
+                }
+            }
+            println!(
+                "Command audit: {parsed} unique parsed, {issues} with CMD issues, {incomplete} incomplete dependencies, {failed} failed, {stale} stale/unresolved slots, {duplicates} repeated installed slots"
+            );
+            println!(
+                "Totals: {}/{} command definitions ready, {} unique names (per-character sum), {} steps, {} issues",
+                totals[1], totals[0], totals[2], totals[3], totals[4]
+            );
+            println!("Definitions compiled; no gameplay, AI or controller execution tested.");
         }
         Action::Desktop => {
             let root = resolve_root(options.content_root).map_err(|error| error.to_string())?;

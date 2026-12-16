@@ -3,6 +3,7 @@ use crate::content_ui;
 use custom_engine::{
     battle::VisualInput,
     catalog::{Catalog, Def, resolve},
+    command::{BUTTONS, InputFrame, button_bit},
     core::{FixedClock, LOGICAL_HEIGHT, LOGICAL_WIDTH, logical_point},
     diagnostics::Logger,
     menu::{COLUMNS, Menu, Outcome, ROSTER_ROWS, STAGE_ROWS, Screen},
@@ -12,7 +13,7 @@ use custom_engine::{
 };
 use sdl3::{
     event::{Event, WindowEvent},
-    gamepad::{Button, Gamepad},
+    gamepad::{Axis, Button, Gamepad},
     keyboard::{Keycode, Scancode},
     mouse::MouseButton,
     pixels::{Color, PixelFormat},
@@ -386,6 +387,10 @@ fn title(
             }
         }
     }
+    let mut pad_slots: [Option<u32>; 2] = [None, None];
+    for (i, &id) in pads.keys().take(2).enumerate() {
+        pad_slots[i] = Some(id);
+    }
     let mouse = sdl.mouse();
     let mut menu = Menu::default();
     let mut fullscreen_requested = false;
@@ -415,6 +420,9 @@ fn title(
                     ..
                 } => {
                     focused = false;
+                    if let Some(b) = &mut battle {
+                        b.clear_command_input();
+                    }
                     Outcome::None
                 }
                 Event::Window {
@@ -422,6 +430,9 @@ fn title(
                     ..
                 } => {
                     focused = true;
+                    if let Some(b) = &mut battle {
+                        b.clear_command_input();
+                    }
                     Outcome::None
                 }
                 Event::KeyDown {
@@ -437,12 +448,16 @@ fn title(
                 }
                 Event::KeyDown {
                     keycode: Some(key),
+                    scancode,
                     repeat: false,
                     ..
                 } if focused && battle.is_some() => {
                     if key == Keycode::Escape {
                         battle = None;
                     } else if let Some(b) = &mut battle {
+                        if let Some((p, mask)) = scancode.and_then(key_button) {
+                            b.latch_button(p, mask);
+                        }
                         b.key(key);
                     }
                     Outcome::None
@@ -459,11 +474,15 @@ fn title(
                 Event::ControllerButtonDown { which, button, .. }
                     if focused && battle.is_some() && pads.contains_key(&which) =>
                 {
-                    if matches!(button, Button::East | Button::Back) {
-                        battle = None;
-                    } else if button == Button::Start {
-                        if let Some(b) = &mut battle {
-                            b.key(Keycode::Space);
+                    if let Some(player) = pad_slots.iter().position(|&id| id == Some(which)) {
+                        if button == Button::Back {
+                            battle = None;
+                        } else if let Some(b) = &mut battle {
+                            if button == Button::Start {
+                                b.key(Keycode::Space);
+                            } else {
+                                b.latch_button(player, pad_button(button));
+                            }
                         }
                     }
                     Outcome::None
@@ -491,11 +510,27 @@ fn title(
                         && let Ok(pad) = system.open(sdl3::joystick::JoystickId::new(which))
                     {
                         entry.insert(pad);
+                        if let Some(slot) = pad_slots.iter_mut().find(|s| s.is_none()) {
+                            *slot = Some(which);
+                            if let Some(b) = &mut battle {
+                                b.clear_command_input();
+                            }
+                        }
                     }
                     Outcome::None
                 }
                 Event::ControllerDeviceRemoved { which, .. } => {
                     pads.remove(&which);
+                    if let Some(i) = pad_slots.iter().position(|&s| s == Some(which)) {
+                        // P2 never silently becomes P1 when P1 disconnects.
+                        pad_slots[i] = pads
+                            .keys()
+                            .copied()
+                            .find(|id| !pad_slots.contains(&Some(*id)));
+                        if let Some(b) = &mut battle {
+                            b.clear_command_input();
+                        }
+                    }
                     Outcome::None
                 }
                 Event::MouseButtonDown {
@@ -593,6 +628,7 @@ fn title(
         mouse.show_cursor(!fullscreen);
         if let Some(workbench) = &mut battle {
             let mut input = VisualInput::default();
+            let mut command_frames = [InputFrame::default(); 2];
             if focused {
                 let keys = pump.keyboard_state();
                 let axis = |left, right| {
@@ -605,13 +641,57 @@ fn title(
                 ];
                 input.camera_x = axis(Scancode::J, Scancode::L);
                 input.camera_y = axis(Scancode::I, Scancode::K);
-                for (i, pad) in pads.values().take(2).enumerate() {
-                    let horizontal = i8::from(pad.button(Button::DPadRight))
-                        - i8::from(pad.button(Button::DPadLeft));
-                    input.horizontal[i] = (input.horizontal[i] + horizontal).clamp(-1, 1);
+                let vertical = [
+                    axis(Scancode::W, Scancode::S),
+                    axis(Scancode::Up, Scancode::Down),
+                ];
+                for (i, frame) in command_frames.iter_mut().enumerate() {
+                    frame.x = input.horizontal[i];
+                    frame.y = vertical[i];
+                    for (j, &key) in BUTTONS.iter().enumerate() {
+                        let pressed = if i == 0 {
+                            keys.is_scancode_pressed(P1_BUTTON_KEYS[j])
+                        } else {
+                            keys.is_scancode_pressed(P2_BUTTON_KEYS[j])
+                                || keys.is_scancode_pressed(P2_ALT_KEYS[j])
+                        };
+                        if pressed {
+                            frame.buttons |= button_bit(key);
+                        }
+                    }
+                    if let Some(pad) = pad_slots[i].and_then(|id| pads.get(&id)) {
+                        let dx = i8::from(pad.button(Button::DPadRight))
+                            - i8::from(pad.button(Button::DPadLeft));
+                        let dy = i8::from(pad.button(Button::DPadDown))
+                            - i8::from(pad.button(Button::DPadUp));
+                        let px = if dx != 0 {
+                            dx
+                        } else {
+                            axis_dir(pad.axis(Axis::LeftX))
+                        };
+                        let py = if dy != 0 {
+                            dy
+                        } else {
+                            axis_dir(pad.axis(Axis::LeftY))
+                        };
+                        frame.x = (frame.x + px).clamp(-1, 1);
+                        frame.y = (frame.y + py).clamp(-1, 1);
+                        for (button, key) in PAD_KEYS {
+                            if pad.button(button) {
+                                frame.buttons |= button_bit(key);
+                            }
+                        }
+                        if pad.axis(Axis::TriggerLeft) > 16000 {
+                            frame.buttons |= button_bit('d');
+                        }
+                        if pad.axis(Axis::TriggerRight) > 16000 {
+                            frame.buttons |= button_bit('w');
+                        }
+                    }
+                    input.horizontal[i] = frame.x;
                 }
             }
-            workbench.input(input);
+            workbench.input(input, command_frames, focused);
             workbench.draw(&mut canvas, log)?;
             menu.audio = workbench.audio_settings();
         } else {
@@ -653,6 +733,80 @@ fn title(
     Ok(launch)
 }
 
+// These temporary workbench bindings intentionally avoid its camera, audio,
+// pause and reset shortcuts. Configurable bindings arrive with gameplay.
+const P1_BUTTON_KEYS: [Scancode; 10] = [
+    Scancode::Z,
+    Scancode::X,
+    Scancode::C,
+    Scancode::V,
+    Scancode::B,
+    Scancode::G,
+    Scancode::F,
+    Scancode::T,
+    Scancode::Y,
+    Scancode::H,
+];
+const P2_BUTTON_KEYS: [Scancode; 10] = [
+    Scancode::Kp1,
+    Scancode::Kp2,
+    Scancode::Kp3,
+    Scancode::Kp4,
+    Scancode::Kp5,
+    Scancode::Kp6,
+    Scancode::Kp0,
+    Scancode::Kp7,
+    Scancode::Kp8,
+    Scancode::Kp9,
+];
+const P2_ALT_KEYS: [Scancode; 10] = [
+    Scancode::_1,
+    Scancode::_2,
+    Scancode::_3,
+    Scancode::_4,
+    Scancode::_5,
+    Scancode::_6,
+    Scancode::_0,
+    Scancode::_7,
+    Scancode::_8,
+    Scancode::_9,
+];
+const PAD_KEYS: [(Button, char); 8] = [
+    (Button::South, 'a'),
+    (Button::East, 'b'),
+    (Button::RightShoulder, 'c'),
+    (Button::West, 'x'),
+    (Button::North, 'y'),
+    (Button::LeftShoulder, 'z'),
+    (Button::LeftStick, 's'),
+    (Button::RightStick, 'm'),
+];
+fn key_button(key: Scancode) -> Option<(usize, u16)> {
+    for (i, keys) in [P1_BUTTON_KEYS, P2_BUTTON_KEYS, P2_ALT_KEYS]
+        .iter()
+        .enumerate()
+    {
+        if let Some(j) = keys.iter().position(|&k| k == key) {
+            return Some((i.min(1), 1 << j));
+        }
+    }
+    None
+}
+fn axis_dir(value: i16) -> i8 {
+    if value > 16000 {
+        1
+    } else if value < -16000 {
+        -1
+    } else {
+        0
+    }
+}
+fn pad_button(button: Button) -> u16 {
+    PAD_KEYS
+        .iter()
+        .find(|(b, _)| *b == button)
+        .map_or(0, |(_, c)| button_bit(*c))
+}
 fn key_action(menu: &mut Menu, catalog: &Catalog, key: Keycode) -> Outcome {
     let roster = matches!(menu.screen, Screen::FighterOne | Screen::FighterTwo);
     match key {

@@ -800,8 +800,8 @@ impl CharacterScripts {
 }
 
 /// CMD syntax only. Case is significant (B is back, b is a button);
-/// zero-tick timing values remain legal source values. Semantics and command
-/// history matching belong to a later phase.
+/// zero-tick timing values remain legal source values. The command module
+/// compiles these atoms into bounded tick-based recognizers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputKey {
     Direction(Direction),
@@ -888,7 +888,13 @@ pub fn parse_sequence(raw: &str) -> Result<CommandSequence, String> {
                 "a" | "b" | "c" | "x" | "y" | "z" | "s" | "d" | "w" | "m" => {
                     InputKey::Button(s.chars().next().unwrap())
                 }
-                _ => return Err(format!("Unrecognized input atom at step {}", i + 1)),
+                _ => {
+                    return Err(format!(
+                        "Unrecognized input atom {:?} at step {}",
+                        s.chars().take(48).collect::<String>(),
+                        i + 1
+                    ));
+                }
             };
             chord.push(CommandAtom {
                 key,

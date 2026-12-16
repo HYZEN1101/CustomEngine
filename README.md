@@ -1,5 +1,5 @@
-# Custom Engine — Phase 4A
-Version 0.4.0. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4B
+Version 0.4.2. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -525,3 +525,132 @@ Audit output counts files, states, controllers, duplicate definitions,
 commands, syntax issues and diagnostics; it does not certify gameplay
 compatibility. Normal match-entry logs include script summaries. See
 docs/PHASE4A-TESTS.md.
+
+
+## Phase 4B — Compiled trigger expressions (v0.4.1)
+
+The selected character's controller trigger rows compile once on the battle
+asset worker into a bounded expression node arena. Exact duplicate trigger
+text shares one program per character; mirrors share the immutable package
+and IR. Triggerall rows, repeated numbered rows and numeric group order are
+retained. Compilation is tolerant of missing gameplay query adapters, but
+malformed syntax is diagnosed with a source path, line, byte position and
+excerpt. A controller with any uncompiled trigger is blocked by the test
+evaluator. The full roster is compiled only by an explicit, read-only audit
+(one character at a time).
+
+Supported expression syntax includes integer/float/string literals, operator
+precedence, arithmetic, comparisons, open/closed intervals, logical and
+bitwise operators, variable assignment, math calls, conditionals, animation
+time and time-modulo tests, command comparisons, hit attributes, projectile
+ID/time forms, and nested entity redirections. Runtime-dependent queries
+are dispatched through a typed Context interface; an unavailable query or
+entity is an explicit failure, not an invented value. The variable bank has
+60 integer, 40 float, five integer-system and five float-system slots per
+entity. Constant metadata is read from numeric cns rows (including vector
+components); no defaults or scaling are invented. Random uses an explicit
+replayable seed and returns 0..999.
+
+Evaluation policies in this development slice: i32 wrapping arithmetic and
+integer division, f64 for floats, exact string equality, short-circuit AND/OR,
+eager IfElse and lazy Cond, assignment above logical operators, triggerall
+AND / numbered groups AND / groups OR in numeric order. Interval syntax is
+limited to equality and inequality comparisons. Legacy engine-specific
+numeric rounding, missing-entity behavior, query results, timing, group
+gaps and precedence edge cases still require compatibility validation.
+Controller parameters are not yet compiled by their controller-specific
+schemas; no state controllers, AI or real battle-side script execution.
+The provided console evaluator uses a synthetic two-entity context, not
+actual fighter state.
+
+Memory limits: 16 KiB expression source, 2,048 tokens/nodes, 96 nested
+levels, 16 call arguments, up to 40,000 unique raw-trigger entries,
+320,000 retained nodes, 24 MiB estimated IR allocations and 4,096 numeric
+constant keys per character. Source text, controller indexing and temporary
+allocations are additional, not total process caps. Evaluation has a per-
+expression step limit and shared per-controller group step budget. Unknown
+command atoms from Phase 4A now show their exact token excerpt in logs.
+
+F2 shows each side's state and compiled/total trigger counts and NOT RUN.
+The expression log reports syntax, budget and absent-group diagnostics. The
+detailed audit also lists runtime adapter names for prioritizing Phase 4C.
+
+    cargo run --locked --target x86_64-pc-windows-msvc -- --expression-audit --content-root "D:\Your KOFM folder"
+
+    cargo run --locked --target x86_64-pc-windows-msvc -- --character-expressions "chars\Your Character\Your Character.def" --content-root "D:\Your KOFM folder"
+
+    cargo run --locked --target x86_64-pc-windows-msvc -- --eval-expr "time = 12 && enemynear,life = 750"
+
+No new dependencies, DLLs or changes to the user's content. See
+docs/PHASE4B-TESTS.md.
+
+## Phase 4C — Tick-based CMD recognition (v0.4.2)
+
+The battle loader compiles authored command definitions once into a bounded
+command bank. Each player has independent press/hold/release and charge
+tracking, motion prefixes and per-name command buffers; mirrors share
+definitions, not mutable state. Duplicate names are alternate definitions,
+case-sensitive, and extend a common buffer. Fixed simulation ticks consume
+physical input before advancing the visual workbench. No state controllers
+or AI execute yet.
+
+Temporary workbench bindings (physical keys):
+
+| Logical input | P1 | P2 (numpad or number row) | Gamepad |
+|---|---|---|---|
+| Directions | WASD | Arrows | D-pad / left stick |
+| a / b / c | Z / X / C | 1 / 2 / 3 | South / East / RB |
+| x / y / z | V / B / G | 4 / 5 / 6 | West / North / LB |
+| s | F | 0 | Left stick click |
+| d / w / m | T / Y / H | 7 / 8 / 9 | LT / RT / right stick click |
+
+F8 toggles live CMD debugging, showing each player's relative direction,
+buttons, active names and last recognized names (plus tick-stamped log
+entries). F2 remains the script/render overlay; all prior keyboard camera,
+pause, frame-step, reset, audio and renderer controls remain. Controller
+Back leaves the workbench; Start pauses; East is now an attack button in
+the workbench only. Input bindings are provisional: authored mugen.cfg
+bindings and binding customization are not imported yet.
+
+Stable first-two attached gamepad slots, opposite keyboard direction
+cancellation, analog dead zone, short digital attack-button press latching,
+and focus/disconnect buffer reset are implemented. Input is sampled at
+simulation ticks, not high-resolution within-tick raw-event replay.
+Very short direction movements can be missed between samples; multiple
+digital taps between ticks collapse to one pending press. Paused stepping
+uses currently held inputs. Changes on facing reversal do not synthesize
+direction tap/release edges; pending motion prefixes clear on crossing.
+
+Recognized CMD constructs: exact and family directions, taps, / holds,
+~ releases/charge durations, + chords, > strict successor, authored
+defaults and overrides, and supported per-file button remapping. Examples:
+D,DF,F,a; ~D,F,a; ~30$B,F,a; /F,x; a+b. A direction-release-to-direction
+or direction-to-button transition can complete in one tick; a repeated
+tap cannot reuse its edge. Chords require all held/pressed members down
+with at least one of the pressed members newly pressed. A strict successor
+rejects intervening input changes. Timing convention is inclusive elapsed
+ticks from first matching step to last; defaults 15/1, zero time allows
+same-tick sequences only, zero buffer is normalized to one current tick.
+A hold-only final step refreshes its buffer while held. The recognizer
+retains the latest eligible prefix per step, not an exhaustive history
+search. These rules are development policies, not yet verified for every
+legacy MUGEN timing/overlap/charge/strict/remap edge case. Unsupported and
+contradictory definitions are diagnosed instead of treated as matching.
+
+Limits: 4,096 patterns, 32,768 total steps, at most 256 steps and 16 atoms
+per chord (parser limits), 512 bytes per name, 64 retained diagnostics.
+No per-tick heap allocation within command matching; debug text and log
+formatting are separate. Durations and expiry counters do not allocate
+history proportional to authored command time.
+
+Read-only reports and deterministic traces:
+
+    cargo run --locked --target x86_64-pc-windows-msvc -- --content-root "D:\Your KOFM folder" --command-audit
+
+    cargo run --locked --target x86_64-pc-windows-msvc -- --content-root "D:\Your KOFM folder" --character-commands "chars\Your Character\Your Character.def"
+
+    cargo run --locked --target x86_64-pc-windows-msvc -- --content-root "D:\Your KOFM folder" --command-trace "chars\Your Character\Your Character.def" "D*3,DF*2,F+a,N*10"
+
+Trace inputs use right-facing relative directions (N for neutral), optional
+tick counts, and + chords. They are synthetic command inputs, not moves.
+No dependencies or external runtime DLLs added. See docs/PHASE4C-TESTS.md.
