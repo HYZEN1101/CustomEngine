@@ -1,5 +1,5 @@
 # Custom Engine — Phase 2C
-Version 0.2.9. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+Version 0.3.0. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -383,3 +383,30 @@ palette owner; unrelated owners stay unchanged. Archives without group 0
 retain their earlier first-record fallback. Duplicate color slots from the
 DEF stay selectable and are not deduplicated. The v0.2.8 cache and playback
 behavior are preserved.
+
+## Phase 3A — Battle renderer workbench (v0.3.0)
+
+From Match Preview, press Enter (or select the confirmation button) to launch
+the selected fighters and arena in the same window. This is a live visual
+workbench, not a match: idle AIR playback, original sprite axes, stage spawn
+positions, local coordinate and literal size scales, selected palettes and
+stage foreground ordering are implemented. No CNS/CMD controller execution,
+collision, life, attacks, AI, shadows, reflections, HUD, or battle BGM yet.
+
+A/D and left/right move the two visual anchors (or use the D-pad on up to two
+controllers). J/L and I/K pan the camera within the configured bounds. Space
+pauses, N steps one tick, R resets, F2 shows axes and diagnostics, F11 toggles
+fullscreen, and Esc returns to the same match review. Windowed mouse Back and
+controller East/Back also return; controller Start pauses.
+
+The first battle reference compositor uses a maximum 320x240 aspect-preserving
+framebuffer and nearest-neighbor SDL presentation. Native sprite pixels remain
+in memory without portrait downsampling; a GPU sprite path and higher battle
+resolution are future subphases. Battle loading and composition run on a single
+cancellable worker, avoiding input/render-thread stalls. A complete warmed
+stage scene is shared; otherwise a match stage has a 32 MiB decoded-pixel
+budget. Each distinct idle asset has a 16 MiB decoded-pixel budget plus palette
+tables. Mirror selections share one asset; only playback state and color
+choices differ. Camera movement invalidates only the cached static background.
+Foreground layers always compose after actors. Asset files remain read only.
+See docs/PHASE3A-TESTS.md.

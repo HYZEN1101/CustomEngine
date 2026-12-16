@@ -150,14 +150,33 @@ impl Prepared {
     pub fn portrait_candidates(
         &self,
         root: &Path,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<(i32, Animation)>, String> {
+        self.idle_candidates(root, cancelled, true)
+    }
+
+    /// The actual battle workbench must not inherit a UI-only preview opt-out
+    /// or a custom pose override. Use the discovered state-0 hints and AIR 0.
+    pub fn battle_candidates(
+        &self,
+        root: &Path,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<(i32, Animation)>, String> {
+        self.idle_candidates(root, cancelled, false)
+    }
+
+    fn idle_candidates(
+        &self,
+        root: &Path,
         mut cancelled: impl FnMut() -> bool,
+        preview_override: bool,
     ) -> Result<Vec<(i32, Animation)>, String> {
         if self.kind == Kind::Stage {
             return Ok(vec![]);
         }
-        let explicit = self
-            .def
-            .get("customengine preview", "action")
+        let explicit = preview_override
+            .then(|| self.def.get("customengine preview", "action"))
+            .flatten()
             .map(|v| {
                 v.trim()
                     .parse::<i32>()

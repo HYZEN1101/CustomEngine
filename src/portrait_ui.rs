@@ -501,6 +501,13 @@ impl<'a> PortraitPreviews<'a> {
         // jobs instead of repeatedly restarting a nearly complete decode.
         self.queue.replace(desired);
     }
+    pub fn suspend(&mut self) {
+        self.queue.replace(Vec::new());
+        self.active.clear();
+        self.pose_active.clear();
+        self.visible.clear();
+        self.dirty = true;
+    }
     pub fn update(&mut self, catalog: &Catalog, menu: &Menu, log: &mut Logger) {
         self.requests(catalog, menu);
         // Consuming at most two results keeps the UI work bounded.

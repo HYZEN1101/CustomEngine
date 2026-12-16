@@ -13,6 +13,8 @@ use std::{
 };
 
 pub const SCENE_BYTES: usize = 16 * 1024 * 1024;
+pub const BATTLE_STAGE_BYTES: usize = 32 * 1024 * 1024;
+pub const BATTLE_SIZE: (u32, u32) = (320, 240);
 const MAX_LAYERS: usize = 128;
 const MAX_SPRITES: usize = 256;
 const MAX_CONTROLLERS: usize = 256;
@@ -148,7 +150,7 @@ struct Controller {
     value: i32,
     sine: [f32; 3],
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub x: f32,
     pub y: f32,
@@ -433,6 +435,18 @@ impl Bitmap {
             BitmapData::Rgba(_) => None,
         }
     }
+    fn actor_pixel(&self, x: usize, y: usize, palette: Option<&[[u8; 4]]>) -> [u8; 4] {
+        if let (Some(p), Some(i)) = (palette, self.palette_index(x, y)) {
+            if let Some(color) = p.get(i as usize) {
+                let mut c = *color;
+                if i == 0 {
+                    c[3] = 0;
+                }
+                return c;
+            }
+        }
+        self.pixel(x, y, true)
+    }
     pub(crate) fn pixel(&self, x: usize, y: usize, mask: bool) -> [u8; 4] {
         let i = y * self.w as usize + x;
         match &self.data {
@@ -457,14 +471,34 @@ pub struct StageScene {
     animated: bool,
     // Static prefix in painter order, cached only at the fixed preview camera.
     prefix: usize,
+    battle_prefix: usize,
     preview_base: OnceLock<Pixels>,
 }
 impl StageScene {
     /// The caller owns the archive and can cancel between individual sprite reads.
     pub fn load(
         definition: StageDefinition,
+        decode: impl FnMut(Id) -> Result<Bitmap, String>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Self, String> {
+        Self::load_bounded(definition, decode, cancelled, SCENE_BYTES, MAX_SPRITES)
+    }
+
+    /// Match workbench permits a larger asset budget than a thumbnail scene.
+    pub fn load_battle(
+        definition: StageDefinition,
+        decode: impl FnMut(Id) -> Result<Bitmap, String>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<Self, String> {
+        Self::load_bounded(definition, decode, cancelled, BATTLE_STAGE_BYTES, 512)
+    }
+
+    fn load_bounded(
+        definition: StageDefinition,
         mut decode: impl FnMut(Id) -> Result<Bitmap, String>,
         mut cancelled: impl FnMut() -> bool,
+        budget: usize,
+        sprite_limit: usize,
     ) -> Result<Self, String> {
         let mut ids = BTreeSet::new();
         // Prioritize actual layer sprites ahead of secondary animation frames.
@@ -498,15 +532,15 @@ impl StageScene {
         let mut warnings = definition.warnings.clone();
         let mut sprites = BTreeMap::new();
         let mut bytes = 0;
-        if ordered.len() > MAX_SPRITES {
+        if ordered.len() > sprite_limit {
             warn(&mut warnings, "Stage sprite count limit reached".into());
         }
-        for id in ordered.into_iter().take(MAX_SPRITES) {
+        for id in ordered.into_iter().take(sprite_limit) {
             if cancelled() {
                 return Err("Cancelled".into());
             }
             match decode(id) {
-                Ok(bitmap) if bytes + bitmap.bytes() <= SCENE_BYTES => {
+                Ok(bitmap) if bytes + bitmap.bytes() <= budget => {
                     bytes += bitmap.bytes();
                     sprites.insert(id, bitmap);
                 }
@@ -564,6 +598,15 @@ impl StageScene {
         } else {
             0
         };
+        // Only backgrounds may be flattened before the fighter draw pass.
+        // Even a completely static foreground must stay above the fighters.
+        let battle_prefix = definition
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.front)
+            .take_while(|(i, _)| !dynamic[*i])
+            .count();
         Ok(Self {
             definition,
             sprites,
@@ -571,6 +614,7 @@ impl StageScene {
             warnings,
             animated,
             prefix,
+            battle_prefix,
             preview_base: OnceLock::new(),
         })
     }
@@ -598,6 +642,12 @@ impl StageScene {
     }
     pub fn camera(&self) -> Camera {
         self.definition.camera
+    }
+    pub fn localcoord(&self) -> (f32, f32) {
+        self.definition.localcoord
+    }
+    pub fn ground(&self) -> f32 {
+        self.definition.zoffset
     }
     pub fn preview_size(&self, limit: (u32, u32)) -> (u32, u32) {
         let (w, h) = self.definition.localcoord;
@@ -781,6 +831,184 @@ fn tile_step(size: u32, spacing: f32, action: bool) -> f32 {
     }
 }
 
+/// One actor draw from a native sprite, in stage-world coordinate units.
+/// Positive facing is right. AIR offsets and the selected sprite axis remain
+/// in character-local pixels, then pass through the same scale/camera as the stage.
+#[derive(Clone, Copy)]
+pub struct WorldSprite<'a> {
+    pub bitmap: &'a Bitmap,
+    pub frame: Frame,
+    pub position: (f32, f32),
+    pub scale: (f32, f32),
+    pub facing: i8,
+    pub palette: Option<&'a [[u8; 4]]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteProjection {
+    pub origin: (f32, f32),
+    pub rect: (f32, f32, f32, f32),
+    pub flip_x: bool,
+    pub flip_y: bool,
+}
+
+pub fn project_origin(
+    local: (f32, f32),
+    ground: f32,
+    camera: Camera,
+    position: (f32, f32),
+) -> (f32, f32) {
+    let zoom = camera.zoom.clamp(0.25, 4.);
+    (
+        local.0 * 0.5 + (position.0 - camera.x) * zoom,
+        ground + (position.1 - camera.y) * zoom,
+    )
+}
+
+impl WorldSprite<'_> {
+    pub fn project(&self, local: (f32, f32), ground: f32, camera: Camera) -> SpriteProjection {
+        let origin = project_origin(local, ground, camera, self.position);
+        let zoom = camera.zoom.clamp(0.25, 4.);
+        let sx = (self.scale.0.abs() * zoom).clamp(0.01, 64.);
+        let sy = (self.scale.1.abs() * zoom).clamp(0.01, 64.);
+        let b = self.bitmap;
+        let facing_left = self.facing < 0;
+        let flip_x = self.frame.flip_x ^ facing_left;
+        let flip_y = self.frame.flip_y;
+        let ax = if flip_x {
+            b.w as f32 - b.axis.0 as f32
+        } else {
+            b.axis.0 as f32
+        };
+        let ay = if flip_y {
+            b.h as f32 - b.axis.1 as f32
+        } else {
+            b.axis.1 as f32
+        };
+        let ox = self.frame.x as f32 * sx * if facing_left { -1. } else { 1. };
+        let oy = self.frame.y as f32 * sy;
+        SpriteProjection {
+            origin,
+            rect: (
+                origin.0 + ox - ax * sx,
+                origin.1 + oy - ay * sy,
+                b.w as f32 * sx,
+                b.h as f32 * sy,
+            ),
+            flip_x,
+            flip_y,
+        }
+    }
+}
+
+fn draw_world_sprite(
+    output: &mut [u8],
+    size: (u32, u32),
+    local: (f32, f32),
+    ground: f32,
+    camera: Camera,
+    actor: &WorldSprite<'_>,
+) {
+    let p = actor.project(local, ground, camera);
+    let (x, y, dw, dh) = p.rect;
+    if ![x, y, dw, dh].into_iter().all(f32::is_finite) || dw <= 0. || dh <= 0. {
+        return;
+    }
+    let (w, h) = size;
+    let (sx, sy) = (local.0 / w as f32, local.1 / h as f32);
+    let (bw, bh) = actor.bitmap.size();
+    let x0 = (x / sx).floor().clamp(0., w as f32) as usize;
+    let x1 = ((x + dw) / sx).ceil().clamp(0., w as f32) as usize;
+    let y0 = (y / sy).floor().clamp(0., h as f32) as usize;
+    let y1 = ((y + dh) / sy).ceil().clamp(0., h as f32) as usize;
+    let mode = actor.frame.stage_blend.unwrap_or(StageBlend::Normal);
+    let mut xs = [None; BATTLE_SIZE.0 as usize];
+    for (ix, sample) in xs.iter_mut().enumerate().take(x1).skip(x0) {
+        *sample = sample_axis(
+            (ix as f32 + 0.5) * sx,
+            x,
+            dw / bw as f32,
+            bw,
+            0,
+            0.,
+            p.flip_x,
+        );
+    }
+    for iy in y0..y1 {
+        let Some(src_y) = sample_axis(
+            (iy as f32 + 0.5) * sy,
+            y,
+            dh / bh as f32,
+            bh,
+            0,
+            0.,
+            p.flip_y,
+        ) else {
+            continue;
+        };
+        let row = &mut output[(iy * w as usize + x0) * 4..(iy * w as usize + x1) * 4];
+        for (dst, ix) in row.chunks_exact_mut(4).zip(&xs[x0..x1]) {
+            if let Some(src_x) = *ix {
+                blend(
+                    dst,
+                    actor.bitmap.actor_pixel(src_x, src_y, actor.palette),
+                    mode,
+                );
+            }
+        }
+    }
+}
+
+/// Independent match framebuffer cache. Camera changes invalidate only the
+/// flattened static background, not the stage's sprite data or animation.
+pub struct BattleSurface<'a> {
+    scene: &'a StageScene,
+    camera: Option<Camera>,
+    base: Option<Pixels>,
+}
+impl<'a> BattleSurface<'a> {
+    pub fn new(scene: &'a StageScene) -> Self {
+        Self {
+            scene,
+            camera: None,
+            base: None,
+        }
+    }
+    pub fn render(
+        &mut self,
+        state: &StageInstance,
+        camera: Camera,
+        actors: &[WorldSprite<'_>],
+    ) -> Result<Pixels, String> {
+        let scene = self.scene;
+        let (w, h) = scene.preview_size(BATTLE_SIZE);
+        if self.camera != Some(camera) {
+            self.base = None;
+            self.camera = Some(camera);
+        }
+        if scene.battle_prefix > 0 && self.base.is_none() {
+            self.base = Some(scene.render_range(
+                state,
+                camera,
+                w,
+                h,
+                0..scene.battle_prefix,
+                None,
+                None,
+            )?);
+        }
+        scene.render_range(
+            state,
+            camera,
+            w,
+            h,
+            scene.battle_prefix..usize::MAX,
+            self.base.as_ref(),
+            Some(actors),
+        )
+    }
+}
+
 impl StageScene {
     /// Render at a bounded preview size. No full-size stage framebuffer or GPU
     /// context is allocated; the output is opaque RGBA in painter's order.
@@ -791,7 +1019,10 @@ impl StageScene {
         w: u32,
         h: u32,
     ) -> Result<Pixels, String> {
-        self.render_range(state, camera, w, h, 0..usize::MAX, None)
+        if w == 0 || h == 0 || w > 256 || h > 192 {
+            return Err("Stage preview dimensions exceed bounds".into());
+        }
+        self.render_range(state, camera, w, h, 0..usize::MAX, None, None)
     }
 
     fn render_range(
@@ -802,9 +1033,10 @@ impl StageScene {
         h: u32,
         range: std::ops::Range<usize>,
         base: Option<&Pixels>,
+        actors: Option<&[WorldSprite<'_>]>,
     ) -> Result<Pixels, String> {
-        if w == 0 || h == 0 || w > 256 || h > 192 {
-            return Err("Stage preview dimensions exceed bounds".into());
+        if w == 0 || h == 0 || w > BATTLE_SIZE.0 || h > BATTLE_SIZE.1 {
+            return Err("Stage framebuffer dimensions exceed bounds".into());
         }
         if state.layers.len() != self.definition.layers.len() {
             return Err("Stage instance mismatch".into());
@@ -837,6 +1069,20 @@ impl StageScene {
         }
         let mut order = 0;
         for front in [false, true] {
+            if front {
+                if let Some(actors) = actors {
+                    for actor in actors {
+                        draw_world_sprite(
+                            &mut rgba,
+                            (w, h),
+                            d.localcoord,
+                            d.zoffset,
+                            camera,
+                            actor,
+                        );
+                    }
+                }
+            }
             for (i, (l, s)) in d.layers.iter().zip(&state.layers).enumerate() {
                 if l.front != front {
                     continue;
@@ -906,7 +1152,7 @@ impl StageScene {
                 });
                 let x_samples = |row_scale: f32| {
                     let origin_x = px - ax * row_scale;
-                    let mut samples = [None; 256];
+                    let mut samples = [None; BATTLE_SIZE.0 as usize];
                     for (x, out) in samples.iter_mut().enumerate().take(w as usize) {
                         let wx = (x as f32 + 0.5) * sx;
                         if clip.is_some_and(|c| wx < c.0 || wx >= c.2) {
@@ -982,7 +1228,7 @@ impl StageScene {
         let base = if let Some(base) = self.preview_base.get() {
             base
         } else {
-            let base = self.render_range(state, self.camera(), w, h, 0..self.prefix, None)?;
+            let base = self.render_range(state, self.camera(), w, h, 0..self.prefix, None, None)?;
             self.preview_base.get_or_init(|| base)
         };
         self.render_range(
@@ -992,6 +1238,7 @@ impl StageScene {
             h,
             self.prefix..usize::MAX,
             Some(base),
+            None,
         )
     }
 }

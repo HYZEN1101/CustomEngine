@@ -22,6 +22,7 @@ pub enum Outcome {
     Confirm,
     Cancel,
     Studio,
+    Workbench,
     Exit,
 }
 
@@ -141,7 +142,17 @@ impl Menu {
                 self.change(Screen::Review, 0);
             }
             Screen::Review => {
-                self.status = "Match setup complete. Combat runtime is not implemented yet.".into();
+                if self.fighters.iter().all(|&i| {
+                    i.and_then(|i| catalog.slots.get(i))
+                        .is_some_and(|s| !s.empty && s.resolved.is_some())
+                }) && self
+                    .stage
+                    .and_then(|i| catalog.stages.get(i))
+                    .is_some_and(|s| s.resolved.is_some())
+                {
+                    return Outcome::Workbench;
+                }
+                self.status = "Select two installed fighters and an arena.".into();
                 return Outcome::None;
             }
             Screen::Options => {
@@ -223,6 +234,8 @@ mod tests {
         menu.confirm(&catalog);
         assert_eq!(menu.screen, Screen::Review);
         assert_eq!(menu.stage, Some(0));
+        assert_eq!(menu.confirm(&catalog), Outcome::Workbench);
+        assert_eq!(menu.screen, Screen::Review);
         assert_eq!(menu.back(), Outcome::Cancel);
         assert_eq!(menu.screen, Screen::Stage);
         menu.back();

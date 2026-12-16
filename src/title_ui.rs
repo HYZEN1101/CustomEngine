@@ -1,6 +1,7 @@
 //! Original game frontend. Imported layers are rendered behind our own interface.
 use crate::content_ui;
 use custom_engine::{
+    battle::VisualInput,
     catalog::{Catalog, Def, resolve},
     core::{FixedClock, LOGICAL_HEIGHT, LOGICAL_WIDTH, logical_point},
     diagnostics::Logger,
@@ -12,7 +13,7 @@ use custom_engine::{
 use sdl3::{
     event::{Event, WindowEvent},
     gamepad::{Button, Gamepad},
-    keyboard::Keycode,
+    keyboard::{Keycode, Scancode},
     mouse::MouseButton,
     pixels::{Color, PixelFormat},
     render::{
@@ -394,6 +395,7 @@ fn title(
     let mut last_frame = Instant::now();
     let mut frames = 0_u64;
     let mut launch = Launch::Exit;
+    let mut battle: Option<crate::battle_ui::Workbench<'_>> = None;
     'running: loop {
         let frame_start = Instant::now();
         let advance = clock.advance(frame_start.saturating_duration_since(last_frame));
@@ -437,11 +439,35 @@ fn title(
                     keycode: Some(key),
                     repeat: false,
                     ..
+                } if focused && battle.is_some() => {
+                    if key == Keycode::Escape {
+                        battle = None;
+                    } else if let Some(b) = &mut battle {
+                        b.key(key);
+                    }
+                    Outcome::None
+                }
+                Event::KeyDown {
+                    keycode: Some(key),
+                    repeat: false,
+                    ..
                 } if focused => match key {
                     Keycode::Q => previews.cycle_palette(&mut menu, -1),
                     Keycode::E => previews.cycle_palette(&mut menu, 1),
                     _ => key_action(&mut menu, catalog, key),
                 },
+                Event::ControllerButtonDown { which, button, .. }
+                    if focused && battle.is_some() && pads.contains_key(&which) =>
+                {
+                    if matches!(button, Button::East | Button::Back) {
+                        battle = None;
+                    } else if button == Button::Start {
+                        if let Some(b) = &mut battle {
+                            b.key(Keycode::Space);
+                        }
+                    }
+                    Outcome::None
+                }
                 Event::ControllerButtonDown { which, button, .. }
                     if focused && pads.contains_key(&which) =>
                 {
@@ -472,6 +498,24 @@ fn title(
                     pads.remove(&which);
                     Outcome::None
                 }
+                Event::MouseButtonDown {
+                    mouse_btn: MouseButton::Left,
+                    x,
+                    y,
+                    ..
+                } if battle.is_some()
+                    && focused
+                    && !fullscreen_requested
+                    && canvas.window().fullscreen_state() == FullscreenType::Off =>
+                {
+                    if logical_point(canvas.window().size(), x, y)
+                        .is_some_and(|(x, y)| x >= 546 && y >= 446)
+                    {
+                        battle = None;
+                    }
+                    Outcome::None
+                }
+                Event::MouseButtonDown { .. } if battle.is_some() => Outcome::None,
                 Event::MouseButtonDown {
                     mouse_btn: MouseButton::Left,
                     x,
@@ -508,7 +552,9 @@ fn title(
                     player.play(match outcome {
                         Outcome::Move => scene.cue_move,
                         Outcome::Cancel => scene.cue_cancel,
-                        Outcome::Confirm | Outcome::Studio => scene.cue_confirm,
+                        Outcome::Confirm | Outcome::Studio | Outcome::Workbench => {
+                            scene.cue_confirm
+                        }
                         _ => None,
                     });
                 }
@@ -519,20 +565,58 @@ fn title(
                     launch = Launch::Studio;
                     break 'running;
                 }
+                Outcome::Workbench if battle.is_none() => {
+                    if let Some(index) = menu.stage {
+                        let (archives, cached) = previews.battle_resources(index);
+                        match crate::battle_ui::Workbench::start(
+                            root, catalog, &menu, &creator, archives, cached,
+                        ) {
+                            Ok(workbench) => battle = Some(workbench),
+                            Err(e) => {
+                                log.info(format!("Battle launch: {e}"));
+                                menu.status = e;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         let fullscreen =
             fullscreen_requested || canvas.window().fullscreen_state() != FullscreenType::Off;
         mouse.show_cursor(!fullscreen);
-        let (r, g, b) = scene.background;
-        canvas.set_draw_color(Color::RGB(r, g, b));
-        canvas.clear();
-        if let Some(a) = &archive {
-            draw_layers(&mut canvas, &scene, a, &sprite_index, &mut cache, tick, log)?;
+        if let Some(workbench) = &mut battle {
+            let mut input = VisualInput::default();
+            if focused {
+                let keys = pump.keyboard_state();
+                let axis = |left, right| {
+                    i8::from(keys.is_scancode_pressed(right))
+                        - i8::from(keys.is_scancode_pressed(left))
+                };
+                input.horizontal = [
+                    axis(Scancode::A, Scancode::D),
+                    axis(Scancode::Left, Scancode::Right),
+                ];
+                input.camera_x = axis(Scancode::J, Scancode::L);
+                input.camera_y = axis(Scancode::I, Scancode::K);
+                for (i, pad) in pads.values().take(2).enumerate() {
+                    let horizontal = i8::from(pad.button(Button::DPadRight))
+                        - i8::from(pad.button(Button::DPadLeft));
+                    input.horizontal[i] = (input.horizontal[i] + horizontal).clamp(-1, 1);
+                }
+            }
+            workbench.input(input);
+            workbench.draw(&mut canvas, log)?;
+        } else {
+            let (r, g, b) = scene.background;
+            canvas.set_draw_color(Color::RGB(r, g, b));
+            canvas.clear();
+            if let Some(a) = &archive {
+                draw_layers(&mut canvas, &scene, a, &sprite_index, &mut cache, tick, log)?;
+            }
+            draw_interface(&mut canvas, catalog, &menu, fullscreen, cues.is_some())?;
+            previews.draw(&mut canvas, catalog, &menu, log)?;
         }
-        draw_interface(&mut canvas, catalog, &menu, fullscreen, cues.is_some())?;
-        previews.draw(&mut canvas, catalog, &menu, log)?;
         if !canvas.present() {
             return Err(sdl3::get_error().to_string());
         }
@@ -544,6 +628,7 @@ fn title(
             thread::sleep(delay);
         }
     }
+    drop(battle);
     previews.report(log);
     mouse.show_cursor(true);
     if smoke_frames.is_some_and(|n| frames < u64::from(n)) {
@@ -1123,7 +1208,7 @@ fn draw_interface(
                 35.,
                 369.,
                 alert(),
-                "Preview only - combat runtime not implemented.",
+                "Enter: start battle rendering test.",
                 70,
             )?;
         }

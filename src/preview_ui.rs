@@ -1137,6 +1137,24 @@ impl<'a> PreviewCache<'a> {
         Some(e)
     }
 
+    pub fn battle_resources(
+        &mut self,
+        index: usize,
+    ) -> (Arc<ArchiveCache>, Option<Arc<StageScene>>) {
+        let scene = self
+            .entries
+            .get(&Key(Kind::Stage, index))
+            .and_then(|entry| entry.scene.as_ref())
+            .filter(|scene| scene.warnings().is_empty())
+            .cloned();
+        self.queue.replace(Vec::new());
+        self.stage_queue.replace(Vec::new());
+        self.animator.select(None);
+        self.portrait_previews.suspend();
+        self.dirty = true;
+        (Arc::clone(&self.archives), scene)
+    }
+
     pub fn cycle_palette(&self, menu: &mut Menu, delta: isize) -> custom_engine::menu::Outcome {
         use custom_engine::menu::Outcome;
         if !menu.animate || !matches!(menu.screen, Screen::FighterOne | Screen::FighterTwo) {
@@ -1518,7 +1536,7 @@ impl<'a> PreviewCache<'a> {
             30.,
             375.,
             Color::RGB(255, 174, 112),
-            "Match preview only - combat runtime not implemented.",
+            "Enter: launch battle renderer test (no combat yet).",
             72,
         )?;
         Ok(())

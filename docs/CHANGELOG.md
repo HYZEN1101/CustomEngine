@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 — Phase 3A: battle rendering workbench
+- Match Review launches a same-window, cancellable native-sprite workbench with selected fighter palettes, shared mirror assets, stage start positions, AIR idle clocks, world-facing/axes, literal character size scaling, and background/foreground draw passes.
+- 60 Hz bounded worker with a 320x240 aspect-preserving CPU reference compositor, static background and camera invalidation, SDL texture presentation, pause/step/reset and visual movement controls.
+- Existing menu/preview caches remain bounded. No new dependencies, content edits, combat simulation or battle audio in this increment.
+
 ## 0.2.9 — Phase 2E: legacy portrait-first palette ownership
 - SFF1 character palette selection prefers the base stance (0,0) owner, or the first available group 0 owner, instead of assuming the first archive record belongs to the fighter. Independent portrait/effect palettes remain untouched.
 - Preserve authored duplicate ACT slot aliases and SFF2 behavior. No new dependencies or asset edits.
