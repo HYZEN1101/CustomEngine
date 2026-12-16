@@ -1,5 +1,5 @@
 # Custom Engine — Phase 2C
-Version 0.2.5. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+Version 0.2.6. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -287,3 +287,58 @@ a stationary animated stage for comparison. This remains a CPU preview
 compositor, not the future full-resolution battle renderer.
 
 See docs/PHASE2D2-PERFORMANCE-TESTS.md.
+
+## Phase 2D.3 — Animated character previews (v0.2.6)
+
+The character selection detail panel and the two fighter panels in match
+review can now animate a character's AIR action. The default is idle
+action 0, independent from combat scripts. The existing 9000,0 grid
+thumbnails and 9000,1 large portraits stay in place while a live
+preview loads or if the animation is unsupported. The engine does not
+try to animate the entire roster grid.
+
+Optional character-local metadata (only edit a DEF yourself if you want
+to override the default; the engine remains read-only):
+
+```ini
+[CustomEngine Preview]
+action = 0
+```
+
+Use another existing AIR action number for a dedicated presentation
+animation, or `action = -1` to display only the authored static portrait.
+The character's AIR offsets, sprite axes, H/V flips, loop point, frame
+durations, held and blank frames are honored. The stable bounds across
+the complete action prevent automatic zoom/position changes when frames
+change. Indexed transparency is preserved, and ordinary additive and
+source-alpha AIR blending is approximated with the existing SDL blend
+modes. Custom palette/ACT overrides, runtime helpers, explods,
+interpolated AIR transforms, CNS/ZSS scripts and combat AI are not yet
+executed. A character may therefore appear simpler than its in-match idle
+state, or use its static portrait if the requested AIR action is absent,
+unsupported or exceeds the preview budget.
+
+Performance:
+- The existing 60 Hz menu loop drives each visible animation's AIR
+  timeline. A frame's authored duration may be several ticks; a texture
+  is updated only when its visual changes, not 60 uploads/sec regardless
+  of content.
+- One background animation loader reads only the referenced action and
+  sprite payloads; it uses the already shared SFF directory cache.
+  It prioritizes the highlighted fighter, then selected fighters and
+  adjacent valid slots. Confirmed fighters are warmed during stage select.
+- At most 6 desired animations, 128 distinct visual frames and 1,024
+  timeline frames per animation. Raw decoded sprite data per job is
+  limited to 16 MiB. Complete normalized frame pixels are limited to
+  4 MiB per animation (max 240x200 canvas; longer animations are
+  downscaled automatically) and 24 MiB retained across all characters.
+  64 result entries includes static/failed fallbacks. Two result slots,
+  one decoder, and decoder temporaries can briefly add memory.
+- At most two streaming textures, one per visible character, are active.
+  The tiny original static thumbnails and separate stage caches keep
+  their earlier budgets. Animated frames are not persisted to disk.
+- The Options toggle is now labelled "Menu Animation"; disabling it
+  returns fighter previews to static portraits and pauses background
+  and stage animation.
+
+See docs/PHASE2D3-TESTS.md for validation.

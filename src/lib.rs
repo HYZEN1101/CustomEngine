@@ -5,6 +5,7 @@ pub mod content;
 pub mod core;
 pub mod diagnostics;
 pub mod menu;
+pub mod portrait;
 pub mod preview_data;
 pub mod preview_disk;
 pub mod preview_jobs;

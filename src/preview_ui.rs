@@ -1,5 +1,5 @@
 //! Asynchronous, bounded menu artwork previews. SDL textures stay on the main thread.
-use crate::content_ui;
+use crate::{content_ui, portrait_ui::PortraitPreviews};
 use custom_engine::{
     catalog::Catalog,
     diagnostics::{Logger, process_memory},
@@ -144,7 +144,7 @@ fn load_job(
                 definition,
                 |id| {
                     let index = sprites.find(id).ok_or("Sprite not found")?;
-                    stage_bitmap(&mut sprites, index)
+                    sprite_bitmap(&mut sprites, index)
                 },
                 || job.cancel.load(Ordering::Acquire),
             );
@@ -300,7 +300,7 @@ fn truecolor_png(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Strin
     }
 }
 
-fn stage_bitmap(sprites: &mut SpriteFile, index: usize) -> Result<Bitmap, String> {
+pub(crate) fn sprite_bitmap(sprites: &mut SpriteFile, index: usize) -> Result<Bitmap, String> {
     let axis = sprites.axis(index).ok_or("Missing sprite axis")?;
     let image = sprites.decode(index)?;
     let (w, h) = (image.width, image.height);
@@ -603,6 +603,7 @@ pub struct PreviewCache<'a> {
     dirty: bool,
     last_disk_bytes: u64,
     animator: StageAnimator,
+    portrait_previews: PortraitPreviews<'a>,
     stage_names: BTreeMap<usize, String>,
     last_stage_report_frames: u64,
     last_stage_disk_bytes: u64,
@@ -687,6 +688,7 @@ impl<'a> PreviewCache<'a> {
         log.info(format!("Stage previews: 60 Hz target, dedicated loader, {} MiB scene LRU, {} MiB snapshot GPU budget, {} MiB disk still cache", STAGE_SCENE_CAP/1048576, STAGE_GPU_CAP/1048576, STAGE_DISK_CAP/1048576));
         log.info(format!("Preview loader: {count} workers, priority queue, warmup={warmup}, disk cache={} ({} MiB limit), {} MiB GPU preview budget",
             disk.lock().unwrap().is_some(),DISK_BUDGET/1048576,GPU_CAP/1048576));
+        let portrait_previews = PortraitPreviews::new(root, creator, Arc::clone(&archives), log);
         Self {
             creator,
             queue,
@@ -708,6 +710,7 @@ impl<'a> PreviewCache<'a> {
             dirty: true,
             last_disk_bytes: 0,
             animator: StageAnimator::new(),
+            portrait_previews,
             stage_names: BTreeMap::new(),
             last_stage_report_frames: 0,
             last_stage_disk_bytes: 0,
@@ -1061,6 +1064,7 @@ impl<'a> PreviewCache<'a> {
         log.info(format!("Stage stats: selection hits={}, misses={}, cached stills={}, scene/snapshot evictions={}, entries={}, queued={stage_queued}, active={stage_active}; retained scenes={:.2} MiB, GPU={:.2} MiB, disk={:.2} MiB; animated frames={}, window FPS={fps:.1}, mean render={render_ms:.2} ms",
             s.stage_hits,s.stage_misses,s.stage_stills,s.stage_evictions,self.stage_entry_count(),self.stage_scene_bytes() as f64/1048576.,self.stage_gpu_bytes() as f64/1048576.,self.last_stage_disk_bytes as f64/1048576.,self.animator.frames));
         self.last_stage_report_frames = self.animator.frames;
+        self.portrait_previews.report(log);
         self.last_report = Instant::now();
         self.reported = s.complete + s.cancelled;
     }
@@ -1143,6 +1147,7 @@ impl<'a> PreviewCache<'a> {
         self.update_requests(catalog, menu);
         self.poll(log);
         self.animator.update(&mut self.entries, menu.animate, log);
+        self.portrait_previews.update(catalog, menu, log);
         match menu.screen {
             Screen::FighterOne | Screen::FighterTwo => self.roster(canvas, catalog, menu),
             Screen::Stage => self.stages(canvas, catalog, menu),
@@ -1187,21 +1192,29 @@ impl<'a> PreviewCache<'a> {
                 .slots
                 .get(menu.cursor)
                 .map_or("Character", |s| s.reference.as_str());
+            let live = self
+                .portrait_previews
+                .draw(canvas, menu.cursor, 20., 353., 96., 56.)?;
+            let animated_name = self.portrait_previews.name(menu.cursor).map(str::to_owned);
             let key = Key(Kind::Large, menu.cursor);
             let entry = self.get(key);
             if let Some(entry) = entry {
-                picture(canvas, entry, 20., 353., 96., 56.)?;
+                if !live {
+                    picture(canvas, entry, 20., 353., 96., 56.)?;
+                }
                 text(canvas, 126., 360., ink(), &entry.name, 60)?;
                 text(
                     canvas,
                     126.,
                     382.,
-                    if entry.texture.is_some() {
+                    if live || entry.texture.is_some() {
                         accent()
                     } else {
                         muted()
                     },
-                    if entry.texture.is_some() {
+                    if live {
+                        "LIVE PREVIEW - READY TO CONFIRM"
+                    } else if entry.texture.is_some() {
                         "READY TO CONFIRM"
                     } else {
                         "PORTRAIT UNAVAILABLE - READY TO CONFIRM"
@@ -1209,8 +1222,26 @@ impl<'a> PreviewCache<'a> {
                     60,
                 )?;
             } else {
-                text(canvas, 126., 360., ink(), fallback, 60)?;
-                text(canvas, 126., 382., muted(), "LOADING PORTRAIT...", 60)?;
+                text(
+                    canvas,
+                    126.,
+                    360.,
+                    ink(),
+                    animated_name.as_deref().unwrap_or(fallback),
+                    60,
+                )?;
+                text(
+                    canvas,
+                    126.,
+                    382.,
+                    if live { accent() } else { muted() },
+                    if live {
+                        "LIVE PREVIEW - READY TO CONFIRM"
+                    } else {
+                        "LOADING PORTRAIT..."
+                    },
+                    60,
+                )?;
             }
         }
         Ok(())
@@ -1342,13 +1373,32 @@ impl<'a> PreviewCache<'a> {
                 21,
             )?;
             if let Some(index) = *choice {
+                let live = self
+                    .portrait_previews
+                    .draw(canvas, index, x + 6., 145., 178., 156.)?;
+                let animated_name = self.portrait_previews.name(index).map(str::to_owned);
                 let key = Key(Kind::Large, index);
-
                 if let Some(e) = self.get(key) {
-                    picture(canvas, e, x + 6., 145., 178., 156.)?;
+                    if !live {
+                        picture(canvas, e, x + 6., 145., 178., 156.)?;
+                    }
                     text(canvas, x + 8., 315., ink(), &e.name, 21)?;
                 } else {
-                    text(canvas, x + 8., 315., muted(), "LOADING...", 21)?;
+                    text(
+                        canvas,
+                        x + 8.,
+                        315.,
+                        if live { ink() } else { muted() },
+                        if live {
+                            animated_name.as_deref().unwrap_or("FIGHTER")
+                        } else {
+                            "LOADING..."
+                        },
+                        21,
+                    )?;
+                }
+                if live {
+                    text(canvas, x + 8., 334., accent(), "ANIMATED PREVIEW", 21)?;
                 }
             }
         }

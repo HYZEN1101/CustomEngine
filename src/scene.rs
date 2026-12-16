@@ -89,11 +89,15 @@ impl Animation {
     }
 
     pub fn frame_at(&self, tick: u64) -> &Frame {
+        &self.frames[self.frame_index_at(tick)]
+    }
+
+    pub fn frame_index_at(&self, tick: u64) -> usize {
         if self.duration == 0 {
             return if self.held {
-                self.frames.last().expect("nonempty animation")
+                self.frames.len() - 1
             } else {
-                &self.frames[self.loop_start]
+                self.loop_start
             };
         }
         let t = if tick < self.duration || self.held {
@@ -101,21 +105,21 @@ impl Animation {
         } else {
             let loop_duration = self.duration.saturating_sub(self.loop_tick);
             if loop_duration == 0 {
-                return self.frames.last().expect("nonempty animation");
+                return self.frames.len() - 1;
             }
             self.loop_tick + (tick - self.loop_tick) % loop_duration
         };
         let mut end = 0;
-        for frame in &self.frames {
+        for (i, frame) in self.frames.iter().enumerate() {
             if frame.duration < 0 {
-                return frame;
+                return i;
             }
             end += frame.duration as u64;
             if t < end {
-                return frame;
+                return i;
             }
         }
-        self.frames.last().expect("nonempty animation")
+        self.frames.len() - 1
     }
 }
 
@@ -207,38 +211,47 @@ fn parse_frame(row: &str) -> Option<Frame> {
     })
 }
 
-pub fn animations(def: &Def) -> BTreeMap<i32, Animation> {
-    let mut result = BTreeMap::new();
-    for section in def
-        .sections
+fn action_section(section: &Section) -> Option<Animation> {
+    let mut frames = Vec::new();
+    let mut loop_start = 0;
+    for (_, row) in &section.lines {
+        if row.eq_ignore_ascii_case("loopstart") {
+            loop_start = frames.len();
+        } else if let Some(frame) = parse_frame(row) {
+            if frames.len() >= MAX_FRAMES {
+                break;
+            }
+            frames.push(frame);
+        }
+    }
+    Animation::new(frames, loop_start)
+}
+
+fn action_sections(def: &Def) -> impl Iterator<Item = (i32, &Section)> {
+    def.sections
         .iter()
         .filter(|s| s.name.starts_with("begin action "))
         .take(MAX_ACTIONS)
-    {
-        let Some(id) = section
-            .name
-            .strip_prefix("begin action ")
-            .and_then(|s| s.trim().parse().ok())
-        else {
-            continue;
-        };
-        let mut frames = Vec::new();
-        let mut loop_start = 0;
-        for (_, row) in &section.lines {
-            if row.eq_ignore_ascii_case("loopstart") {
-                loop_start = frames.len();
-            } else if let Some(frame) = parse_frame(row) {
-                if frames.len() >= MAX_FRAMES {
-                    break;
-                }
-                frames.push(frame);
-            }
-        }
-        if let Some(action) = Animation::new(frames, loop_start) {
-            result.insert(id, action);
-        }
-    }
-    result
+        .filter_map(|s| {
+            Some((
+                s.name.strip_prefix("begin action ")?.trim().parse().ok()?,
+                s,
+            ))
+        })
+}
+
+/// Parse only the requested character action; do not allocate the entire AIR library.
+pub fn animation(def: &Def, id: i32) -> Option<Animation> {
+    action_sections(def)
+        .filter(|(n, _)| *n == id)
+        .filter_map(|(_, s)| action_section(s))
+        .last()
+}
+
+pub fn animations(def: &Def) -> BTreeMap<i32, Animation> {
+    action_sections(def)
+        .filter_map(|(id, s)| Some((id, action_section(s)?)))
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

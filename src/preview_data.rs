@@ -1,7 +1,7 @@
 //! Read a selected manifest and just the requested sprite payload.
 use crate::{
     catalog::{Def, resolve},
-    scene::animations,
+    scene::{Animation, animation, animations},
     sprite_file::{ArchiveCache, Id, Image, SpriteFile},
 };
 use std::path::{Path, PathBuf};
@@ -73,7 +73,7 @@ fn character_preview(
     // A static idle frame is a fallback, not gameplay animation execution.
     if let Some(path) = air
         && let Ok(air) = Def::load(path)
-        && let Some(action) = animations(&air).remove(&0)
+        && let Some(action) = animation(&air, 0)
     {
         for id in action.frames.iter().filter_map(|f| f.sprite).take(8) {
             if let Some(i) = sprites.find(Id(id.0, id.1))
@@ -142,6 +142,29 @@ pub struct Prepared {
 impl Prepared {
     pub fn definition(&self) -> &Def {
         &self.def
+    }
+
+    /// An optional original engine-specific preview action. No character
+    /// scripts are evaluated, and the engine never edits the DEF.
+    pub fn portrait_animation(&self) -> Result<Option<(i32, Animation)>, String> {
+        if self.kind == Kind::Stage {
+            return Ok(None);
+        }
+        let id = match self.def.get("customengine preview", "action") {
+            Some(v) => v
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| "Invalid preview action")?,
+            None => 0,
+        };
+        if id < 0 {
+            return Ok(None);
+        }
+        let Some(path) = self.air.as_deref() else {
+            return Ok(None);
+        };
+        let air = Def::load(path)?;
+        Ok(animation(&air, id).map(|a| (id, a)))
     }
 
     pub fn open(&self, cache: Option<&ArchiveCache>) -> Result<(SpriteFile, bool), String> {

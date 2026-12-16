@@ -415,13 +415,19 @@ impl Bitmap {
             data: BitmapData::Rgba(rgba),
         })
     }
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         match &self.data {
             BitmapData::Indexed(p, c) => p.capacity() + c.capacity() * 4,
             BitmapData::Rgba(p) => p.capacity(),
         }
     }
-    fn pixel(&self, x: usize, y: usize, mask: bool) -> [u8; 4] {
+    pub fn size(&self) -> (u32, u32) {
+        (self.w, self.h)
+    }
+    pub fn axis(&self) -> (i16, i16) {
+        self.axis
+    }
+    pub(crate) fn pixel(&self, x: usize, y: usize, mask: bool) -> [u8; 4] {
         let i = y * self.w as usize + x;
         match &self.data {
             BitmapData::Indexed(p, c) => {

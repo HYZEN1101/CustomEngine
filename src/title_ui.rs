@@ -1111,12 +1111,10 @@ fn draw_interface(
         }
         Screen::Options => {
             rect(canvas, panel(), 14., 100., 612., 162.)?;
-            for (i, (name, enabled)) in [
-                ("MENU SOUNDS", menu.cues),
-                ("BACKGROUND ANIMATION", menu.animate),
-            ]
-            .into_iter()
-            .enumerate()
+            for (i, (name, enabled)) in
+                [("MENU SOUNDS", menu.cues), ("MENU ANIMATION", menu.animate)]
+                    .into_iter()
+                    .enumerate()
             {
                 let y = 112. + i as f32 * 48.;
                 rect(
