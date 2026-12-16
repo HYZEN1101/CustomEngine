@@ -88,6 +88,29 @@ impl Animation {
         })
     }
 
+    /// Effective position in the authored timeline, including LoopStart.
+    pub fn timeline_tick(&self, tick: u64) -> u64 {
+        if self.held || tick < self.duration {
+            return tick;
+        }
+        let cycle = self.duration.saturating_sub(self.loop_tick);
+        if cycle == 0 {
+            return self.duration;
+        }
+        self.loop_tick + (tick.saturating_sub(self.loop_tick)) % cycle
+    }
+    pub fn anim_time(&self, tick: u64) -> i32 {
+        if self.held {
+            return -(self.duration.saturating_sub(tick).clamp(1, i32::MAX as u64) as i32);
+        }
+        if tick >= self.duration && self.timeline_tick(tick) == self.loop_tick {
+            return 0;
+        }
+        -(self
+            .duration
+            .saturating_sub(self.timeline_tick(tick))
+            .min(i32::MAX as u64) as i32)
+    }
     pub fn frame_at(&self, tick: u64) -> &Frame {
         &self.frames[self.frame_index_at(tick)]
     }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.4 — Phase 4D: opt-in live state lab
+
+- Independent state/animation clocks, variables, command-backed triggers, bounded
+  supported state controllers, negative-state passes and deterministic reset.
+- F9 toggles live execution; per-player state/animation/control and fallback
+  status, source-located warnings and periodic execution statistics.
+- Worker-prepared, bounded shared action sprite cache; no new dependencies,
+  no combat/AI execution or changes to installed content.
+
 ## 0.4.3 — Phase 4C compatibility correction
 
 - Recover a single valid button followed by whitespace and an isolated dash

@@ -852,12 +852,14 @@ pub trait Context {
 pub struct Evaluator {
     random: u64,
     remaining: usize,
+    tick_remaining: Option<usize>,
 }
 impl Evaluator {
     pub fn new(seed: u64) -> Self {
         Self {
             random: seed,
             remaining: MAX_EVAL_STEPS,
+            tick_remaining: None,
         }
     }
     fn random(&mut self) -> i32 {
@@ -892,9 +894,24 @@ impl Evaluator {
         }
         Ok(v)
     }
+    pub(crate) fn begin_tick(&mut self, budget: usize) {
+        self.tick_remaining = Some(budget);
+    }
+    pub(crate) fn end_tick(&mut self) {
+        self.tick_remaining = None;
+    }
+    pub(crate) fn tick_exhausted(&self) -> bool {
+        self.tick_remaining == Some(0)
+    }
     fn charge(&mut self, depth: usize) -> Result<(), EvalError> {
         if depth >= MAX_DEPTH || self.remaining == 0 {
             return Err(EvalError::new("Expression evaluation budget exceeded"));
+        }
+        if let Some(left) = &mut self.tick_remaining {
+            if *left == 0 {
+                return Err(EvalError::new("Tick expression budget exceeded"));
+            }
+            *left -= 1;
         }
         self.remaining -= 1;
         Ok(())

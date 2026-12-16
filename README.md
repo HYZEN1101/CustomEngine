@@ -1,5 +1,5 @@
-# Custom Engine — Phase 4C
-Version 0.4.3. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4D
+Version 0.4.4. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -667,3 +667,65 @@ ones. Recovery/invalid row counts are separate from failed command definition
 counts. No source files are modified. Re-run the command audit to check
 coverage; contradictory AI-only sequences still require separate compatibility
 work.
+
+## Phase 4D — Opt-in live state lab (v0.4.4)
+
+The visual workbench still starts in its previous idle/manual-motion mode.
+Enter Match Preview, press Enter to open the workbench, then **F9** to reset
+and enable the live, 60 Hz state lab. F9 again restores the visual workbench;
+R resets the selected mode. F8 enables the command overlay and transition
+logging; F2 shows diagnostic information. Space pauses and N steps one tick.
+Release attack keys and sample neutral input after each reset. Try Z/X/C
+or V/B/G for P1, and 1–6 for P2, along with the existing movement controls.
+
+- Both players have independent live state numbers, previous state, state
+  time, control, authored animation/time, type/movetype/physics, variables,
+  position, velocity and deterministic random streams. Mirror matches
+  share immutable trigger/parameter/action plans and sprite artwork.
+- Initial entry is StateDef 0 (stand-in for the unimplemented round/intro
+  logic). Supported entry fields: type, movetype, physics, anim, ctrl,
+  velset. Positive duplicate IDs choose the first physical definition
+  in importer order (CNS, CMD, ST, numbered ST, common); this provisional
+  precedence needs compatibility testing. Negative blocks -3/-2/-1 run
+  in that order, source order within a block; a negative state transition
+  ends the remaining negative passes. The resulting positive state can
+  run that tick. A positive transition ends the old controller list;
+  its new state begins executing on the following tick.
+- Supported controllers: ChangeState (value, ctrl, anim), ChangeAnim
+  (value, elem), CtrlSet, VarSet/VarAdd (v/fv or explicit variable bank),
+  VelSet/VelAdd, PosSet/PosAdd, StateTypeSet, Null. Trigger assignments
+  on supported controllers work. Persistent=0 runs once per positive
+  state entry (negative blocks once per lab reset); persistent=N is a
+  tick cooldown. Malformed parameters, unavailable queries, unknown
+  state/action targets and unsupported controller types do not invent
+  results. Unsupported controller types are skipped before evaluating
+  their triggers.
+- Command queries read the independent Phase 4C command buffers; variables,
+  constants, time, AIR element timing, axis positions, opponent axis
+  distance and selected two-root entity queries use live data. RoundState=2,
+  RoundNo=1 and AILevel=0 are deliberate lab values. Missing entities and
+  hit results are empty; no AI autocommand injection. Other context queries
+  fail closed. AIR loops/holds and element timing are provisional.
+- Artwork for common and authored literal actions is loaded on the
+  cancellable battle loader; a shared indexed sprite can be reused across
+  actions. Up to 96 attempted actions / 512 decode attempts and 16 MiB
+  extra decoded pixels per unique fighter, 100,000 metadata frames,
+  and 8 MiB compiled controller parameter budget. Unsupported/missing or
+  over-budget action artwork displays an explicit IDLE FALLBACK notice;
+  intentional blank AIR frames stay blank. No disk writes to roster.
+- Bounds: 2,048 controller visits and 65,536 expression-node visits per
+  player per tick, 32 retained runtime warnings per match. A budget
+  limit is logged, not silently interpreted as complete execution.
+  F8/F2 logs transitions, first errors and periodic STATE counters.
+  All positions and velocities are bounded. PosAdd x and Vel x are
+  facing-relative; motion is axis-only, with stage horizontal constraints.
+
+This is not a full fight. No attack hit detection, collision boxes, damage,
+hit pause, projectile/helper/Explod execution, gameplay sound controllers,
+intro/round handling, gravity/landing, player push, full state ownership,
+or AI yet. Physics is stored as state metadata, not simulated; actual
+movement comes only from supported controllers. Characters that rely on
+unsupported triggers/controllers or custom initialization may not move or
+may get stuck. Do not modify installed characters to accommodate this lab.
+Phase 4E will build on it rather than treating this subset as compatibility
+certification.

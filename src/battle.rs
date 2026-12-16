@@ -110,6 +110,85 @@ impl Stance {
         Some((f, self.sprites.get(&Id(id.0, id.1))?))
     }
 }
+/// Extra action artwork, prepared off the render thread. Shared sprite ids
+/// cost memory only once; an incomplete action never appears as a valid pose.
+pub struct ActionVisuals {
+    sprites: BTreeMap<Id, RawSprite>,
+    ready: BTreeSet<i32>,
+    bytes: usize,
+}
+impl ActionVisuals {
+    pub fn load(
+        stance: &Stance,
+        program: &crate::state_runtime::RuntimeProgram,
+        mut decode: impl FnMut(Id) -> Result<(Bitmap, bool), String>,
+        cancel: &impl Fn() -> bool,
+    ) -> Self {
+        const BYTES: usize = 16 * 1024 * 1024;
+        const SPRITES: usize = 512;
+        const ACTIONS: usize = 96;
+        let mut result = Self {
+            sprites: BTreeMap::new(),
+            ready: BTreeSet::new(),
+            bytes: 0,
+        };
+        let mut attempts = 0;
+        let mut decodes = 0;
+        for action in program.action_ids() {
+            if cancel() || attempts >= ACTIONS || decodes >= SPRITES || result.bytes >= BYTES {
+                break;
+            }
+            let Some(timeline) = program.action(action) else {
+                continue;
+            };
+            attempts += 1;
+            let ids: BTreeSet<_> = timeline
+                .frames
+                .iter()
+                .filter(|f| f.duration != 0)
+                .filter_map(|f| f.sprite.map(|s| Id(s.0, s.1)))
+                .filter(|id| !stance.sprites.contains_key(id) && !result.sprites.contains_key(id))
+                .collect();
+            if ids.len() + result.sprites.len() > SPRITES || ids.len() + decodes > SPRITES {
+                continue;
+            }
+            let mut pending = BTreeMap::new();
+            let mut bytes = 0usize;
+            let mut complete = true;
+            for id in ids {
+                if cancel() {
+                    return result;
+                }
+                decodes += 1;
+                let Ok((bitmap, recolor)) = decode(id) else {
+                    complete = false;
+                    break;
+                };
+                bytes = bytes.saturating_add(bitmap.bytes());
+                if result.bytes.saturating_add(bytes) > BYTES {
+                    complete = false;
+                    break;
+                }
+                pending.insert(id, RawSprite { bitmap, recolor });
+            }
+            if complete {
+                result.bytes += bytes;
+                result.sprites.append(&mut pending);
+                result.ready.insert(action);
+            }
+        }
+        result
+    }
+    pub fn has(&self, action: i32) -> bool {
+        self.ready.contains(&action)
+    }
+    pub fn count(&self) -> usize {
+        self.ready.len()
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
 pub struct FighterAsset {
     pub name: String,
     pub geometry: FighterGeometry,
@@ -119,6 +198,40 @@ pub struct FighterAsset {
 impl FighterAsset {
     pub fn bytes(&self) -> usize {
         self.stance.bytes() + self.palette.bytes()
+    }
+    pub fn action_pose<'a>(
+        &'a self,
+        visuals: &'a ActionVisuals,
+        program: &crate::state_runtime::RuntimeProgram,
+        action: i32,
+        tick: u64,
+        stage_width: f32,
+        position: (f32, f32),
+        facing: i8,
+        palette: Option<u16>,
+    ) -> Option<WorldSprite<'a>> {
+        let frame = *program.action(action)?.frame_at(tick);
+        if frame.duration == 0 {
+            return None;
+        }
+        let id = frame.sprite.map(|s| Id(s.0, s.1))?;
+        let raw = self
+            .stance
+            .sprites
+            .get(&id)
+            .or_else(|| visuals.sprites.get(&id))?;
+        Some(WorldSprite {
+            bitmap: &raw.bitmap,
+            frame,
+            position,
+            scale: self.geometry.stage_scale(stage_width),
+            facing,
+            palette: if raw.recolor {
+                self.palette.colors(palette)
+            } else {
+                None
+            },
+        })
     }
     pub fn pose(
         &self,

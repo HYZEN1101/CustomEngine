@@ -7,7 +7,10 @@ use crate::{
 };
 use custom_engine::{
     audio::{AudioPlan, AudioSettings},
-    battle::{BattleLayout, BattleState, FighterAsset, FighterGeometry, Stance, VisualInput},
+    battle::{
+        ActionVisuals, BattleLayout, BattleState, FighterAsset, FighterGeometry, Stance,
+        VisualInput,
+    },
     catalog::{Catalog, Def, resolve},
     command::{CommandBank, CommandState, InputFrame},
     core::FixedClock,
@@ -19,6 +22,7 @@ use custom_engine::{
     script::CharacterScripts,
     sprite_file::{ArchiveCache, Id},
     stage_scene::{BattleSurface, StageDefinition, StageScene, project_origin},
+    state_runtime::{LiveMatch, RuntimeProgram},
 };
 use sdl3::{
     keyboard::Keycode,
@@ -75,6 +79,8 @@ struct Assets {
     expressions: [Option<Arc<CompiledTriggers>>; 2],
     commands: [Option<Arc<CommandBank>>; 2],
     script_errors: [Option<String>; 2],
+    runtime: [Option<Arc<RuntimeProgram>>; 2],
+    action_visuals: [Option<Arc<ActionVisuals>>; 2],
 }
 fn load_fighter(
     root: &Path,
@@ -183,6 +189,8 @@ fn load(
     let mut expressions = [None, None];
     let mut commands = [None, None];
     let mut script_errors = [None, None];
+    let mut runtime = [None, None];
+    let mut action_visuals = [None, None];
     for i in 0..2 {
         if cancel() {
             return Err("Cancelled".into());
@@ -192,12 +200,50 @@ fn load(
             expressions[1] = expressions[0].clone();
             commands[1] = commands[0].clone();
             script_errors[1] = script_errors[0].clone();
+            runtime[1] = runtime[0].clone();
+            action_visuals[1] = action_visuals[0].clone();
             continue;
         }
         match CharacterScripts::load(&request.root, &request.fighters[i], cancel) {
             Ok(package) => {
                 let compiled = CompiledTriggers::compile(&package, cancel)?;
-                expressions[i] = Some(Arc::new(compiled));
+                let compiled = Arc::new(compiled);
+                expressions[i] = Some(compiled.clone());
+                let (_, prepared) =
+                    preview_data::prepare(&request.root, &request.fighters[i], Kind::Large);
+                let build_runtime = || -> Result<_, String> {
+                    let prepared = prepared?;
+                    let air = prepared.air.as_ref().ok_or("AIR missing")?;
+                    let actions = custom_engine::scene::animations(&Def::load(air)?);
+                    let program =
+                        Arc::new(RuntimeProgram::build(&package, compiled, actions, cancel)?);
+                    let (mut sprites, _) = prepared.open(Some(archives))?;
+                    let fighter = if i == 0 { &first } else { &second };
+                    let visuals = ActionVisuals::load(
+                        &fighter.stance,
+                        &program,
+                        |id| {
+                            let index = sprites.find(id).ok_or("Action sprite missing")?;
+                            let recolor = sprites.uses_character_palette(index)
+                                && !fighter.palette.info.slots.is_empty();
+                            sprite_bitmap(&mut sprites, index).map(|b| (b, recolor))
+                        },
+                        cancel,
+                    );
+                    Ok((program, Arc::new(visuals)))
+                };
+                match build_runtime() {
+                    Ok((program, visuals)) => {
+                        runtime[i] = Some(program);
+                        action_visuals[i] = Some(visuals);
+                    }
+                    Err(e) => {
+                        if cancel() {
+                            return Err("Cancelled".into());
+                        }
+                        script_errors[i] = Some(format!("State runtime: {e}"));
+                    }
+                }
                 commands[i] = Some(Arc::new(CommandBank::compile(&package, cancel)?));
                 scripts[i] = Some(Arc::new(package));
             }
@@ -220,6 +266,8 @@ fn load(
         expressions,
         commands,
         script_errors,
+        runtime,
+        action_visuals,
     })
 }
 struct Info {
@@ -307,6 +355,11 @@ pub struct Workbench<'a> {
     pending_buttons: [u16; 2],
     command_states: [Option<CommandState>; 2],
     command_debug: bool,
+    live_enabled: bool,
+    live: Option<LiveMatch>,
+    live_diagnostics: usize,
+    last_states: [i32; 2],
+    live_logged_actions: std::collections::BTreeSet<(usize, i32)>,
     command_focused: bool,
     clock: FixedClock,
     last_frame: Instant,
@@ -373,6 +426,11 @@ impl<'a> Workbench<'a> {
             pending_buttons: [0; 2],
             command_states: [None, None],
             command_debug: false,
+            live_enabled: false,
+            live: None,
+            live_diagnostics: 0,
+            last_states: [0; 2],
+            live_logged_actions: Default::default(),
             command_focused: true,
             clock: FixedClock::default(),
             last_frame: Instant::now(),
@@ -469,6 +527,12 @@ impl<'a> Workbench<'a> {
             }
             Keycode::F2 => self.debug = !self.debug,
             Keycode::F8 => self.command_debug = !self.command_debug,
+            Keycode::F9 => {
+                if self.assets.is_some() {
+                    self.live_enabled = !self.live_enabled;
+                    self.reset = true;
+                }
+            }
             Keycode::F3 => {
                 if let (Some(a), Some(s)) = (&self.assets, &mut self.state) {
                     s.manual_camera = !s.manual_camera;
@@ -570,6 +634,17 @@ impl<'a> Workbench<'a> {
                     }
                 }
                 self.pending_buttons = [0; 2];
+                for i in 0..2 {
+                    if let (Some(p), Some(v)) = (&assets.runtime[i], &assets.action_visuals[i]) {
+                        log.info(format!("P{} live state plan: {} supported, {} unsupported, {} invalid, {} duplicate positive states excluded; {} AIR frames; {} actions render-ready, {:.2} MiB extra pixels",i+1,p.supported,p.unsupported,p.invalid,p.excluded_duplicates,p.action_frames,v.count(),v.bytes() as f64 / 1048576.));
+                    } else {
+                        log.info(format!(
+                            "P{} live state plan unavailable: {:?}",
+                            i + 1,
+                            assets.script_errors[i]
+                        ));
+                    }
+                }
                 for warning in &assets.audio.warnings {
                     log.info(format!("Battle audio: {warning}"));
                 }
@@ -613,8 +688,40 @@ impl<'a> Workbench<'a> {
                 audio.send(AudioCommand::Reset);
             }
             *s = BattleState::new(&a.stage, a.layout);
+            self.live = if self.live_enabled {
+                match (&a.runtime[0], &a.runtime[1]) {
+                    (Some(p), Some(q)) => {
+                        let scales = std::array::from_fn(|i| {
+                            f64::from(a.stage.localcoord().0 / a.fighters[i].geometry.local_width)
+                        });
+                        Some(LiveMatch::new(
+                            [p.clone(), q.clone()],
+                            s.positions,
+                            s.facing,
+                            scales,
+                            std::array::from_fn(|i| a.fighters[i].stance.action),
+                        ))
+                    }
+                    _ => {
+                        log.info("Live state lab unavailable for this pair");
+                        self.live_enabled = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            self.live_diagnostics = 0;
+            self.live_logged_actions.clear();
+            self.last_states =
+                std::array::from_fn(|i| self.live.as_ref().map_or(0, |m| m.actors[i].state));
+            log.info(format!(
+                "Live state lab: {} (reset; combat disabled)",
+                if self.live.is_some() { "ON" } else { "OFF" }
+            ));
             self.pending_buttons = [0; 2];
             for command in self.command_states.iter_mut().flatten() {
+                command.reset();
                 command.rebase();
             }
             self.clock = FixedClock::default();
@@ -653,7 +760,72 @@ impl<'a> Workbench<'a> {
                             }
                         }
                     }
-                    s.advance(&a.stage, a.layout, self.input, 1);
+                    if let Some(live) = &mut self.live {
+                        let frames = if self.command_focused {
+                            std::array::from_fn(|i| self.command_states[i].as_ref())
+                        } else {
+                            [None, None]
+                        };
+                        live.advance(frames);
+                        for i in 0..2 {
+                            let actor = &live.actors[i];
+                            s.positions[i] = live.stage_position(i);
+                            s.positions[i].0 = s.positions[i]
+                                .0
+                                .clamp(a.layout.movement_bounds.0, a.layout.movement_bounds.1);
+                            s.facing[i] = actor.facing;
+                            if actor.state != self.last_states[i] {
+                                if self.debug || self.command_debug {
+                                    log.info(format!(
+                                        "STATE P{} tick {} {} -> {} anim {} ctrl {}",
+                                        i + 1,
+                                        live.tick,
+                                        self.last_states[i],
+                                        actor.state,
+                                        actor.anim,
+                                        actor.ctrl
+                                    ));
+                                }
+                                self.last_states[i] = actor.state;
+                            }
+                            if !a.action_visuals[i]
+                                .as_ref()
+                                .is_some_and(|v| v.has(actor.anim))
+                                && self.live_logged_actions.len() < 32
+                                && self.live_logged_actions.insert((i, actor.anim))
+                            {
+                                log.info(format!(
+                                    "STATE P{} action {} artwork not cached; drawing idle fallback",
+                                    i + 1,
+                                    actor.anim
+                                ));
+                            }
+                        }
+                        for d in &live.diagnostics[self.live_diagnostics..] {
+                            log.info(format!("STATE warning: {d}"));
+                        }
+                        self.live_diagnostics = live.diagnostics.len();
+                        s.advance(
+                            &a.stage,
+                            a.layout,
+                            VisualInput {
+                                horizontal: [0, 0],
+                                ..self.input
+                            },
+                            1,
+                        );
+                        for i in 0..2 {
+                            live.sync_x(i, s.positions[i].0);
+                        }
+                        if live.tick % 120 == 0 {
+                            log.info(format!(
+                                "STATE tick {} P1 {:?} P2 {:?}",
+                                live.tick, live.stats[0], live.stats[1]
+                            ));
+                        }
+                    } else {
+                        s.advance(&a.stage, a.layout, self.input, 1);
+                    }
                 }
                 self.dirty = true;
             }
@@ -678,6 +850,23 @@ impl<'a> Workbench<'a> {
             .iter()
             .enumerate()
             .filter_map(|(i, f)| {
+                if let (Some(live), Some(visuals), Some(program)) =
+                    (&self.live, &a.action_visuals[i], &a.runtime[i])
+                {
+                    let actor = &live.actors[i];
+                    if visuals.has(actor.anim) {
+                        return f.action_pose(
+                            visuals,
+                            program,
+                            actor.anim,
+                            actor.anim_elapsed,
+                            local.0,
+                            s.positions[i],
+                            s.facing[i],
+                            a.palettes[i],
+                        );
+                    }
+                }
                 f.pose(s.tick, local.0, s.positions[i], s.facing[i], a.palettes[i])
             })
             .collect();
@@ -860,6 +1049,42 @@ impl<'a> Workbench<'a> {
                 )?;
             }
         }
+        if let Some(live) = &self.live {
+            canvas.set_draw_color(Color::RGB(17, 23, 32));
+            canvas
+                .fill_rect(FRect::new(0., 248., 640., 55.))
+                .map_err(|e| e.to_string())?;
+            label(
+                canvas,
+                12.,
+                252.,
+                "LIVE STATE LAB | F9 EXIT | NO COMBAT / HELPERS",
+                76,
+            )?;
+            for (i, actor) in live.actors.iter().enumerate() {
+                let ready = self
+                    .assets
+                    .as_ref()
+                    .and_then(|a| a.action_visuals[i].as_ref())
+                    .is_some_and(|v| v.has(actor.anim));
+                label(
+                    canvas,
+                    12.,
+                    266. + i as f32 * 12.,
+                    &format!(
+                        "P{} ST {} T {} ANIM {} CTRL {} {} | ERR {}",
+                        i + 1,
+                        actor.state,
+                        actor.time,
+                        actor.anim,
+                        u8::from(actor.ctrl),
+                        if ready { "" } else { "IDLE FALLBACK" },
+                        live.stats[i].errors
+                    ),
+                    76,
+                )?;
+            }
+        }
         if self.command_debug {
             canvas.set_draw_color(Color::RGB(17, 23, 32));
             canvas
@@ -869,7 +1094,7 @@ impl<'a> Workbench<'a> {
                 canvas,
                 12.,
                 307.,
-                "CMD DEBUG | INPUT / ACTIVE / LAST MATCH (NO MOVES)",
+                "CMD DEBUG | INPUT / ACTIVE / LAST MATCH",
                 76,
             )?;
             for (i, state) in self.command_states.iter().enumerate() {
@@ -927,7 +1152,16 @@ impl<'a> Workbench<'a> {
                 canvas,
                 12.,
                 379.,
-                &format!("{} | {} | NOT RUN", stats(0), stats(1)),
+                &format!(
+                    "{} | {} | {}",
+                    stats(0),
+                    stats(1),
+                    if self.live.is_some() {
+                        "LIVE"
+                    } else {
+                        "NOT RUN"
+                    }
+                ),
                 76,
             )?;
         }
@@ -977,7 +1211,7 @@ impl<'a> Workbench<'a> {
                 canvas,
                 20.,
                 220.,
-                "Loading native stage and idle sprites...",
+                "Loading battle assets and state plans...",
                 74,
             )?;
         }
@@ -985,7 +1219,7 @@ impl<'a> Workbench<'a> {
             canvas,
             12.,
             451.,
-            "WASD P1  ARROWS P2  F8 CMD  F3 CAMERA  J/L I/K PAN",
+            "WASD P1 ARROWS P2 F8 CMD F9 STATE F3 CAMERA",
             66,
         )?;
         label(
@@ -1078,7 +1312,7 @@ mod tests {
             std::fs::write(root.join("stages/test.sff"), &b).unwrap();
             std::fs::write(
                 root.join("chars/test.air"),
-                "[Begin Action 0]\n0,0,0,0,1\n0,0,0,1,1",
+                "[Begin Action 0]\n0,0,0,0,1\n0,0,0,1,1\n[Begin Action 200]\n0,0,7,0,3",
             )
             .unwrap();
             let mut act = vec![0; 768];
@@ -1087,12 +1321,12 @@ mod tests {
             std::fs::write(root.join("chars/test.def"),"[Info]\nname=Original\n[Files]\nsprite=test.sff\nanim=test.air\npal2=alt.act\nst=test.cns\ncmd=test.cmd\n[CustomEngine Preview]\naction=-1").unwrap();
             std::fs::write(
                 root.join("chars/test.cns"),
-                "[Statedef 0]\n[State 0, fixture]\ntype=Null\ntrigger1=1\n",
+                "[Statedef 0]\nanim=0\nctrl=1\n[State 0, fixture]\ntype=Null\ntrigger1=1\n[Statedef 200]\nanim=200\nctrl=0",
             )
             .unwrap();
             std::fs::write(
                 root.join("chars/test.cmd"),
-                "[Command]\nname=\"tap\"\ncommand=a\nbuffer.time=3",
+                "[Command]\nname=\"tap\"\ncommand=a\nbuffer.time=3\n[Statedef -1]\n[State -1, tap]\ntype=ChangeState\ntriggerall=ctrl\ntrigger1=command = \"tap\"\nvalue=200",
             )
             .unwrap();
             std::fs::write(root.join("stages/test.def"),"[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[BGDef]\nspr=test.sff\n[BG tile]\nspriteno=0,0\ntile=1,1\nscalestart=16,16").unwrap();
@@ -1142,17 +1376,22 @@ mod tests {
             assets.scripts[0].as_ref().unwrap(),
             assets.scripts[1].as_ref().unwrap()
         ));
-        assert_eq!(assets.scripts[0].as_ref().unwrap().stats.states, 1);
+        assert_eq!(assets.scripts[0].as_ref().unwrap().stats.states, 3);
         assert!(Arc::ptr_eq(
             assets.expressions[0].as_ref().unwrap(),
             assets.expressions[1].as_ref().unwrap()
         ));
-        assert_eq!(assets.expressions[0].as_ref().unwrap().stats.compiled, 1);
+        assert_eq!(assets.expressions[0].as_ref().unwrap().stats.compiled, 3);
         assert!(Arc::ptr_eq(
             assets.commands[0].as_ref().unwrap(),
             assets.commands[1].as_ref().unwrap()
         ));
         assert_eq!(assets.commands[0].as_ref().unwrap().stats.ready, 1);
+        assert!(Arc::ptr_eq(
+            assets.runtime[0].as_ref().unwrap(),
+            assets.runtime[1].as_ref().unwrap()
+        ));
+        assert!(assets.action_visuals[0].as_ref().unwrap().has(200));
 
         assert_eq!(assets.fighters[0].palette.chosen(Some(2)), Some(2));
         assert_eq!(assets.fighters[0].stance.action, 0); // preview opt-out must not disable battle stance
@@ -1251,6 +1490,35 @@ mod tests {
         b.draw(&mut canvas, &mut log).unwrap();
         assert!(canvas.present());
         assert!(b.debug);
+        b.key(Keycode::F9);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert!(b.live.is_some());
+        b.input(VisualInput::default(), [InputFrame::default(); 2], true);
+        b.key(Keycode::N);
+        b.draw(&mut canvas, &mut log).unwrap(); // neutral rebase
+        b.input(
+            VisualInput::default(),
+            [
+                InputFrame {
+                    buttons: custom_engine::command::button_bit('a'),
+                    ..Default::default()
+                },
+                InputFrame::default(),
+            ],
+            true,
+        );
+        b.key(Keycode::N);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert_eq!(b.live.as_ref().unwrap().actors[0].state, 200);
+        assert_eq!(b.live.as_ref().unwrap().actors[0].anim, 200);
+        assert_eq!(b.live.as_ref().unwrap().actors[1].state, 0);
+        assert!(canvas.present());
+        b.key(Keycode::R);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert_eq!(b.live.as_ref().unwrap().actors[0].state, 0);
+        b.key(Keycode::F9);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert!(b.live.is_none());
         drop(b); // cancel worker and release SDL texture before creator
         // Force a bounded geometry failure using a deliberately tiny tile.
         // The same fixture must still draw through the reference path.
