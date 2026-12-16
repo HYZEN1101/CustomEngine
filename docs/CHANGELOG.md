@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.5 — Phase 4E: movement physics and AIR geometry
+
+- Authored gravity and standing/crouching friction, floor crossing and StateDef 52 entry, explicit VelMul/Gravity/Turn/PlayerPush.
+- Grounded body separation with stage bounds, mixed-localcoord body distance, grounded automatic facing, neutral unfocused command buffers.
+- AIR Clsn1/Clsn2 defaults and overrides; F10 debug geometry and overlap reports only. No hit resolution, damage or helper simulation.
+- No new dependencies or installed content changes.
+
 ## 0.4.4 — Phase 4D: opt-in live state lab
 
 - Independent state/animation clocks, variables, command-backed triggers, bounded

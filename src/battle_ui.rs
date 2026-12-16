@@ -355,6 +355,7 @@ pub struct Workbench<'a> {
     pending_buttons: [u16; 2],
     command_states: [Option<CommandState>; 2],
     command_debug: bool,
+    collision_debug: bool,
     live_enabled: bool,
     live: Option<LiveMatch>,
     live_diagnostics: usize,
@@ -426,6 +427,7 @@ impl<'a> Workbench<'a> {
             pending_buttons: [0; 2],
             command_states: [None, None],
             command_debug: false,
+            collision_debug: false,
             live_enabled: false,
             live: None,
             live_diagnostics: 0,
@@ -527,6 +529,7 @@ impl<'a> Workbench<'a> {
             }
             Keycode::F2 => self.debug = !self.debug,
             Keycode::F8 => self.command_debug = !self.command_debug,
+            Keycode::F10 => self.collision_debug = !self.collision_debug,
             Keycode::F9 => {
                 if self.assets.is_some() {
                     self.live_enabled = !self.live_enabled;
@@ -694,13 +697,15 @@ impl<'a> Workbench<'a> {
                         let scales = std::array::from_fn(|i| {
                             f64::from(a.stage.localcoord().0 / a.fighters[i].geometry.local_width)
                         });
-                        Some(LiveMatch::new(
+                        let mut live = LiveMatch::new(
                             [p.clone(), q.clone()],
                             s.positions,
                             s.facing,
                             scales,
                             std::array::from_fn(|i| a.fighters[i].stance.action),
-                        ))
+                        );
+                        live.set_stage_bounds(a.layout.reachable_bounds());
+                        Some(live)
                     }
                     _ => {
                         log.info("Live state lab unavailable for this pair");
@@ -761,11 +766,14 @@ impl<'a> Workbench<'a> {
                         }
                     }
                     if let Some(live) = &mut self.live {
-                        let frames = if self.command_focused {
-                            std::array::from_fn(|i| self.command_states[i].as_ref())
+                        // Focus loss already rebases both buffers; keep the
+                        // inactive banks available to negative command triggers.
+                        let frames = std::array::from_fn(|i| self.command_states[i].as_ref());
+                        live.set_stage_bounds(if s.manual_camera {
+                            a.layout.movement_bounds
                         } else {
-                            [None, None]
-                        };
+                            a.layout.reachable_bounds()
+                        });
                         live.advance(frames);
                         for i in 0..2 {
                             let actor = &live.actors[i];
@@ -938,6 +946,42 @@ impl<'a> Workbench<'a> {
             self.render_ms = 0.;
             self.metrics_since = Instant::now();
         }
+        if self.collision_debug
+            && let Some(live) = &self.live
+        {
+            // Both native and CPU render paths use the same stage projection.
+            // Clip debug rectangles to the authored viewport before drawing.
+            for attack in [false, true] {
+                canvas.set_draw_color(if attack {
+                    Color::RGB(255, 65, 78)
+                } else {
+                    Color::RGB(74, 255, 136)
+                });
+                for i in 0..2 {
+                    for b in live.collision_boxes(i, attack) {
+                        let (l, t) =
+                            project_origin(local, a.stage.ground(), s.camera, (b.left, b.top));
+                        let (r, bottom) =
+                            project_origin(local, a.stage.ground(), s.camera, (b.right, b.bottom));
+                        if r < 0. || l > local.0 || bottom < 0. || t > local.1 {
+                            continue;
+                        }
+                        let l = l.clamp(0., local.0);
+                        let r = r.clamp(0., local.0);
+                        let t = t.clamp(0., local.1);
+                        let bottom = bottom.clamp(0., local.1);
+                        canvas
+                            .draw_rect(FRect::new(
+                                x + l * scale,
+                                y + t * scale,
+                                ((r - l) * scale).max(1.),
+                                ((bottom - t) * scale).max(1.),
+                            ))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
         if self.debug {
             canvas.set_draw_color(Color::RGB(255, 224, 70));
             for pos in s.positions {
@@ -1058,7 +1102,7 @@ impl<'a> Workbench<'a> {
                 canvas,
                 12.,
                 252.,
-                "LIVE STATE LAB | F9 EXIT | NO COMBAT / HELPERS",
+                "LIVE STATE / PHYSICS | F9 EXIT | F10 BOXES",
                 76,
             )?;
             for (i, actor) in live.actors.iter().enumerate() {
@@ -1072,15 +1116,56 @@ impl<'a> Workbench<'a> {
                     12.,
                     266. + i as f32 * 12.,
                     &format!(
-                        "P{} ST {} T {} ANIM {} CTRL {} {} | ERR {}",
+                        "P{} ST {} T {} A {} C {} PH {} Y {:.1} V {:.1},{:.1} {}",
                         i + 1,
                         actor.state,
                         actor.time,
                         actor.anim,
                         u8::from(actor.ctrl),
+                        actor.physics.to_ascii_uppercase(),
+                        actor.position[1],
+                        actor.velocity[0],
+                        actor.velocity[1],
                         if ready { "" } else { "IDLE FALLBACK" },
-                        live.stats[i].errors
                     ),
+                    76,
+                )?;
+            }
+        }
+        if self.collision_debug {
+            canvas.set_draw_color(Color::RGB(17, 23, 32));
+            canvas
+                .fill_rect(FRect::new(0., 38., 640., 24.))
+                .map_err(|e| e.to_string())?;
+            if let Some(live) = &self.live {
+                label(
+                    canvas,
+                    12.,
+                    40.,
+                    "F10 RED ATTACK / GREEN HURT | GEOMETRY ONLY",
+                    76,
+                )?;
+                label(
+                    canvas,
+                    12.,
+                    51.,
+                    &format!(
+                        "P1 {}/{} TOUCH {}   P2 {}/{} TOUCH {}",
+                        live.collision_boxes(0, true).count(),
+                        live.collision_boxes(0, false).count(),
+                        u8::from(live.attack_overlap(0)),
+                        live.collision_boxes(1, true).count(),
+                        live.collision_boxes(1, false).count(),
+                        u8::from(live.attack_overlap(1))
+                    ),
+                    76,
+                )?;
+            } else {
+                label(
+                    canvas,
+                    12.,
+                    41.,
+                    "F10 COLLISION OVERLAY | ENABLE F9 LIVE MODE",
                     76,
                 )?;
             }
@@ -1219,7 +1304,7 @@ impl<'a> Workbench<'a> {
             canvas,
             12.,
             451.,
-            "WASD P1 ARROWS P2 F8 CMD F9 STATE F3 CAMERA",
+            "WASD P1 ARROWS P2 F3 CAM F8 CMD F9 STATE F10 BOX",
             66,
         )?;
         label(
@@ -1312,7 +1397,7 @@ mod tests {
             std::fs::write(root.join("stages/test.sff"), &b).unwrap();
             std::fs::write(
                 root.join("chars/test.air"),
-                "[Begin Action 0]\n0,0,0,0,1\n0,0,0,1,1\n[Begin Action 200]\n0,0,7,0,3",
+                "[Begin Action 0]\nClsn2Default: 1\nClsn2[0]=-3,-15,3,0\n0,0,0,0,1\n0,0,0,1,1\n[Begin Action 200]\nClsn1: 1\nClsn1[0]=0,-10,20,0\n0,0,7,0,3",
             )
             .unwrap();
             let mut act = vec![0; 768];
@@ -1515,6 +1600,13 @@ mod tests {
         assert!(canvas.present());
         b.key(Keycode::R);
         b.draw(&mut canvas, &mut log).unwrap();
+        assert_eq!(b.live.as_ref().unwrap().actors[0].state, 0);
+        b.key(Keycode::F10);
+        b.input(VisualInput::default(), [InputFrame::default(); 2], false);
+        b.key(Keycode::N);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert!(b.collision_debug);
+        assert_eq!(b.live.as_ref().unwrap().stats[0].errors, 0);
         assert_eq!(b.live.as_ref().unwrap().actors[0].state, 0);
         b.key(Keycode::F9);
         b.draw(&mut canvas, &mut log).unwrap();

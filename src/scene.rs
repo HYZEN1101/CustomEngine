@@ -1,5 +1,8 @@
 //! Bounded animation and scene data, independent from graphics and game simulation.
-use crate::catalog::{Def, Section, unquote};
+use crate::{
+    catalog::{Def, Section, unquote},
+    collision::{CollisionParser, FrameCollision, MAX_DECLARED_BOXES},
+};
 use std::collections::BTreeMap;
 
 const MAX_ACTIONS: usize = 2048;
@@ -59,13 +62,19 @@ pub struct Animation {
     duration: u64,
     loop_tick: u64,
     held: bool,
+    collision: Vec<FrameCollision>,
 }
 
 impl Animation {
-    fn new(mut frames: Vec<Frame>, loop_start: usize) -> Option<Self> {
+    fn new(
+        mut frames: Vec<Frame>,
+        loop_start: usize,
+        mut collision: Vec<FrameCollision>,
+    ) -> Option<Self> {
         // A negative duration holds indefinitely. Later frames are unreachable.
         let held = if let Some(i) = frames.iter().position(|f| f.duration < 0) {
             frames.truncate(i + 1);
+            collision.truncate(i + 1);
             true
         } else {
             false
@@ -85,6 +94,7 @@ impl Animation {
             duration,
             loop_tick,
             held,
+            collision,
         })
     }
 
@@ -111,6 +121,10 @@ impl Animation {
             .saturating_sub(self.timeline_tick(tick))
             .min(i32::MAX as u64) as i32)
     }
+    pub fn collision_at(&self, tick: u64) -> Option<&FrameCollision> {
+        self.collision.get(self.frame_index_at(tick))
+    }
+
     pub fn frame_at(&self, tick: u64) -> &Frame {
         &self.frames[self.frame_index_at(tick)]
     }
@@ -234,8 +248,11 @@ fn parse_frame(row: &str) -> Option<Frame> {
     })
 }
 
-fn action_section(section: &Section) -> Option<Animation> {
+fn action_section(section: &Section, box_budget: &mut usize) -> Option<Animation> {
     let mut frames = Vec::new();
+    let mut parser = CollisionParser::default();
+    let mut collision = Vec::new();
+    let mut has_collision = false;
     let mut loop_start = 0;
     for (_, row) in &section.lines {
         if row.eq_ignore_ascii_case("loopstart") {
@@ -244,10 +261,28 @@ fn action_section(section: &Section) -> Option<Animation> {
             if frames.len() >= MAX_FRAMES {
                 break;
             }
+            if has_collision {
+                collision.push(parser.frame());
+            }
             frames.push(frame);
+            if frame.duration < 0 {
+                break;
+            }
+        } else if row
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&b'c'))
+        {
+            if !has_collision && row.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("clsn")) {
+                has_collision = true;
+                collision.resize_with(frames.len(), FrameCollision::default);
+            }
+            if has_collision {
+                parser.row(row, box_budget);
+            }
         }
     }
-    Animation::new(frames, loop_start)
+    Animation::new(frames, loop_start, collision)
 }
 
 fn action_sections(def: &Def) -> impl Iterator<Item = (i32, &Section)> {
@@ -267,16 +302,18 @@ fn action_sections(def: &Def) -> impl Iterator<Item = (i32, &Section)> {
 /// Keep the first parseable definition when an AIR file repeats an action ID.
 /// A later duplicate must not silently replace the original animation.
 pub fn animation(def: &Def, id: i32) -> Option<Animation> {
+    let mut budget = MAX_DECLARED_BOXES;
     action_sections(def)
         .filter(|(n, _)| *n == id)
-        .find_map(|(_, s)| action_section(s))
+        .find_map(|(_, s)| action_section(s, &mut budget))
 }
 
 pub fn animations(def: &Def) -> BTreeMap<i32, Animation> {
     let mut actions = BTreeMap::new();
+    let mut budget = MAX_DECLARED_BOXES;
     for (id, section) in action_sections(def) {
         if let std::collections::btree_map::Entry::Vacant(slot) = actions.entry(id)
-            && let Some(action) = action_section(section)
+            && let Some(action) = action_section(section, &mut budget)
         {
             slot.insert(action);
         }

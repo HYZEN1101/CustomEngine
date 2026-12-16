@@ -3,6 +3,7 @@ pub mod audio;
 pub mod battle;
 pub mod catalog;
 pub mod cli;
+pub mod collision;
 pub mod command;
 pub mod content;
 pub mod core;

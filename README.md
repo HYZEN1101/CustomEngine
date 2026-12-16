@@ -1,7 +1,7 @@
-# Custom Engine — Phase 4D
-Version 0.4.4. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4E
+Version 0.4.5. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
-The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
+The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The opt-in state workbench executes a bounded subset of character scripts. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
 ## Prerequisites (Windows)
 
@@ -729,3 +729,56 @@ unsupported triggers/controllers or custom initialization may not move or
 may get stuck. Do not modify installed characters to accommodate this lab.
 Phase 4E will build on it rather than treating this subset as compatibility
 certification.
+
+
+## Phase 4E — Movement and AIR collision geometry (v0.4.5)
+
+Enter a battle workbench and press F9 to enable the live state lab. Use WASD
+(P1) and the arrow keys (P2); the characters' own CMD and CNS determine which
+states actually run. F8 logs commands and state transitions. F10 toggles an
+AIR collision overlay (red Clsn1 attack, green Clsn2 hurt); it reports box
+counts and whether each attack geometry touches opposing hurt geometry.
+Neither overlap nor a visible red rectangle applies a hit or damage.
+Space pauses, N steps, R resets, F3 toggles manual camera, F4 toggles the CPU
+reference renderer; F9 returns to the idle-only visual workbench.
+
+- Physics S/C integrates authored velocity and then applies the matching
+  Movement friction and threshold; physics A integrates velocity and then
+  applies Movement yaccel. A descending crossing of the floor (Y=0) in
+  physics A enters the authored StateDef 52 once; that state's controllers
+  run on the next tick. A missing/invalid landing state logs a warning and
+  stops automatic gravity instead of fabricating a state. Physics N leaves
+  motion to the scripts, including custom landing/gravity behavior.
+  Missing numeric constants have bounded provisional defaults. S/C does
+  not forcibly erase a scripted Y offset.
+- VelMul, Gravity, Turn and PlayerPush are supported. Gravity explicitly
+  adds yaccel even in physics A. Turn preserves world horizontal momentum.
+  Controllable idle grounded fighters automatically face their opposing
+  axis at the end of the tick unless explicitly turned. PlayerPush defaults
+  to enabled each tick. Both grounded root fighters use authored Size
+  ground.front/ground.back widths, converted to stage units; push is
+  symmetric and redistributes separation at stage/camera bounds. They may
+  cross while airborne. This is not complete MUGEN push behavior: no air
+  push, Width controller, NoAutoTurn flag, helper push, or full camera rules.
+  P2BodyDist X uses the two directional widths and signed nonnegative
+  separation (zero inside); P2BodyDist Y uses the axis separation.
+- AIR Clsn1Default/Clsn2Default carry forward; Clsn1/Clsn2 override one
+  frame, including explicit zero. Rectangles are normalized, relative to
+  the actor axis (not sprite offset), transformed by facing, frame H/V
+  flips, localcoord and visual size scale. This is provisional geometry
+  rather than a verified match to every legacy collision convention.
+  Default lists are shared without copying per frame. At most 64
+  rectangles per kind declaration and 131,072 declared slots per AIR
+  parse; malformed or over-budget declarations do not invent geometry.
+- Focus loss clears commands and charges; a missing or inactive buffer
+  now acts as neutral input instead of generating repeated evaluation
+  errors. No non-human commands are injected and AILevel remains zero.
+- F9 still opts into script execution. Other controllers and queries
+  remain unsupported, including HitDef, damage, guard/hitstun, hitpause,
+  helpers, gameplay sound, projectiles, round state management and AI.
+  The existing bounded action artwork cache can still show IDLE FALLBACK
+  on uncached actions; F10 shows the actual AIR boxes regardless. Vertical
+  camera-follow and complete stage/character physics parity are pending.
+
+The next milestone is concrete combat contact and hit reactions, not
+claiming compatibility based on the presence of collision boxes.

@@ -270,6 +270,26 @@ pub struct BattleLayout {
     step: f32,
 }
 impl BattleLayout {
+    /// Reachable axis interval in automatic-camera mode. Shared with live
+    /// physics so camera clipping does not undo grounded push at a wall.
+    pub fn reachable_bounds(self) -> (f32, f32) {
+        let half = self.width * 0.5;
+        let (ml, mr) = self.screen_margins;
+        let lo = self
+            .movement_bounds
+            .0
+            .max(self.camera_bounds.0 - (half - ml) / self.zoom_bounds.0);
+        let hi = self
+            .movement_bounds
+            .1
+            .min(self.camera_bounds.1 + (half - mr) / self.zoom_bounds.0);
+        if lo <= hi {
+            (lo, hi)
+        } else {
+            self.movement_bounds
+        }
+    }
+
     pub fn parse(def: &Def, stage: &StageScene) -> Self {
         let unit = stage.localcoord().0 / 320.;
         let player = |key, default| finite(def.get("playerinfo", key), default);
@@ -355,14 +375,7 @@ impl BattleState {
         let min_zoom = layout.zoom_bounds.0;
         let reach_left = (half - ml) / min_zoom;
         let reach_right = (half - mr) / min_zoom;
-        let lo = layout
-            .movement_bounds
-            .0
-            .max(layout.camera_bounds.0 - reach_left);
-        let hi = layout
-            .movement_bounds
-            .1
-            .min(layout.camera_bounds.1 + reach_right);
+        let (lo, hi) = layout.reachable_bounds();
         if lo <= hi {
             for pos in &mut self.positions {
                 pos.0 = pos.0.clamp(lo, hi);

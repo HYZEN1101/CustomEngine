@@ -1,5 +1,6 @@
 //! Bounded, opt-in two-root-character runtime. No combat or helper simulation.
 use crate::{
+    collision::WorldBox,
     command::CommandState,
     expression::{Context, EvalError, Evaluator, Program, Value, compile},
     expression_import::{CompiledTriggers, Variables},
@@ -80,6 +81,10 @@ enum Op {
     Var(&'static str, Param, Param, bool),
     Vector(bool, bool, [Option<Param>; 2]),
     Types([Option<char>; 3]),
+    VelMul([Option<Param>; 2]),
+    Gravity,
+    Turn,
+    PlayerPush(Param),
     Null,
     Unsupported,
 }
@@ -143,9 +148,61 @@ struct Action {
     timeline: Animation,
     starts: Vec<u64>,
 }
+#[derive(Debug, Clone, Copy)]
+struct PhysicsProfile {
+    gravity: f64,
+    friction: [f64; 2],
+    threshold: [f64; 2],
+    // Local axis widths (back, front), ground then air.
+    widths: [[f64; 2]; 2],
+    sprite_scale: (f64, f64),
+}
+impl PhysicsProfile {
+    fn load(t: &CompiledTriggers) -> Self {
+        let get = |k: &str, default: f64, lo: f64, hi: f64| {
+            t.constants
+                .get(k)
+                .and_then(|v| v.number().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(default)
+                .clamp(lo, hi)
+        };
+        Self {
+            gravity: get("movement.yaccel", 0.44, -1000., 1000.),
+            friction: [
+                get("movement.stand.friction", 0.85, -16., 16.),
+                get("movement.crouch.friction", 0.82, -16., 16.),
+            ],
+            threshold: [
+                get("movement.stand.friction.threshold", 2., 0., 1000.),
+                get("movement.crouch.friction.threshold", 0.05, 0., 1000.),
+            ],
+            widths: [
+                [
+                    get("size.ground.back", 15., 0., 8192.),
+                    get("size.ground.front", 16., 0., 8192.),
+                ],
+                [
+                    get("size.air.back", 12., 0., 8192.),
+                    get("size.air.front", 12., 0., 8192.),
+                ],
+            ],
+            sprite_scale: (
+                get("size.xscale", 1., -16., 16.).abs().max(0.01),
+                get("size.yscale", 1., -16., 16.).abs().max(0.01),
+            ),
+        }
+    }
+    fn width(self, actor: &Actor, direction: i8) -> f64 {
+        self.widths[usize::from(actor.state_type == 'a' || actor.position[1] < 0.)]
+            [usize::from(actor.facing == direction)]
+    }
+}
+
 #[derive(Debug)]
 pub struct RuntimeProgram {
     pub triggers: Arc<CompiledTriggers>,
+    physics: PhysicsProfile,
     params: Params,
     states: BTreeMap<i32, State>,
     controllers: Vec<Controller>,
@@ -166,6 +223,7 @@ impl RuntimeProgram {
         cancel: &impl Fn() -> bool,
     ) -> std::result::Result<Self, String> {
         let mut p = Self {
+            physics: PhysicsProfile::load(&triggers),
             triggers,
             params: Params::default(),
             states: BTreeMap::new(),
@@ -309,6 +367,12 @@ impl RuntimeProgram {
                             ty.ends_with("add"),
                             [optional("x")?, optional("y")?],
                         ),
+                        "velmul" => Op::VelMul([optional("x")?, optional("y")?]),
+                        "gravity" => Op::Gravity,
+                        "turn" => Op::Turn,
+                        "playerpush" => Op::PlayerPush(
+                            optional("value")?.ok_or_else(|| err("Missing push value"))?,
+                        ),
                         "statetypeset" => Op::Types([
                             kind(get("statetype"), "sacl")?,
                             kind(get("movetype"), "iah")?,
@@ -385,6 +449,8 @@ pub struct Actor {
     pub power: i32,
     pub life_max: i32,
     pub power_max: i32,
+    pub push: bool,
+    turned: bool,
     state_epoch: u64,
     anim_epoch: u64,
 }
@@ -422,8 +488,17 @@ impl Actor {
             power: 0,
             life_max,
             power_max: constant(p, "data.power", 3000).max(0),
+            push: true,
+            turned: false,
             state_epoch: 1,
             anim_epoch: 1,
+        }
+    }
+    fn face(&mut self, facing: i8) {
+        // Vel X is facing-relative. Preserve world-space momentum upon a turn.
+        if self.facing != facing {
+            self.velocity[0] = -self.velocity[0];
+            self.facing = facing;
         }
     }
     fn types(&mut self, types: [Option<char>; 3]) {
@@ -476,9 +551,9 @@ impl Context for LiveContext<'_> {
                 }
                 "command" => {
                     if let Value::Text(k) = arg {
-                        self.commands[i]
-                            .map(|c| Value::Int(c.active(k) as i32))
-                            .ok_or_else(|| err("Command buffer unavailable"))
+                        Ok(Value::Int(
+                            self.commands[i].is_some_and(|c| c.active(k)) as i32
+                        ))
                     } else {
                         Err(err("Expected command name"))
                     }
@@ -514,6 +589,15 @@ impl Context for LiveContext<'_> {
         let dx =
             (b.position[0] * self.scales[1 - i] / self.scales[i] - a.position[0]) * a.facing as f64;
         let dy = b.position[1] * self.scales[1 - i] / self.scales[i] - a.position[1];
+        let body_gap = || {
+            let direction = if dx >= 0. { a.facing } else { -a.facing };
+            let gap = (dx.abs()
+                - p.physics.width(a, direction)
+                - self.programs[1 - i].physics.width(b, -direction) * self.scales[1 - i]
+                    / self.scales[i])
+                .max(0.);
+            if dx >= 0. { gap } else { -gap }
+        };
         Ok(match name {
             "time" => int(a.time),
             "gametime" => int(self.tick),
@@ -541,7 +625,8 @@ impl Context for LiveContext<'_> {
             "vel x" => Value::Float(a.velocity[0]),
             "vel y" => Value::Float(a.velocity[1]),
             "p2dist x" => Value::Float(dx),
-            "p2dist y" => Value::Float(dy),
+            "p2dist y" | "p2bodydist y" => Value::Float(dy),
+            "p2bodydist x" => Value::Float(body_gap()),
             "p2stateno" => Value::Int(b.state),
             "p2statetype" => Value::text(b.state_type.to_string()),
             "p2movetype" => Value::text(b.move_type.to_string()),
@@ -718,6 +803,37 @@ fn execute(
                 }
             }
         }
+        Op::VelMul(ids) => {
+            let factors = [
+                ids[0]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+                ids[1]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+            ];
+            for (axis, factor) in factors.into_iter().enumerate() {
+                if let Some(factor) = factor {
+                    c.actors[i].velocity[axis] = bounded(c.actors[i].velocity[axis] * factor);
+                }
+            }
+        }
+        Op::Gravity => {
+            c.actors[i].velocity[1] = bounded(c.actors[i].velocity[1] + p.physics.gravity)
+        }
+        Op::Turn => {
+            let facing = -c.actors[i].facing;
+            c.actors[i].face(facing);
+            c.actors[i].turned = true;
+        }
+        Op::PlayerPush(id) => {
+            let push = val(*id)?.truth()?;
+            c.actors[i].push = push;
+        }
         Op::Types(types) => c.actors[i].types(*types),
         Op::Null | Op::Unsupported => {}
     }
@@ -731,6 +847,8 @@ pub struct Stats {
     pub skipped: u64,
     pub budget_ticks: u64,
     pub transitions: u64,
+    pub landings: u64,
+    pub push_ticks: u64,
 }
 #[derive(Clone, Copy, Default)]
 struct Persistence {
@@ -745,6 +863,7 @@ pub struct LiveMatch {
     pub diagnostics: Vec<String>,
     logged: BTreeSet<(usize, usize)>,
     scales: [f64; 2],
+    bounds: (f64, f64),
     eval: [Evaluator; 2],
     persistence: [Vec<Persistence>; 2],
 }
@@ -756,6 +875,13 @@ impl LiveMatch {
         scales: [f64; 2],
         idle: [i32; 2],
     ) -> Self {
+        let scales = scales.map(|s| {
+            if s.is_finite() {
+                s.clamp(0.001, 128.)
+            } else {
+                1.
+            }
+        });
         let actors = std::array::from_fn(|i| {
             Actor::new(
                 &programs[i],
@@ -777,6 +903,7 @@ impl LiveMatch {
             diagnostics: vec![],
             logged: BTreeSet::new(),
             scales,
+            bounds: (-100_000., 100_000.),
             eval: [Evaluator::new(0xCE01), Evaluator::new(0xCE02)],
             persistence,
         };
@@ -806,7 +933,93 @@ impl LiveMatch {
     pub fn sync_x(&mut self, i: usize, x: f32) {
         self.actors[i].position[0] = x as f64 / self.scales[i];
     }
+    pub fn set_stage_bounds(&mut self, bounds: (f32, f32)) {
+        if bounds.0.is_finite() && bounds.1.is_finite() && bounds.0 <= bounds.1 {
+            self.bounds = (f64::from(bounds.0), f64::from(bounds.1));
+            self.clamp_axes();
+        }
+    }
+    fn x_world(&self, i: usize) -> f64 {
+        self.actors[i].position[0] * self.scales[i]
+    }
+    fn clamp_axes(&mut self) {
+        for i in 0..2 {
+            self.actors[i].position[0] =
+                self.x_world(i).clamp(self.bounds.0, self.bounds.1) / self.scales[i];
+        }
+    }
+    fn push_grounded(&mut self, order: [usize; 2]) {
+        if self
+            .actors
+            .iter()
+            .any(|a| !a.push || a.state_type == 'a' || a.position[1].abs() > 0.001)
+        {
+            return;
+        }
+        let [l, r] = order;
+        let width =
+            |i: usize, dir| self.programs[i].physics.width(&self.actors[i], dir) * self.scales[i];
+        let required = (width(l, 1) + width(r, -1)).min(self.bounds.1 - self.bounds.0);
+        let (left, right) = (self.x_world(l), self.x_world(r));
+        if right - left < required {
+            // Symmetric separation, redistributing displacement against walls.
+            let x = ((left + right - required) * 0.5)
+                .clamp(self.bounds.0, (self.bounds.1 - required).max(self.bounds.0));
+            self.actors[l].position[0] = x / self.scales[l];
+            self.actors[r].position[0] = (x + required) / self.scales[r];
+            for stats in &mut self.stats {
+                stats.push_ticks = stats.push_ticks.saturating_add(1);
+            }
+        }
+    }
+    /// World-axis AIR rectangles for the executed action, even if its artwork
+    /// was not cached. Empty/unsupported actions do not invent hitboxes.
+    pub fn collision_boxes(&self, i: usize, attack: bool) -> impl Iterator<Item = WorldBox> + '_ {
+        let actor = &self.actors[i];
+        let program = &self.programs[i];
+        let action = program.action(actor.anim);
+        let frame = action.map(|a| a.frame_at(actor.anim_elapsed));
+        let boxes = action
+            .and_then(|a| a.collision_at(actor.anim_elapsed))
+            .map(|b| {
+                if attack {
+                    b.attack.as_ref()
+                } else {
+                    b.hurt.as_ref()
+                }
+            })
+            .unwrap_or(&[]);
+        let scale = (
+            self.scales[i] * program.physics.sprite_scale.0,
+            self.scales[i] * program.physics.sprite_scale.1,
+        );
+        let flip = (
+            frame.is_some_and(|f| f.flip_x) ^ (actor.facing < 0),
+            frame.is_some_and(|f| f.flip_y),
+        );
+        let axis = self.stage_position(i);
+        boxes
+            .iter()
+            .map(move |b| b.project(axis, (scale.0 as f32, scale.1 as f32), flip))
+    }
+    pub fn attack_overlap(&self, i: usize) -> bool {
+        self.collision_boxes(i, true)
+            .any(|a| self.collision_boxes(1 - i, false).any(|b| a.overlaps(b)))
+    }
     pub fn advance(&mut self, commands: [Option<&CommandState>; 2]) {
+        let was_grounded = self
+            .actors
+            .iter()
+            .all(|a| a.position[1].abs() <= 0.001 && a.state_type != 'a');
+        let order = if self.x_world(0) <= self.x_world(1) {
+            [0, 1]
+        } else {
+            [1, 0]
+        };
+        for a in &mut self.actors {
+            a.push = true;
+            a.turned = false;
+        }
         for i in 0..2 {
             let p = Arc::clone(&self.programs[i]);
             let mut ctx = LiveContext {
@@ -903,7 +1116,6 @@ impl LiveMatch {
             if exhausted || e.tick_exhausted() {
                 self.stats[i].budget_ticks = self.stats[i].budget_ticks.saturating_add(1);
             }
-            e.end_tick();
             let a = &mut ctx.actors[i];
             if a.state_epoch == positive_epoch {
                 a.time = a.time.saturating_add(1);
@@ -911,9 +1123,87 @@ impl LiveMatch {
             if a.anim_epoch == anim_epoch {
                 a.anim_elapsed = a.anim_elapsed.saturating_add(1);
             }
-            // Axis motion only; no player push, collision or landing state yet.
-            a.position[0] = bounded(a.position[0] + a.velocity[0] * a.facing as f64);
+            e.end_tick();
+        }
+        // Controller passes for both actors finish before the physics step.
+        for i in 0..2 {
+            let p = Arc::clone(&self.programs[i]);
+            let a = &mut self.actors[i];
+            let old_y = a.position[1];
+            a.position[0] = bounded(a.position[0] + a.velocity[0] * f64::from(a.facing));
             a.position[1] = bounded(a.position[1] + a.velocity[1]);
+            let landed =
+                a.physics == 'a' && old_y <= 0. && a.position[1] >= 0. && a.velocity[1] > 0.;
+            match a.physics {
+                's' | 'c' => {
+                    let j = usize::from(a.physics == 'c');
+                    a.velocity[0] = bounded(a.velocity[0] * p.physics.friction[j]);
+                    if a.velocity[0].abs() < p.physics.threshold[j] {
+                        a.velocity[0] = 0.;
+                    }
+                }
+                'a' if landed => {
+                    a.position[1] = 0.;
+                    a.velocity[1] = 0.;
+                }
+                'a' => a.velocity[1] = bounded(a.velocity[1] + p.physics.gravity),
+                _ => {}
+            }
+            if landed {
+                self.stats[i].landings = self.stats[i].landings.saturating_add(1);
+                let mut ctx = LiveContext {
+                    actors: &mut self.actors,
+                    programs: &self.programs,
+                    commands,
+                    scales: self.scales,
+                    tick: self.tick,
+                };
+                // A single authored landing entry, no recursive controller execution.
+                // Failure leaves the actor on the floor without fabricating state 52.
+                let e = &mut self.eval[i];
+                e.begin_tick(MAX_WORK);
+                e.begin_controller();
+                let result = enter(&p, e, &mut ctx, i, 52, None, None);
+                e.end_tick();
+                match result {
+                    Ok(()) => {
+                        self.stats[i].transitions = self.stats[i].transitions.saturating_add(1)
+                    }
+                    Err(error) => {
+                        self.stats[i].errors = self.stats[i].errors.saturating_add(1);
+                        if self.diagnostics.len() < 32 && self.logged.insert((i, usize::MAX)) {
+                            self.diagnostics
+                                .push(format!("P{} landing StateDef 52: {error}", i + 1));
+                        }
+                        // Hold just on the floor until authored logic changes physics.
+                        ctx.actors[i].physics = 'n';
+                    }
+                }
+            }
+        }
+        self.clamp_axes();
+        // Airborne crossovers may swap sides before landing. Only prevent
+        // tunneling when both actors started the tick on the ground.
+        let order = if was_grounded {
+            order
+        } else if self.x_world(0) <= self.x_world(1) {
+            [0, 1]
+        } else {
+            [1, 0]
+        };
+        self.push_grounded(order);
+        for i in 0..2 {
+            let dx = self.x_world(1 - i) - self.x_world(i);
+            let a = &mut self.actors[i];
+            if !a.turned
+                && a.ctrl
+                && a.move_type == 'i'
+                && matches!(a.state_type, 's' | 'c')
+                && a.position[1].abs() <= 0.001
+                && dx != 0.
+            {
+                a.face(if dx > 0. { 1 } else { -1 });
+            }
         }
         self.tick = self.tick.saturating_add(1);
     }
