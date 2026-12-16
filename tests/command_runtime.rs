@@ -426,3 +426,54 @@ fn compiled_command_trigger_reads_live_buffer() {
     run(&mut c, "N");
     assert_eq!(read(&mut e, &c), Value::Int(0));
 }
+
+#[test]
+fn legacy_remap_isolated_dash_recovery_and_invalid_key_isolation() {
+    let f = Fixture::new();
+    f.write("chars/test/test.def", "[Files]\ncmd=test.cmd\nst=other.cns");
+    let raw = "[Remap]\ns = s                         -\na = x \t-\nb = z-\nc = z - garbage\ny = invalid\n[Command]\nname=\"start\"\ncommand=s\n[Command]\nname=\"remapped\"\ncommand=a\n[Command]\nname=\"bad-b\"\ncommand=b\n[Command]\nname=\"bad-c\"\ncommand=c\n[Command]\nname=\"bad-y\"\ncommand=y\n[Command]\nname=\"direction\"\ncommand=F\n[Command]\nname=\"unaffected\"\ncommand=z\n";
+    f.write("chars/test/test.cmd", raw);
+    // The invalid b mapping in the CMD file must not affect other files.
+    f.write(
+        "chars/test/other.cns",
+        "[Command]\nname=\"other-b\"\ncommand=b",
+    );
+    let p = f.load();
+    let b = CommandBank::compile(&p, &|| false).unwrap();
+    assert_eq!(b.stats.authored, 8);
+    assert_eq!(b.stats.ready, 5);
+    assert_eq!(b.stats.issues, 3);
+    assert_eq!(b.stats.recovered_remaps, 2);
+    assert_eq!(b.stats.invalid_remaps, 3);
+    assert!(b.remap_diagnostics[0].contains("Recovered remap s = s"));
+    assert!(b.remap_diagnostics[2].contains("Invalid remap b = \"z-\""));
+    assert!(b.diagnostics[0].contains("Invalid CMD button remap for 'b'"));
+    let mut c = CommandState::new(Arc::new(b));
+    run(&mut c, "F+s+x+z+b+c+y");
+    for name in ["start", "remapped", "direction", "unaffected", "other-b"] {
+        assert!(c.active(name), "{name}");
+    }
+    for name in ["bad-b", "bad-c", "bad-y"] {
+        assert!(!c.active(name), "{name}");
+    }
+    assert_eq!(
+        fs::read_to_string(f.0.join("chars/test/test.cmd")).unwrap(),
+        raw
+    );
+}
+
+#[test]
+fn remap_last_assignment_wins_and_recovery_does_not_rewrite_source() {
+    let f = Fixture::new();
+    f.write("chars/test/test.def", "[Files]\ncmd=test.cmd");
+    f.write("chars/test/test.cmd", "[Remap]\na=garbage\na = x -\nb = y -\nb=garbage\n[Command]\nname=\"a\"\ncommand=a\n[Command]\nname=\"b\"\ncommand=b");
+    let b = CommandBank::compile(&f.load(), &|| false).unwrap();
+    assert_eq!(b.stats.ready, 1);
+    assert_eq!(b.stats.issues, 1);
+    assert_eq!(b.stats.recovered_remaps, 2);
+    assert_eq!(b.stats.invalid_remaps, 2);
+    let mut c = CommandState::new(Arc::new(b));
+    run(&mut c, "x+y");
+    assert!(c.active("a"));
+    assert!(!c.active("b"));
+}

@@ -557,6 +557,9 @@ impl<'a> Workbench<'a> {
                             bank.stats
                         ));
                         if !shared || i == 0 {
+                            for notice in bank.remap_diagnostics.iter().take(6) {
+                                log.info(format!("CMD remap: {notice}"));
+                            }
                             for warning in bank.diagnostics.iter().take(6) {
                                 log.info(format!("CMD warning: {warning}"));
                             }

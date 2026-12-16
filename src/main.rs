@@ -378,6 +378,16 @@ fn run() -> Result<(), String> {
                 "Dependencies: {} missing, {} skipped",
                 package.stats.missing, package.stats.skipped
             );
+            for d in &bank.remap_diagnostics {
+                println!("  CMD remap: {d}");
+            }
+            let remap_total = bank.stats.recovered_remaps + bank.stats.invalid_remaps;
+            if remap_total > bank.remap_diagnostics.len() {
+                println!(
+                    "  {} more remap notices omitted",
+                    remap_total - bank.remap_diagnostics.len()
+                );
+            }
             for d in &bank.diagnostics {
                 println!("  CMD warning: {d}");
             }
@@ -437,7 +447,7 @@ fn run() -> Result<(), String> {
             let mut seen = std::collections::BTreeSet::new();
             let (mut parsed, mut incomplete, mut failed, mut stale, mut duplicates, mut issues) =
                 (0, 0, 0, 0, 0, 0);
-            let mut totals = [0usize; 5];
+            let mut totals = [0usize; 7];
             for slot in &catalog.slots {
                 let Some(path) = &slot.resolved else {
                     if !slot.empty {
@@ -465,6 +475,8 @@ fn run() -> Result<(), String> {
                             c.stats.names,
                             c.stats.steps,
                             c.stats.issues,
+                            c.stats.recovered_remaps,
+                            c.stats.invalid_remaps,
                         ]) {
                             *sum += value;
                         }
@@ -473,6 +485,16 @@ fn run() -> Result<(), String> {
                             path.strip_prefix(&root).unwrap_or(path).display(),
                             c.stats
                         );
+                        for notice in c.remap_diagnostics.iter().take(3) {
+                            println!("  CMD remap: {notice}");
+                        }
+                        let remap_total = c.stats.recovered_remaps + c.stats.invalid_remaps;
+                        if remap_total > 3 {
+                            println!(
+                                "  {} more remap notices (use --character-commands)",
+                                remap_total - 3
+                            );
+                        }
                         for warning in c.diagnostics.iter().take(3) {
                             println!("  CMD warning: {warning}");
                         }
@@ -495,6 +517,10 @@ fn run() -> Result<(), String> {
             println!(
                 "Totals: {}/{} command definitions ready, {} unique names (per-character sum), {} steps, {} issues",
                 totals[1], totals[0], totals[2], totals[3], totals[4]
+            );
+            println!(
+                "Remaps: {} recovered, {} invalid rows (separate from rejected command count)",
+                totals[5], totals[6]
             );
             println!("Definitions compiled; no gameplay, AI or controller execution tested.");
         }

@@ -81,8 +81,8 @@ impl InputFrame {
         m
     }
 }
-fn key_index(atom: CommandAtom, remap: &[char; 10]) -> usize {
-    match atom.key {
+fn key_index(atom: CommandAtom, remap: &[Option<char>; 10]) -> Result<usize, String> {
+    Ok(match atom.key {
         InputKey::Direction(d) => {
             let i = match d {
                 Direction::U => 0,
@@ -99,8 +99,26 @@ fn key_index(atom: CommandAtom, remap: &[char; 10]) -> usize {
         InputKey::Button(c) => {
             // The parser guarantees an authored supported button.
             let i = BUTTONS.iter().position(|&b| b == c).unwrap();
-            16 + BUTTONS.iter().position(|&b| b == remap[i]).unwrap()
+            let mapped = remap[i].ok_or_else(|| format!("Invalid CMD button remap for {c:?}"))?;
+            16 + BUTTONS.iter().position(|&b| b == mapped).unwrap()
         }
+    })
+}
+
+/// Accept a single physical button, or a single button followed by
+/// whitespace and a lone dash (a stray separator found in legacy files).
+/// Do not reinterpret concatenated names, numbers or arbitrary suffixes.
+fn parse_remap(value: &str) -> Option<(char, bool)> {
+    let mut words = value.split_whitespace();
+    let key = words.next()?;
+    let c = key.chars().next()?;
+    if key.len() != 1 || !BUTTONS.contains(&c) {
+        return None;
+    }
+    match (words.next(), words.next()) {
+        (None, None) => Some((c, false)),
+        (Some("-"), None) => Some((c, true)),
+        _ => None,
     }
 }
 
@@ -113,7 +131,7 @@ struct Chord {
     strict: bool,
 }
 impl Chord {
-    fn compile(atoms: &[CommandAtom], remap: &[char; 10]) -> Result<Self, String> {
+    fn compile(atoms: &[CommandAtom], remap: &[Option<char>; 10]) -> Result<Self, String> {
         let mut c = Self {
             press: 0,
             hold: 0,
@@ -122,7 +140,7 @@ impl Chord {
             strict: false,
         };
         for atom in atoms {
-            let i = key_index(*atom, remap);
+            let i = key_index(*atom, remap)?;
             let b = 1 << i;
             c.strict |= atom.strict;
             if let Some(t) = atom.release {
@@ -200,13 +218,21 @@ pub struct CompileStats {
     pub names: usize,
     pub steps: usize,
     pub issues: usize,
+    pub recovered_remaps: usize,
+    pub invalid_remaps: usize,
 }
 impl fmt::Display for CompileStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}/{} command definitions ready, {} unique names, {} steps, {} issues",
-            self.ready, self.authored, self.names, self.steps, self.issues
+            "{}/{} command definitions ready, {} unique names, {} steps, {} issues, {} recovered remaps, {} invalid remaps",
+            self.ready,
+            self.authored,
+            self.names,
+            self.steps,
+            self.issues,
+            self.recovered_remaps,
+            self.invalid_remaps
         )
     }
 }
@@ -214,6 +240,7 @@ impl fmt::Display for CompileStats {
 pub struct CommandBank {
     pub stats: CompileStats,
     pub diagnostics: Vec<String>,
+    pub remap_diagnostics: Vec<String>,
     names: Vec<String>,
     lookup: BTreeMap<String, usize>,
     patterns: Vec<Pattern>,
@@ -225,7 +252,7 @@ impl CommandBank {
         seq: &CommandSequence,
         time: u32,
         buffer: u32,
-        remap: &[char; 10],
+        remap: &[Option<char>; 10],
     ) -> Result<(), String> {
         if name.len() > MAX_NAME_BYTES
             || seq.is_empty()
@@ -265,7 +292,7 @@ impl CommandBank {
     pub fn add(&mut self, name: &str, raw: &str, time: u32, buffer: u32) -> Result<(), String> {
         self.stats.authored += 1;
         let result = crate::script::parse_sequence(raw)
-            .and_then(|s| self.insert(name, &s, time, buffer, &BUTTONS));
+            .and_then(|s| self.insert(name, &s, time, buffer, &BUTTONS.map(Some)));
         if let Err(e) = &result {
             self.warn(format!("{name}: {e}"));
         }
@@ -277,6 +304,16 @@ impl CommandBank {
             self.diagnostics.push(message);
         }
     }
+    fn remap_notice(&mut self, message: String, recovered: bool) {
+        if recovered {
+            self.stats.recovered_remaps += 1;
+        } else {
+            self.stats.invalid_remaps += 1;
+        }
+        if self.remap_diagnostics.len() < 64 {
+            self.remap_diagnostics.push(message);
+        }
+    }
     pub fn compile(scripts: &CharacterScripts, cancel: &impl Fn() -> bool) -> Result<Self, String> {
         let mut bank = Self::default();
         // Read each file's remap just once. Invalid remaps block affected
@@ -286,8 +323,7 @@ impl CommandBank {
             if cancel() {
                 return Err("Cancelled".into());
             }
-            let mut remap = BUTTONS;
-            let mut valid = true;
+            let mut remap = BUTTONS.map(Some);
             for section in &f.sections {
                 if section.kind != SectionKind::Remap {
                     continue;
@@ -301,17 +337,19 @@ impl CommandBank {
                         continue;
                     };
                     let value = f.value(row).trim();
-                    if let Some(&c) = BUTTONS
-                        .iter()
-                        .find(|c| value.len() == 1 && value.starts_with(**c))
-                    {
-                        remap[i] = c;
+                    if let Some((c, recovered)) = parse_remap(value) {
+                        remap[i] = Some(c);
+                        if recovered {
+                            bank.remap_notice(format!("{}:{}: Recovered remap {key} = {c} (ignored isolated trailing dash)", f.path.display(), row.line), true);
+                        }
                     } else {
-                        valid = false;
+                        remap[i] = None;
+                        let excerpt: String = value.chars().take(80).collect();
+                        bank.remap_notice(format!("{}:{}: Invalid remap {key} = {excerpt:?}; only definitions using {key:?} are blocked", f.path.display(), row.line), false);
                     }
                 }
             }
-            remaps.push(valid.then_some(remap));
+            remaps.push(remap);
         }
         for at in &scripts.commands {
             if cancel() {
@@ -323,7 +361,7 @@ impl CommandBank {
                 continue;
             };
             let result = f.command_spec(s).and_then(|spec| {
-                let remap = remaps[at.file].as_ref().ok_or("Invalid CMD button remap")?;
+                let remap = &remaps[at.file];
                 bank.insert(
                     spec.name,
                     &spec.sequence,

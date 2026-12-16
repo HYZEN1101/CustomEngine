@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.3 — Phase 4C compatibility correction
+
+- Recover a single valid button followed by whitespace and an isolated dash
+  in CMD remaps. Report recovered rows separately from rejected definitions.
+- Invalid remap rows now disable only commands using the affected authored
+  button in that script file, not unrelated definitions or other script files.
+- Preserve authored content and report exact source lines; do not silently
+  reinterpret arbitrary suffixes or impossible command sequences.
+
 ## 0.4.2 — Phase 4C: command recognition
 
 - Compile authored CMD sequences into shared immutable banks, with independent

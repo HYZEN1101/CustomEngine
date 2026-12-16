@@ -1,5 +1,5 @@
-# Custom Engine — Phase 4B
-Version 0.4.2. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4C
+Version 0.4.3. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -654,3 +654,16 @@ Read-only reports and deterministic traces:
 Trace inputs use right-facing relative directions (N for neutral), optional
 tick counts, and + chords. They are synthetic command inputs, not moves.
 No dependencies or external runtime DLLs added. See docs/PHASE4C-TESTS.md.
+
+
+### Phase 4C compatibility correction (v0.4.3)
+
+Recognize a valid single-letter button remap followed by whitespace and a
+lone trailing dash, such as `s = s                         -`. This narrow
+recovery addresses malformed legacy separators found in supplied CMD files.
+Other invalid values remain unsupported and block only definitions referencing
+that authored button in the same file. Later assignments override earlier
+ones. Recovery/invalid row counts are separate from failed command definition
+counts. No source files are modified. Re-run the command audit to check
+coverage; contradictory AI-only sequences still require separate compatibility
+work.
