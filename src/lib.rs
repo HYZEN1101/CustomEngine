@@ -14,6 +14,7 @@ pub mod preview_data;
 pub mod preview_disk;
 pub mod preview_jobs;
 pub mod scene;
+pub mod script;
 pub mod sff;
 pub mod snd;
 pub mod sprite_decode;

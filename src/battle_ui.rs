@@ -14,6 +14,7 @@ use custom_engine::{
     menu::Menu,
     palette::load_bank,
     preview_data::{self, Kind},
+    script::CharacterScripts,
     sprite_file::{ArchiveCache, Id},
     stage_scene::{BattleSurface, StageDefinition, StageScene, project_origin},
 };
@@ -68,6 +69,8 @@ struct Assets {
     stage_name: String,
     layout: BattleLayout,
     audio: AudioPlan,
+    scripts: [Option<Arc<CharacterScripts>>; 2],
+    script_errors: [Option<String>; 2],
 }
 fn load_fighter(
     root: &Path,
@@ -170,6 +173,29 @@ fn load(
         &request.stage,
         prepared.definition(),
     );
+    // Script import runs on the existing cancellable asset worker, never the
+    // 60 Hz render loop. Unusable scripts must not break the visual workbench.
+    let mut scripts = [None, None];
+    let mut script_errors = [None, None];
+    for i in 0..2 {
+        if cancel() {
+            return Err("Cancelled".into());
+        }
+        if i == 1 && request.fighters[0] == request.fighters[1] {
+            scripts[1] = scripts[0].clone();
+            script_errors[1] = script_errors[0].clone();
+            continue;
+        }
+        match CharacterScripts::load(&request.root, &request.fighters[i], cancel) {
+            Ok(package) => scripts[i] = Some(Arc::new(package)),
+            Err(e) => {
+                if cancel() {
+                    return Err("Cancelled".into());
+                }
+                script_errors[i] = Some(e);
+            }
+        }
+    }
     Ok(Assets {
         fighters: [first, second],
         palettes: request.palettes,
@@ -177,6 +203,8 @@ fn load(
         stage_name,
         layout,
         audio,
+        scripts,
+        script_errors,
     })
 }
 struct Info {
@@ -430,6 +458,32 @@ impl<'a> Workbench<'a> {
                 log.info(&info.details);
                 for w in &info.warnings {
                     log.info(format!("Battle stage: {w}"));
+                }
+                let shared = assets.scripts[0]
+                    .as_ref()
+                    .zip(assets.scripts[1].as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+                for i in 0..2 {
+                    if let Some(scripts) = &assets.scripts[i] {
+                        log.info(format!(
+                            "P{} scripts: {} (mirror shared={shared}; parse only)",
+                            i + 1,
+                            scripts.stats
+                        ));
+                        if !shared || i == 0 {
+                            for d in scripts.diagnostics.items.iter().take(6) {
+                                log.info(format!("Script warning: {d}"));
+                            }
+                            if scripts.diagnostics.total > 6 {
+                                log.info(format!(
+                                    "{} additional script diagnostics; see --character-scripts",
+                                    scripts.diagnostics.total - 6
+                                ));
+                            }
+                        }
+                    } else if let Some(error) = &assets.script_errors[i] {
+                        log.info(format!("P{} scripts unavailable: {error}", i + 1));
+                    }
                 }
                 for warning in &assets.audio.warnings {
                     log.info(format!("Battle audio: {warning}"));
@@ -845,7 +899,12 @@ mod tests {
             let mut act = vec![0; 768];
             act[762..765].copy_from_slice(&[200, 20, 30]);
             std::fs::write(root.join("chars/alt.act"), act).unwrap();
-            std::fs::write(root.join("chars/test.def"),"[Info]\nname=Original\n[Files]\nsprite=test.sff\nanim=test.air\npal2=alt.act\n[CustomEngine Preview]\naction=-1").unwrap();
+            std::fs::write(root.join("chars/test.def"),"[Info]\nname=Original\n[Files]\nsprite=test.sff\nanim=test.air\npal2=alt.act\nst=test.cns\n[CustomEngine Preview]\naction=-1").unwrap();
+            std::fs::write(
+                root.join("chars/test.cns"),
+                "[Statedef 0]\n[State 0, fixture]\ntype=Null\ntrigger1=1\n",
+            )
+            .unwrap();
             std::fs::write(root.join("stages/test.def"),"[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[BGDef]\nspr=test.sff\n[BG tile]\nspriteno=0,0\ntile=1,1\nscalestart=16,16").unwrap();
             Self(root)
         }
@@ -889,6 +948,12 @@ mod tests {
         let request = Request::from_menu(&f.0, &catalog, &menu).unwrap();
         let assets = load(request, &ArchiveCache::default(), None, &|| false).unwrap();
         assert!(Arc::ptr_eq(&assets.fighters[0], &assets.fighters[1]));
+        assert!(Arc::ptr_eq(
+            assets.scripts[0].as_ref().unwrap(),
+            assets.scripts[1].as_ref().unwrap()
+        ));
+        assert_eq!(assets.scripts[0].as_ref().unwrap().stats.states, 1);
+
         assert_eq!(assets.fighters[0].palette.chosen(Some(2)), Some(2));
         assert_eq!(assets.fighters[0].stance.action, 0); // preview opt-out must not disable battle stance
         let sdl = sdl3::init().unwrap();

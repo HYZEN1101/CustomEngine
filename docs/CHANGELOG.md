@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 — Phase 4A: character script importer
+- Bounded, read-only DEF-driven CNS/CMD/ST loader, including unconventional extensions, repeated file references and root-contained common-state lookup.
+- Source-backed ordered script records, duplicate state IDs, signed special states, trigger groups, command alternatives and typed command syntax.
+- Legacy text decoding, recoverable header diagnostics, per-character and roster-wide audit CLI. Selected packages load with battle assets; mirrors share immutable data.
+- No script execution, new dependencies or changes to the original content.
+
 ## 0.3.2 — Phase 3C: streaming battle audio
 - Stage music, sample loop points, independent music/effects levels, pause/resume/reset and safe missing-file handling.
 - Indexed SND banks, separate cancellable cue loader, shared 24 MiB decoded clip cache, typed 32-channel mixer and audition controls.

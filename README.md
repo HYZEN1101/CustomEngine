@@ -1,5 +1,5 @@
-# Custom Engine — Phase 3C
-Version 0.3.2. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4A
+Version 0.4.0. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run fights, render legacy menu layouts, or execute character/stage scripts**. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -475,3 +475,53 @@ select.def music overrides and menu BGM remain future work. Compressed loop
 seek accuracy depends on codec; driver and hardware output latency vary.
 Symphonia is a statically linked Rust dependency; no codec DLLs needed.
 See docs/PHASE3C-TESTS.md and --licenses.
+
+
+## Phase 4A — Read-only character script front end (v0.4.0)
+
+The battle asset worker now reads the selected fighters' [Files] cns, cmd,
+st, stN and stcommon dependencies, even when the plain text is named .zip,
+.bmp, .gif or has no extension. Files are resolved within the installation
+(character folder, root, data fallback), using exact/case-insensitive lookup
+and root-contained relative paths. An explicitly listed common-state file
+can reside in data/. Unlisted common defaults are not automatically injected.
+A duplicate physical path referenced by multiple roles is parsed once.
+A mirror match shares one immutable script package.
+
+A compact source-backed representation retains section and property order,
+case-sensitive values, repeated keys and trigger groups, signed state IDs,
+duplicate state blocks, source line numbers, command defaults/remaps,
+raw expressions, and unsupported properties. The number in a [State ...]
+controller label is not treated as the owning Statedef ID. Duplicate state
+resolution and special-state execution precedence are **not** decided yet.
+Command syntax recognizes directions/buttons, simultaneous chords and the
+common hold/release/strict/directional modifiers, including authored zero
+timing; it does not match input history or run AI. Non-UTF-8 files retain
+distinct byte values rather than guessing a codepage. UTF-8, BOM UTF-16 and
+legacy text are accepted; real binary archives are rejected. Irregular
+recognizable state headers may be recovered with a diagnostic and a recovery
+flag. Unknown sections/lines remain inspectable, not executable.
+
+Limits: 8 MiB raw per script file, 24 MiB retained decoded script text and
+300,000 section/line records per distinct character; up to 128 unique
+script files and 512 declared roles considered. Metadata and transient
+decode allocations are additional; these are not total process memory caps.
+Only selected fighters load at battle entry, on the existing cancellable
+loader. Scripts are released with battle assets. Missing references or
+malformed script files are logged but do not prevent the visual workbench
+from running. No new dependencies, DLLs, or changes to installed content.
+
+Read-only CLI audit of unique installed roster characters (stale slots
+skipped; one character package at a time):
+
+    cargo run --locked --target x86_64-pc-windows-msvc -- --content-root "D:\Your KOFM folder" --script-audit
+
+Detailed inspection of one character, pass the DEF path relative to the
+content root (including chars/):
+
+    cargo run --locked --target x86_64-pc-windows-msvc -- --content-root "D:\Your KOFM folder" --character-scripts "chars\Your Character\Your Character.def"
+
+Audit output counts files, states, controllers, duplicate definitions,
+commands, syntax issues and diagnostics; it does not certify gameplay
+compatibility. Normal match-entry logs include script summaries. See
+docs/PHASE4A-TESTS.md.

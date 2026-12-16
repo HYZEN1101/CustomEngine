@@ -1,13 +1,16 @@
 use std::{ffi::OsString, path::PathBuf};
 
-pub const HELP: &str = "Custom Engine 0.2 - Match hub\n\
+pub const HELP: &str = "Custom Engine - Match hub\n\
 Usage: custom-engine [--content-root PATH] [--software] [--diagnostic | --studio | --title] [--smoke-frames N]\n\
        custom-engine [--content-root PATH] --inspect | --inventory\n\
+       custom-engine [--content-root PATH] --script-audit | --character-scripts RELATIVE_DEF\n\
        custom-engine --headless-ticks N\n\
        custom-engine --help | --version | --licenses\n\
 \nContent is read-only. Default root is beside this executable.\n\
 --inspect         Display required content folders and files (no GUI).\n\
 --inventory       Read the motif, roster and SFF v2 index (no GUI).\n\
+--script-audit    Audit installed roster scripts without executing them (no GUI).\n\
+--character-scripts RELATIVE_DEF  Inspect one character DEF relative to content root.\n\
 --diagnostic      Force the Phase 1 diagnostic.\n\
 --studio          Open the original content inspector.\n\
 --title           Open the title hub (also with --smoke-frames).\n\
@@ -20,6 +23,8 @@ pub enum Action {
     Desktop,
     Inspect,
     Inventory,
+    ScriptAudit,
+    CharacterScripts,
     Headless(u64),
     Help,
     Version,
@@ -30,6 +35,7 @@ pub enum Action {
 pub struct Options {
     pub action: Action,
     pub content_root: Option<PathBuf>,
+    pub script_character: Option<PathBuf>,
     pub software: bool,
     pub diagnostic: bool,
     pub studio: bool,
@@ -42,6 +48,7 @@ impl Default for Options {
         Self {
             action: Action::Desktop,
             content_root: None,
+            script_character: None,
             software: false,
             diagnostic: false,
             studio: false,
@@ -63,6 +70,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
             "--licenses" => Some(Action::Licenses),
             "--inspect" => Some(Action::Inspect),
             "--inventory" => Some(Action::Inventory),
+            "--script-audit" => Some(Action::ScriptAudit),
+            "--character-scripts" => {
+                let value = args
+                    .next()
+                    .ok_or("--character-scripts requires a relative DEF path")?;
+                if value.is_empty() {
+                    return Err("--character-scripts cannot be empty".into());
+                }
+                options.script_character = Some(PathBuf::from(value));
+                Some(Action::CharacterScripts)
+            }
             "--diagnostic" => {
                 options.diagnostic = true;
                 None
