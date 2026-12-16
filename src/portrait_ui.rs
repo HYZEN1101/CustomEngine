@@ -5,6 +5,7 @@ use custom_engine::{
     catalog::Catalog,
     diagnostics::Logger,
     menu::{COLUMNS, Menu, Screen},
+    palette::{self, PaletteInfo},
     portrait::{self, PORTRAIT_BYTES, PortraitAnimation},
     preview_data::{self, Kind},
     preview_jobs::{Claim, WorkQueue},
@@ -32,18 +33,28 @@ const CPU_BUDGET: usize = 24 * 1024 * 1024;
 const ENTRIES: usize = 64;
 const RESULTS: usize = 2;
 
-type Selection = (Screen, usize, [Option<usize>; 2], bool);
+pub type PortraitKey = (usize, Option<u16>);
+type Selection = (
+    Screen,
+    usize,
+    [Option<usize>; 2],
+    bool,
+    Option<u16>,
+    [Option<u16>; 2],
+);
 struct Loaded {
-    key: usize,
+    key: PortraitKey,
     name: String,
+    palette: PaletteInfo,
     animation: Result<Option<PortraitAnimation>, String>,
     cancelled: bool,
     elapsed: Duration,
 }
-fn load(root: &Path, claim: Claim<usize, PathBuf>, archives: &ArchiveCache) -> Loaded {
+fn load(root: &Path, claim: Claim<PortraitKey, PathBuf>, archives: &ArchiveCache) -> Loaded {
     let start = Instant::now();
     let cancel = || claim.cancel.load(Ordering::Acquire);
     let mut name = String::new();
+    let mut palette = PaletteInfo::default();
     let animation = (|| {
         if cancel() {
             return Err("Cancelled".into());
@@ -52,13 +63,21 @@ fn load(root: &Path, claim: Claim<usize, PathBuf>, archives: &ArchiveCache) -> L
         name = label;
         let prepared = prepared?;
         let candidates = prepared.portrait_candidates(root, cancel)?;
-        if candidates.is_empty() {
-            return Ok(None);
-        }
         if cancel() {
             return Err("Cancelled".into());
         }
         let (mut sprites, _) = prepared.open(Some(archives))?;
+        palette = palette::configure(
+            root,
+            &claim.value,
+            prepared.definition(),
+            &mut sprites,
+            claim.key.1,
+            cancel,
+        )?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
         let mut failed = Vec::new();
         for (id, action) in candidates {
             if cancel() {
@@ -86,6 +105,7 @@ fn load(root: &Path, claim: Claim<usize, PathBuf>, archives: &ArchiveCache) -> L
     Loaded {
         key: claim.key,
         name,
+        palette,
         animation,
         cancelled: cancel(),
         elapsed: start.elapsed(),
@@ -94,6 +114,7 @@ fn load(root: &Path, claim: Claim<usize, PathBuf>, archives: &ArchiveCache) -> L
 
 struct Cached {
     name: String,
+    palette: PaletteInfo,
     animation: Option<PortraitAnimation>,
     last: u64,
 }
@@ -193,13 +214,13 @@ struct Metrics {
 }
 pub struct PortraitPreviews<'a> {
     creator: &'a TextureCreator<WindowContext>,
-    queue: Arc<WorkQueue<usize, PathBuf>>,
+    queue: Arc<WorkQueue<PortraitKey, PathBuf>>,
     receive: Option<Receiver<Loaded>>,
     worker: Option<JoinHandle<()>>,
-    entries: BTreeMap<usize, Cached>,
-    active: BTreeMap<usize, Playback<'a>>,
-    visible: Vec<usize>,
-    wanted_protected: BTreeSet<usize>,
+    entries: BTreeMap<PortraitKey, Cached>,
+    active: BTreeMap<PortraitKey, Playback<'a>>,
+    visible: Vec<PortraitKey>,
+    wanted_protected: BTreeSet<PortraitKey>,
     selection: Option<Selection>,
     dirty: bool,
     serial: u64,
@@ -224,7 +245,7 @@ fn valid(catalog: &Catalog, index: usize) -> bool {
         .get(index)
         .is_some_and(|s| !s.empty && s.resolved.is_some())
 }
-fn targets(catalog: &Catalog, menu: &Menu) -> (Vec<usize>, Vec<usize>) {
+fn targets(catalog: &Catalog, menu: &Menu) -> (Vec<PortraitKey>, Vec<PortraitKey>) {
     if !menu.animate {
         return (Vec::new(), Vec::new());
     }
@@ -232,13 +253,16 @@ fn targets(catalog: &Catalog, menu: &Menu) -> (Vec<usize>, Vec<usize>) {
     match menu.screen {
         Screen::FighterOne | Screen::FighterTwo => {
             if valid(catalog, menu.cursor) {
-                visible.push(menu.cursor);
+                visible.push((menu.cursor, menu.palette));
             }
         }
         Screen::Review => {
-            for i in menu.fighters.iter().flatten().copied() {
-                if valid(catalog, i) && !visible.contains(&i) {
-                    visible.push(i);
+            for (player, i) in menu.fighters.iter().enumerate() {
+                if let Some(i) = *i {
+                    let key = (i, menu.fighter_palettes[player]);
+                    if valid(catalog, i) && !visible.contains(&key) {
+                        visible.push(key);
+                    }
                 }
             }
         }
@@ -249,9 +273,12 @@ fn targets(catalog: &Catalog, menu: &Menu) -> (Vec<usize>, Vec<usize>) {
         menu.screen,
         Screen::FighterTwo | Screen::Stage | Screen::Review
     ) {
-        for i in menu.fighters.iter().flatten().copied() {
-            if valid(catalog, i) && !desired.contains(&i) {
-                desired.push(i);
+        for (player, i) in menu.fighters.iter().enumerate() {
+            if let Some(i) = *i {
+                let key = (i, menu.fighter_palettes[player]);
+                if valid(catalog, i) && !desired.contains(&key) {
+                    desired.push(key);
+                }
             }
         }
     }
@@ -262,8 +289,8 @@ fn targets(catalog: &Catalog, menu: &Menu) -> (Vec<usize>, Vec<usize>) {
         if count > 0 {
             for d in [1isize, -1, 2, -2, COLUMNS as isize, -(COLUMNS as isize)] {
                 let i = (menu.cursor as isize + d).rem_euclid(count as isize) as usize;
-                if valid(catalog, i) && !desired.contains(&i) {
-                    desired.push(i);
+                if valid(catalog, i) && !desired.iter().any(|key| key.0 == i) {
+                    desired.push((i, None));
                 }
             }
         }
@@ -279,7 +306,7 @@ impl<'a> PortraitPreviews<'a> {
         archives: Arc<ArchiveCache>,
         log: &mut Logger,
     ) -> Self {
-        let queue = Arc::<WorkQueue<usize, PathBuf>>::default();
+        let queue = Arc::<WorkQueue<PortraitKey, PathBuf>>::default();
         let (send, receive) = mpsc::sync_channel(RESULTS);
         let q = Arc::clone(&queue);
         let root = root.to_owned();
@@ -310,7 +337,7 @@ impl<'a> PortraitPreviews<'a> {
             last_activity: (0, 0, 0, 0, 0, 0, 0),
         }
     }
-    fn remove(&mut self, index: usize) {
+    fn remove(&mut self, index: PortraitKey) {
         if let Some(entry) = self.entries.remove(&index) {
             self.bytes -= entry.animation.as_ref().map_or(0, PortraitAnimation::bytes);
         }
@@ -332,7 +359,14 @@ impl<'a> PortraitPreviews<'a> {
         true
     }
     fn requests(&mut self, catalog: &Catalog, menu: &Menu) {
-        let selection = (menu.screen, menu.cursor, menu.fighters, menu.animate);
+        let selection = (
+            menu.screen,
+            menu.cursor,
+            menu.fighters,
+            menu.animate,
+            menu.palette,
+            menu.fighter_palettes,
+        );
         if !self.dirty && self.selection == Some(selection) {
             return;
         }
@@ -356,7 +390,7 @@ impl<'a> PortraitPreviews<'a> {
         let desired: Vec<_> = desired
             .into_iter()
             .filter(|i| !self.entries.contains_key(i))
-            .filter_map(|i| Some((i, catalog.slots.get(i)?.resolved.clone()?)))
+            .filter_map(|i| Some((i, catalog.slots.get(i.0)?.resolved.clone()?)))
             .collect();
         self.queue.replace(desired);
         if let Some(&key) = self.visible.first() {
@@ -375,6 +409,7 @@ impl<'a> PortraitPreviews<'a> {
             let Loaded {
                 key,
                 name,
+                palette,
                 animation,
                 cancelled,
                 elapsed,
@@ -392,13 +427,14 @@ impl<'a> PortraitPreviews<'a> {
                     self.metrics.loaded += 1;
                     if self.visible.contains(&key) {
                         log.info(format!(
-                            "Animated portrait {}: action {}, {} visuals, {:.2} MiB, {}x{}",
-                            key + 1,
+                            "Animated portrait {}: action {}, {} visuals, {:.2} MiB, {}x{}, palette {:?}",
+                            key.0 + 1,
                             a.action(),
                             a.visual_count(),
                             a.bytes() as f64 / 1048576.,
                             a.size().0,
-                            a.size().1
+                            a.size().1,
+                            palette.chosen
                         ));
                     }
                     Some(a)
@@ -412,7 +448,7 @@ impl<'a> PortraitPreviews<'a> {
                     if self.visible.contains(&key) {
                         log.info(format!(
                             "Animated portrait {}: using static fallback ({e})",
-                            key + 1
+                            key.0 + 1
                         ));
                     }
                     None
@@ -427,6 +463,7 @@ impl<'a> PortraitPreviews<'a> {
                     key,
                     Cached {
                         name,
+                        palette,
                         animation,
                         last: self.serial,
                     },
@@ -457,7 +494,7 @@ impl<'a> PortraitPreviews<'a> {
                 Err(e) => {
                     log.info(format!(
                         "Animated portrait {} upload failed, static fallback: {e}",
-                        key + 1
+                        key.0 + 1
                     ));
                     self.active.remove(&key);
                     self.bytes -= animation.bytes();
@@ -500,7 +537,7 @@ impl<'a> PortraitPreviews<'a> {
     pub fn draw(
         &self,
         canvas: &mut WindowCanvas,
-        key: usize,
+        key: PortraitKey,
         x: f32,
         y: f32,
         w: f32,
@@ -512,13 +549,40 @@ impl<'a> PortraitPreviews<'a> {
         p.draw(canvas, x, y, w, h)?;
         Ok(true)
     }
-    pub fn moving(&self, key: usize) -> bool {
+    pub fn moving(&self, key: PortraitKey) -> bool {
         self.entries
             .get(&key)
             .and_then(|e| e.animation.as_ref())
             .is_some_and(PortraitAnimation::moving)
     }
-    pub fn name(&self, key: usize) -> Option<&str> {
+    pub fn palette_info(&self, key: PortraitKey) -> Option<&PaletteInfo> {
+        self.entries.get(&key).map(|e| &e.palette).or_else(|| {
+            self.entries
+                .iter()
+                .find(|(other, _)| other.0 == key.0)
+                .map(|(_, e)| &e.palette)
+        })
+    }
+    pub fn prepared(&self, key: PortraitKey) -> bool {
+        self.entries.contains_key(&key)
+    }
+    pub fn palette_number(&self, key: PortraitKey) -> Option<u16> {
+        if let Some(entry) = self.entries.get(&key) {
+            return entry.palette.chosen;
+        }
+        key.1
+            .or_else(|| self.palette_info(key).and_then(|p| p.default))
+    }
+    pub fn next_palette(&self, key: PortraitKey, delta: isize) -> Option<u16> {
+        let info = self.palette_info(key)?;
+        if info.slots.len() < 2 {
+            return None;
+        }
+        let current = key.1.or(info.default)?;
+        let i = info.slots.iter().position(|&n| n == current).unwrap_or(0);
+        Some(info.slots[(i as isize + delta).rem_euclid(info.slots.len() as isize) as usize])
+    }
+    pub fn name(&self, key: PortraitKey) -> Option<&str> {
         self.entries
             .get(&key)
             .map(|e| e.name.as_str())
@@ -608,7 +672,7 @@ mod tests {
         let f = Fixture::new();
         let archives = ArchiveCache::default();
         let request = || Claim {
-            key: 0,
+            key: (0, None),
             value: f.manifest(),
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             waited: Duration::ZERO,
@@ -651,7 +715,7 @@ mod tests {
         let f = Fixture::new();
         let archives = ArchiveCache::default();
         let request = || Claim {
-            key: 0,
+            key: (0, None),
             value: f.manifest(),
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             waited: Duration::ZERO,
@@ -680,6 +744,57 @@ mod tests {
         assert!(load(&f.0, request(), &archives).animation.is_err());
     }
     #[test]
+    fn palette_jobs_are_independent_and_use_def_default() {
+        let f = Fixture::new();
+        let base = f.manifest().parent().unwrap().to_owned();
+        let mut b = std::fs::read(base.join("a.sff")).unwrap();
+        b[96..98].copy_from_slice(&1u16.to_le_bytes());
+        b[98..100].copy_from_slice(&1u16.to_le_bytes());
+        std::fs::write(base.join("a.sff"), b).unwrap();
+        let mut act = vec![0; 768];
+        // Index 1 and 2 use ACT offsets 762 and 759.
+        act[762..765].copy_from_slice(&[11, 22, 33]);
+        act[759..762].copy_from_slice(&[44, 55, 66]);
+        std::fs::write(base.join("alt.act"), act).unwrap();
+        std::fs::write(f.manifest(),"[Info]\nname=Original Test\npal.defaults=2\n[Files]\nsprite=a.sff\nanim=a.air\npal2=alt.act\npal3=missing.act").unwrap();
+        let archives = ArchiveCache::default();
+        let request = |pal| Claim {
+            key: (0, pal),
+            value: f.manifest(),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            waited: Duration::ZERO,
+        };
+        let alt = load(&f.0, request(None), &archives);
+        assert_eq!(alt.palette.slots, vec![1, 2]);
+        assert_eq!(alt.palette.chosen, Some(2));
+        let a = alt.animation.unwrap().unwrap();
+        let normal = load(&f.0, request(Some(1)), &archives);
+        assert_eq!(normal.palette.chosen, Some(1));
+        let b = normal.animation.unwrap().unwrap();
+        assert_ne!(
+            a.frame(0).unwrap().pixels.rgba,
+            b.frame(0).unwrap().pixels.rgba
+        );
+        assert!(
+            a.frame(0)
+                .unwrap()
+                .pixels
+                .rgba
+                .chunks_exact(4)
+                .any(|c| c == [11, 22, 33, 255])
+        );
+        let catalog = f.catalog(3);
+        let menu = Menu {
+            screen: Screen::Review,
+            fighters: [Some(0), Some(0)],
+            fighter_palettes: [Some(1), Some(2)],
+            ..Menu::default()
+        };
+        let (visible, wanted) = targets(&catalog, &menu);
+        assert_eq!(visible, vec![(0, Some(1)), (0, Some(2))]);
+        assert_eq!(visible, wanted);
+    }
+    #[test]
     fn request_set_is_bounded_and_only_shows_valid_selected_fighters() {
         let f = Fixture::new();
         let catalog = f.catalog(20);
@@ -690,15 +805,21 @@ mod tests {
             ..Menu::default()
         };
         let (visible, wanted) = targets(&catalog, &menu);
-        assert_eq!(visible, vec![4]);
-        assert_eq!(&wanted[..2], &[4, 0]);
+        assert_eq!(visible, vec![(4, None)]);
+        assert_eq!(&wanted[..2], &[(4, None), (0, None)]);
         assert!(wanted.len() <= CPU_BUDGET / PORTRAIT_BYTES);
-        assert!(!wanted.contains(&1));
+        assert!(!wanted.contains(&(1, None)));
         menu.screen = Screen::Stage;
         menu.fighters[1] = Some(4);
-        assert_eq!(targets(&catalog, &menu), (vec![], vec![0, 4]));
+        assert_eq!(
+            targets(&catalog, &menu),
+            (vec![], vec![(0, None), (4, None)])
+        );
         menu.screen = Screen::Review;
-        assert_eq!(targets(&catalog, &menu), (vec![0, 4], vec![0, 4]));
+        assert_eq!(
+            targets(&catalog, &menu),
+            (vec![(0, None), (4, None)], vec![(0, None), (4, None)])
+        );
         menu.animate = false;
         assert_eq!(targets(&catalog, &menu), (vec![], vec![]));
     }
@@ -725,7 +846,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             cache.update(&catalog, &menu, &mut log);
-            if cache.active.contains_key(&0) && cache.entries.contains_key(&2) {
+            if cache.active.contains_key(&(0, None)) && cache.entries.contains_key(&(2, None)) {
                 break;
             }
             assert!(Instant::now() < deadline, "portrait warmup timed out");
@@ -736,7 +857,11 @@ mod tests {
         for _ in 0..90 {
             let tick = Instant::now();
             cache.update(&catalog, &menu, &mut log);
-            assert!(cache.draw(&mut canvas, 0, 10., 10., 180., 180.).unwrap());
+            assert!(
+                cache
+                    .draw(&mut canvas, (0, None), 10., 10., 180., 180.)
+                    .unwrap()
+            );
             canvas.present();
             if let Some(delay) = Duration::from_nanos(16_666_667).checked_sub(tick.elapsed()) {
                 thread::sleep(delay);
@@ -748,14 +873,22 @@ mod tests {
         menu.cursor = 2;
         cache.update(&catalog, &menu, &mut log);
         assert_eq!(cache.active.len(), 1);
-        assert!(cache.active.contains_key(&2));
+        assert!(cache.active.contains_key(&(2, None)));
         assert!(cache.metrics.hits >= 1);
         menu.screen = Screen::Review;
         menu.fighters = [Some(0), Some(2)];
         cache.update(&catalog, &menu, &mut log);
         assert_eq!(cache.active.len(), 2);
-        assert!(cache.draw(&mut canvas, 0, 10., 10., 180., 180.).unwrap());
-        assert!(cache.draw(&mut canvas, 2, 200., 10., 180., 180.).unwrap());
+        assert!(
+            cache
+                .draw(&mut canvas, (0, None), 10., 10., 180., 180.)
+                .unwrap()
+        );
+        assert!(
+            cache
+                .draw(&mut canvas, (2, None), 200., 10., 180., 180.)
+                .unwrap()
+        );
         menu.animate = false;
         cache.update(&catalog, &menu, &mut log);
         assert!(cache.active.is_empty());

@@ -1137,6 +1137,21 @@ impl<'a> PreviewCache<'a> {
         Some(e)
     }
 
+    pub fn cycle_palette(&self, menu: &mut Menu, delta: isize) -> custom_engine::menu::Outcome {
+        use custom_engine::menu::Outcome;
+        if !menu.animate || !matches!(menu.screen, Screen::FighterOne | Screen::FighterTwo) {
+            return Outcome::None;
+        }
+        let Some(next) = self
+            .portrait_previews
+            .next_palette((menu.cursor, menu.palette), delta)
+        else {
+            return Outcome::None;
+        };
+        menu.palette = Some(next);
+        Outcome::Move
+    }
+
     pub fn draw(
         &mut self,
         canvas: &mut WindowCanvas,
@@ -1192,11 +1207,22 @@ impl<'a> PreviewCache<'a> {
                 .slots
                 .get(menu.cursor)
                 .map_or("Character", |s| s.reference.as_str());
-            let live = self
+            let live = self.portrait_previews.draw(
+                canvas,
+                (menu.cursor, menu.palette),
+                20.,
+                353.,
+                96.,
+                56.,
+            )?;
+            let animated_name = self
                 .portrait_previews
-                .draw(canvas, menu.cursor, 20., 353., 96., 56.)?;
-            let animated_name = self.portrait_previews.name(menu.cursor).map(str::to_owned);
-            let stance_status = if self.portrait_previews.moving(menu.cursor) {
+                .name((menu.cursor, menu.palette))
+                .map(str::to_owned);
+            let loading_palette = menu.palette.is_some()
+                && menu.animate
+                && !self.portrait_previews.prepared((menu.cursor, menu.palette));
+            let stance_status = if self.portrait_previews.moving((menu.cursor, menu.palette)) {
                 "LIVE PREVIEW - READY TO CONFIRM"
             } else {
                 "IDLE STANCE - READY TO CONFIRM"
@@ -1219,6 +1245,8 @@ impl<'a> PreviewCache<'a> {
                     },
                     if live {
                         stance_status
+                    } else if loading_palette {
+                        "LOADING STANCE - READY TO CONFIRM"
                     } else if entry.texture.is_some() {
                         "READY TO CONFIRM"
                     } else {
@@ -1242,11 +1270,31 @@ impl<'a> PreviewCache<'a> {
                     if live { accent() } else { muted() },
                     if live {
                         stance_status
+                    } else if loading_palette {
+                        "LOADING STANCE..."
                     } else {
                         "LOADING PORTRAIT..."
                     },
                     60,
                 )?;
+            }
+            if let Some(info) = self
+                .portrait_previews
+                .palette_info((menu.cursor, menu.palette))
+            {
+                if let Some(p) = self
+                    .portrait_previews
+                    .palette_number((menu.cursor, menu.palette))
+                {
+                    let label = format!("PALETTE {:02} / {} AVAILABLE", p, info.slots.len());
+                    text(canvas, 162., 399., ink(), &label, 30)?;
+                    if info.slots.len() > 1 && menu.animate {
+                        rect(canvas, Color::RGB(34, 61, 65), 126., 396., 30., 14.)?;
+                        rect(canvas, Color::RGB(34, 61, 65), 424., 396., 30., 14.)?;
+                        text(canvas, 132., 399., accent(), "< Q", 3)?;
+                        text(canvas, 430., 399., accent(), "E >", 3)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1378,10 +1426,18 @@ impl<'a> PreviewCache<'a> {
                 21,
             )?;
             if let Some(index) = *choice {
-                let live = self
+                let live = self.portrait_previews.draw(
+                    canvas,
+                    (index, menu.fighter_palettes[i]),
+                    x + 6.,
+                    145.,
+                    178.,
+                    156.,
+                )?;
+                let animated_name = self
                     .portrait_previews
-                    .draw(canvas, index, x + 6., 145., 178., 156.)?;
-                let animated_name = self.portrait_previews.name(index).map(str::to_owned);
+                    .name((index, menu.fighter_palettes[i]))
+                    .map(str::to_owned);
                 let key = Key(Kind::Large, index);
                 if let Some(e) = self.get(key) {
                     if !live {
@@ -1402,8 +1458,20 @@ impl<'a> PreviewCache<'a> {
                         21,
                     )?;
                 }
-                if live {
-                    text(canvas, x + 8., 334., accent(), "ANIMATED PREVIEW", 21)?;
+                if let Some(p) = self
+                    .portrait_previews
+                    .palette_number((index, menu.fighter_palettes[i]))
+                {
+                    text(
+                        canvas,
+                        x + 8.,
+                        334.,
+                        if live { accent() } else { muted() },
+                        &format!("PALETTE {p:02}"),
+                        21,
+                    )?;
+                } else if live {
+                    text(canvas, x + 8., 334., accent(), "STANCE PREVIEW", 21)?;
                 }
             }
         }

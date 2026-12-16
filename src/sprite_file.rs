@@ -42,6 +42,7 @@ struct Record {
 }
 #[derive(Clone, Copy)]
 struct PalRecord {
+    id: Id,
     offset: u64,
     length: usize,
     colors: usize,
@@ -59,6 +60,8 @@ struct Directory {
 pub struct SpriteFile {
     file: File,
     directory: Arc<Directory>,
+    // Per-reader only: never mutate the shared immutable SFF directory.
+    remap: Option<(usize, Palette)>,
 }
 
 // Budget includes a conservative allowance for the lookup tree and record capacity.
@@ -102,7 +105,14 @@ impl ArchiveCache {
         let len = metadata.len();
         let Ok(modified) = metadata.modified() else {
             let directory = Arc::new(Directory::parse(&mut file, len)?);
-            return Ok((SpriteFile { file, directory }, false));
+            return Ok((
+                SpriteFile {
+                    file,
+                    directory,
+                    remap: None,
+                },
+                false,
+            ));
         };
         let stamp = Stamp {
             path: path.to_owned(),
@@ -119,6 +129,7 @@ impl ArchiveCache {
                     SpriteFile {
                         file,
                         directory: Arc::clone(&entry.directory),
+                        remap: None,
                     },
                     true,
                 ));
@@ -169,7 +180,16 @@ impl ArchiveCache {
             }
         }
         self.ready.notify_all();
-        result.map(|directory| (SpriteFile { file, directory }, false))
+        result.map(|directory| {
+            (
+                SpriteFile {
+                    file,
+                    directory,
+                    remap: None,
+                },
+                false,
+            )
+        })
     }
 
     pub fn estimated_bytes(&self) -> usize {
@@ -362,6 +382,7 @@ impl Directory {
         for r in palette_table.chunks_exact(16) {
             let (offset, length) = block_read(ld.0, ld.1, u32le(r, 8), u32le(r, 12), self.len)?;
             self.palettes.push(PalRecord {
+                id: Id(u16le(r, 0), u16le(r, 2)),
                 offset,
                 length,
                 colors: u16le(r, 4) as usize,
@@ -380,7 +401,11 @@ impl SpriteFile {
             return Err("Not a regular sprite file".into());
         }
         let directory = Arc::new(Directory::parse(&mut file, metadata.len())?);
-        Ok(Self { file, directory })
+        Ok(Self {
+            file,
+            directory,
+            remap: None,
+        })
     }
     pub fn count(&self) -> usize {
         self.directory.records.len()
@@ -431,39 +456,88 @@ impl SpriteFile {
             .collect())
     }
 
-    fn palette_v2(&mut self, mut index: usize) -> Result<Palette, String> {
+    fn canonical_palette(&self, mut index: usize) -> Result<usize, String> {
         for _ in 0..self.directory.palettes.len().min(256) {
-            let p = *self
+            let p = self
                 .directory
                 .palettes
                 .get(index)
                 .ok_or("Invalid SFF2 palette index")?;
-            if p.length == 0 {
-                index = p.link;
-                continue;
+            if p.length != 0 {
+                return Ok(index);
             }
-            if p.colors == 0 || p.colors > 256 || p.length != p.colors * 4 {
-                return Err("Unsupported palette length".into());
-            }
-            let bytes = read_at(&mut self.file, self.directory.len, p.offset, p.length)?;
-            let mut palette = vec![[0; 4]; 256];
-            for (i, c) in bytes.chunks_exact(4).enumerate() {
-                palette[i] = [
-                    c[0],
-                    c[1],
-                    c[2],
-                    if i == 0 {
-                        0
-                    } else if self.directory.minor == 0 {
-                        255
-                    } else {
-                        c[3]
-                    },
-                ];
-            }
-            return Ok(palette);
+            index = p.link;
         }
         Err("Palette link cycle or excessive chain".into())
+    }
+
+    fn named_palette(&self, slot: u16) -> Option<usize> {
+        self.directory
+            .palettes
+            .iter()
+            .position(|p| p.id == Id(1, slot))
+    }
+
+    /// Character colors are scoped to the main palette, not every indexed sprite.
+    pub fn character_palette_base(&self) -> Option<usize> {
+        if self.directory.major == 1 {
+            self.directory.records.first()?.palette
+        } else {
+            self.canonical_palette(self.named_palette(1)?).ok()
+        }
+    }
+
+    pub fn embedded_character_palette(&mut self, slot: u16) -> Result<Option<Palette>, String> {
+        let Some(index) = self.named_palette(slot) else {
+            return Ok(None);
+        };
+        self.raw_palette_v2(index).map(Some)
+    }
+
+    pub fn set_character_palette(&mut self, colors: Palette) -> bool {
+        if colors.len() != 256 {
+            return false;
+        }
+        let Some(base) = self.character_palette_base() else {
+            return false;
+        };
+        self.remap = Some((base, colors));
+        true
+    }
+
+    fn raw_palette_v2(&mut self, index: usize) -> Result<Palette, String> {
+        let index = self.canonical_palette(index)?;
+        let p = self.directory.palettes[index];
+        if p.colors == 0 || p.colors > 256 || p.length != p.colors * 4 {
+            return Err("Unsupported palette length".into());
+        }
+        let bytes = read_at(&mut self.file, self.directory.len, p.offset, p.length)?;
+        let mut palette = vec![[0; 4]; 256];
+        for (i, c) in bytes.chunks_exact(4).enumerate() {
+            palette[i] = [
+                c[0],
+                c[1],
+                c[2],
+                if i == 0 {
+                    0
+                } else if self.directory.minor == 0 {
+                    255
+                } else {
+                    c[3]
+                },
+            ];
+        }
+        Ok(palette)
+    }
+
+    fn palette_v2(&mut self, index: usize) -> Result<Palette, String> {
+        let owner = self.canonical_palette(index)?;
+        if let Some((base, colors)) = &self.remap
+            && owner == *base
+        {
+            return Ok(colors.clone());
+        }
+        self.raw_palette_v2(owner)
     }
 
     pub fn decode(&mut self, index: usize) -> Result<Image, String> {
@@ -487,7 +561,13 @@ impl SpriteFile {
             // Shared records may include redundant palette bytes; decoding
             // stops at the expected padded pixel count in that case.
             let image = pcx(&bytes, source.own_palette)?;
-            let palette = self.palette_v1(palette_owner)?;
+            let palette = if let Some((base, colors)) = &self.remap
+                && palette_owner == *base
+            {
+                colors.clone()
+            } else {
+                self.palette_v1(palette_owner)?
+            };
             return Ok(Image {
                 width: image.width,
                 height: image.height,
@@ -500,7 +580,7 @@ impl SpriteFile {
         let palette_index = selected
             .palette
             .filter(|&p| p != usize::from(u16::MAX))
-            .or(source.palette);
+            .or(source.palette.filter(|&p| p != usize::from(u16::MAX)));
         let data = match (source.format, source.depth) {
             (0 | 2 | 3 | 4, 5 | 8) => {
                 let palette = self.palette_v2(palette_index.ok_or("No palette index")?)?;

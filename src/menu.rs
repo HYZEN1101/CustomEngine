@@ -29,6 +29,8 @@ pub struct Menu {
     pub screen: Screen,
     pub cursor: usize,
     pub fighters: [Option<usize>; 2],
+    pub fighter_palettes: [Option<u16>; 2],
+    pub palette: Option<u16>,
     pub stage: Option<usize>,
     pub status: String,
     pub cues: bool,
@@ -41,6 +43,8 @@ impl Default for Menu {
             screen: Screen::Home,
             cursor: 0,
             fighters: [None; 2],
+            fighter_palettes: [None; 2],
+            palette: None,
             stage: None,
             status: String::new(),
             cues: true,
@@ -67,6 +71,7 @@ impl Menu {
     pub fn select(&mut self, catalog: &Catalog, index: usize) -> Outcome {
         if index < self.count(catalog) && index != self.cursor {
             self.cursor = index;
+            self.palette = None;
             self.status.clear();
             Outcome::Move
         } else {
@@ -87,6 +92,7 @@ impl Menu {
     fn change(&mut self, screen: Screen, cursor: usize) {
         self.screen = screen;
         self.cursor = cursor;
+        self.palette = None;
         self.status.clear();
     }
 
@@ -95,6 +101,7 @@ impl Menu {
             Screen::Home => match self.cursor {
                 0 => {
                     self.fighters = [None; 2];
+                    self.fighter_palettes = [None; 2];
                     self.stage = None;
                     self.change(Screen::FighterOne, 0);
                 }
@@ -113,9 +120,11 @@ impl Menu {
                 };
                 if self.screen == Screen::FighterOne {
                     self.fighters[0] = Some(self.cursor);
+                    self.fighter_palettes[0] = self.palette;
                     self.change(Screen::FighterTwo, 0);
                 } else {
                     self.fighters[1] = Some(self.cursor);
+                    self.fighter_palettes[1] = self.palette;
                     self.change(Screen::Stage, 0);
                 }
             }
@@ -150,8 +159,14 @@ impl Menu {
         match self.screen {
             Screen::Home => return Outcome::Exit,
             Screen::FighterOne | Screen::Options => self.change(Screen::Home, 0),
-            Screen::FighterTwo => self.change(Screen::FighterOne, self.fighters[0].unwrap_or(0)),
-            Screen::Stage => self.change(Screen::FighterTwo, self.fighters[1].unwrap_or(0)),
+            Screen::FighterTwo => {
+                self.change(Screen::FighterOne, self.fighters[0].unwrap_or(0));
+                self.palette = self.fighter_palettes[0];
+            }
+            Screen::Stage => {
+                self.change(Screen::FighterTwo, self.fighters[1].unwrap_or(0));
+                self.palette = self.fighter_palettes[1];
+            }
             Screen::Review => self.change(Screen::Stage, self.stage.unwrap_or(0)),
         }
         Outcome::Cancel
@@ -194,16 +209,27 @@ mod tests {
         assert_eq!(menu.count(&catalog), 4);
         assert_eq!(menu.confirm(&catalog), Outcome::None);
         menu.select(&catalog, 1);
+        menu.palette = Some(2);
         assert_eq!(menu.confirm(&catalog), Outcome::Confirm);
         assert_eq!(menu.fighters[0], Some(1));
+        assert_eq!(menu.fighter_palettes[0], Some(2));
+        assert_eq!(menu.palette, None);
         menu.select(&catalog, 3);
         assert_eq!(menu.confirm(&catalog), Outcome::None);
         menu.select(&catalog, 1);
+        menu.palette = Some(3);
         menu.confirm(&catalog);
+        assert_eq!(menu.fighter_palettes, [Some(2), Some(3)]);
         menu.confirm(&catalog);
         assert_eq!(menu.screen, Screen::Review);
         assert_eq!(menu.stage, Some(0));
         assert_eq!(menu.back(), Outcome::Cancel);
         assert_eq!(menu.screen, Screen::Stage);
+        menu.back();
+        assert_eq!(menu.palette, Some(3));
+        menu.back();
+        assert_eq!(menu.palette, Some(2));
+        menu.select(&catalog, 0);
+        assert_eq!(menu.palette, None);
     }
 }

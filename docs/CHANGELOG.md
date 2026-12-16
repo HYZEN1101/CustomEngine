@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.7 — Phase 2E: character palettes
+- Legacy ACT and named SFF2 palette import, deterministic defaults, per-player selection and preview-specific color cache identity.
+- Read-only local content; no stage cache invalidation or new dependencies. Combat palette controllers remain pending.
+
 ## 0.2.3 — Phase 2D.1: priority preview loading
 - Shared byte-budgeted SFF metadata cache, positional header reads and indexed-pixel sampling.
 - Parallel preview workers, replaceable prioritized queue, nearby page and title warmup, cooperative cancellation.

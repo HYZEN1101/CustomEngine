@@ -437,7 +437,11 @@ fn title(
                     keycode: Some(key),
                     repeat: false,
                     ..
-                } if focused => key_action(&mut menu, catalog, key),
+                } if focused => match key {
+                    Keycode::Q => previews.cycle_palette(&mut menu, -1),
+                    Keycode::E => previews.cycle_palette(&mut menu, 1),
+                    _ => key_action(&mut menu, catalog, key),
+                },
                 Event::ControllerButtonDown { which, button, .. }
                     if focused && pads.contains_key(&which) =>
                 {
@@ -448,6 +452,8 @@ fn title(
                         Button::DPadRight => key_action(&mut menu, catalog, Keycode::Right),
                         Button::South | Button::Start => menu.confirm(catalog),
                         Button::East | Button::Back => menu.back(),
+                        Button::West => previews.cycle_palette(&mut menu, -1),
+                        Button::North => previews.cycle_palette(&mut menu, 1),
                         Button::LeftShoulder => key_action(&mut menu, catalog, Keycode::PageUp),
                         Button::RightShoulder => key_action(&mut menu, catalog, Keycode::PageDown),
                         _ => Outcome::None,
@@ -476,7 +482,19 @@ fn title(
                     && canvas.window().fullscreen_state() == FullscreenType::Off =>
                 {
                     if let Some((x, y)) = logical_point(canvas.window().size(), x, y) {
-                        click(&mut menu, catalog, x, y)
+                        if matches!(menu.screen, Screen::FighterOne | Screen::FighterTwo)
+                            && (396..410).contains(&y)
+                            && (126..156).contains(&x)
+                        {
+                            previews.cycle_palette(&mut menu, -1)
+                        } else if matches!(menu.screen, Screen::FighterOne | Screen::FighterTwo)
+                            && (396..410).contains(&y)
+                            && (424..454).contains(&x)
+                        {
+                            previews.cycle_palette(&mut menu, 1)
+                        } else {
+                            click(&mut menu, catalog, x, y)
+                        }
                     } else {
                         Outcome::None
                     }

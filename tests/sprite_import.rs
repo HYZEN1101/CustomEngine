@@ -263,3 +263,119 @@ fn linked_sff1_axes_and_fixed_subheaders() {
     assert_eq!(file.axis(i), Some((17, -9)));
     assert_eq!(file.decode(i).unwrap().width, 2);
 }
+
+#[test]
+fn act_remaps_shared_v1_colors_without_affecting_independent_sprite_or_other_reader() {
+    use custom_engine::{catalog::Def, palette, sprite_file::ArchiveCache};
+    let fixture = Fixture::new();
+    let path = fixture.0.join("chars/original/hero.sff");
+    let manifest = path.with_extension("def");
+    // Add a third, independent PCX palette after the linked sprite.
+    let mut bytes = original_v1();
+    let link_at = u32::from_le_bytes(bytes[512..516].try_into().unwrap()) as usize;
+    let mut data = bytes[544..link_at].to_vec();
+    let len = data.len();
+    data[len - 765..len - 762].copy_from_slice(&[200, 90, 10]); // index 1
+    let third = bytes.len();
+    put32(&mut bytes, 20, 3);
+    put32(&mut bytes, link_at, third as u32);
+    bytes.resize(third + 32, 0);
+    put32(&mut bytes, third + 4, data.len() as u32);
+    put16(&mut bytes, third + 12, 12);
+    bytes.extend(data);
+    fs::write(&path, bytes).unwrap();
+    let mut act = vec![0; 768];
+    act[762..765].copy_from_slice(&[10, 20, 30]);
+    fs::write(path.with_file_name("alt.ACT"), act).unwrap();
+    let def = Def::parse("[Info]\npal.defaults=3,2\n[Files]\npal2=alt.act\npal3=missing.act");
+    let cache = ArchiveCache::default();
+    let (mut remapped, _) = cache.open(&path).unwrap();
+    let info =
+        palette::configure(&fixture.0, &manifest, &def, &mut remapped, None, || false).unwrap();
+    assert_eq!(info.slots, vec![2]);
+    assert_eq!(info.chosen, Some(2));
+    let colors = |f: &mut SpriteFile, id: Id| {
+        let ImageData::Indexed(_, pal) = f.decode(f.find(id).unwrap()).unwrap().data else {
+            panic!("expected indexed");
+        };
+        assert_eq!(pal[0][3], 0);
+        pal[1]
+    };
+    assert_eq!(colors(&mut remapped, Id(9000, 0)), [10, 20, 30, 255]);
+    assert_eq!(colors(&mut remapped, Id(9000, 1)), [10, 20, 30, 255]);
+    assert_eq!(colors(&mut remapped, Id(12, 0)), [200, 90, 10, 255]);
+    let (mut normal, hit) = cache.open(&path).unwrap();
+    assert!(hit);
+    assert_eq!(colors(&mut normal, Id(9000, 1)), [75, 210, 190, 255]);
+}
+
+#[test]
+fn embedded_v2_palette_slots_remap_only_main_palette_and_resolve_links() {
+    use custom_engine::{catalog::Def, palette};
+    let fixture = Fixture::new();
+    let path = fixture.0.join("chars/original/hero.sff");
+    let manifest = path.with_extension("def");
+    // Two 1x1 indexed sprites and four SFF2 palette records:
+    // (1,1) base, (1,2) variant, (2,1) independent, (1,3) link to variant.
+    let mut b = vec![0u8; 68 + 56 + 64 + 24 + 2];
+    let ptable = 124usize;
+    let payload = 188usize;
+    let total = b.len() as u32;
+    b[..12].copy_from_slice(b"ElecbyteSpr\0");
+    b[13] = 1;
+    b[15] = 2;
+    for (i, v) in [
+        (36, 68),
+        (40, 2),
+        (44, ptable as u32),
+        (48, 4),
+        (52, payload as u32),
+        (56, 26),
+        (60, total),
+    ] {
+        put32(&mut b, i, v);
+    }
+    for (j, p) in [(0, 0), (1, 2)] {
+        let off = 68 + j * 28;
+        put16(&mut b, off, j as u16);
+        put16(&mut b, off + 4, 1);
+        put16(&mut b, off + 6, 1);
+        b[off + 15] = 8;
+        put32(&mut b, off + 16, 24 + j as u32);
+        put32(&mut b, off + 20, 1);
+        put16(&mut b, off + 24, p);
+    }
+    for (j, (group, number)) in [(1, 1), (1, 2), (2, 1), (1, 3)].into_iter().enumerate() {
+        let off = ptable + j * 16;
+        put16(&mut b, off, group);
+        put16(&mut b, off + 2, number);
+        put16(&mut b, off + 4, 2);
+        if j == 3 {
+            put16(&mut b, off + 6, 1);
+        } else {
+            put32(&mut b, off + 8, (j * 8) as u32);
+            put32(&mut b, off + 12, 8);
+        }
+    }
+    for (j, color) in [[80, 90, 100, 255], [1, 2, 3, 255], [220, 33, 44, 255]]
+        .into_iter()
+        .enumerate()
+    {
+        b[payload + j * 8 + 4..payload + j * 8 + 8].copy_from_slice(&color);
+    }
+    b[payload + 24..].copy_from_slice(&[1, 1]);
+    fs::write(&path, b).unwrap();
+    let mut file = SpriteFile::open(&path).unwrap();
+    let def = Def::parse("[Info]\npal.defaults=3");
+    let info = palette::configure(&fixture.0, &manifest, &def, &mut file, None, || false).unwrap();
+    assert_eq!(info.slots, vec![1, 2, 3]);
+    assert_eq!(info.chosen, Some(3));
+    let get = |f: &mut SpriteFile, id: Id| {
+        let ImageData::Indexed(_, pal) = f.decode(f.find(id).unwrap()).unwrap().data else {
+            panic!("expected indexed");
+        };
+        pal[1]
+    };
+    assert_eq!(get(&mut file, Id(0, 0)), [1, 2, 3, 255]);
+    assert_eq!(get(&mut file, Id(1, 0)), [220, 33, 44, 255]);
+}
