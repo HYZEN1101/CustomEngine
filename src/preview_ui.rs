@@ -1196,6 +1196,11 @@ impl<'a> PreviewCache<'a> {
                 .portrait_previews
                 .draw(canvas, menu.cursor, 20., 353., 96., 56.)?;
             let animated_name = self.portrait_previews.name(menu.cursor).map(str::to_owned);
+            let stance_status = if self.portrait_previews.moving(menu.cursor) {
+                "LIVE PREVIEW - READY TO CONFIRM"
+            } else {
+                "IDLE STANCE - READY TO CONFIRM"
+            };
             let key = Key(Kind::Large, menu.cursor);
             let entry = self.get(key);
             if let Some(entry) = entry {
@@ -1213,7 +1218,7 @@ impl<'a> PreviewCache<'a> {
                         muted()
                     },
                     if live {
-                        "LIVE PREVIEW - READY TO CONFIRM"
+                        stance_status
                     } else if entry.texture.is_some() {
                         "READY TO CONFIRM"
                     } else {
@@ -1236,7 +1241,7 @@ impl<'a> PreviewCache<'a> {
                     382.,
                     if live { accent() } else { muted() },
                     if live {
-                        "LIVE PREVIEW - READY TO CONFIRM"
+                        stance_status
                     } else {
                         "LOADING PORTRAIT..."
                     },

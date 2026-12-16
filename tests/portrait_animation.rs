@@ -71,13 +71,38 @@ fn preserves_blanks_held_frame_and_blend() {
     assert_eq!(p.visual_count(), 2);
 }
 #[test]
-fn unchanged_action_uses_static_portrait_and_missing_sprite_fails() {
+fn unchanged_action_displays_stance_and_missing_sprite_fails() {
     let still = action("[Begin Action 0]\n0,0,0,0,2\n0,0,0,0,3");
+    let stance = portrait::prepare(
+        0,
+        still,
+        |_| Ok(pixels(2, 2, (1, 2), [42, 0, 0, 255])),
+        || false,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!stance.moving());
+    assert_eq!(stance.visual_at(0), stance.visual_at(99));
+    for duration in [2, -1] {
+        let one = action(&format!("[Begin Action 0]\n1,2,0,0,{duration}"));
+        let p = portrait::prepare(
+            0,
+            one,
+            |_| Ok(pixels(1, 1, (0, 0), [1, 2, 3, 255])),
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!p.moving());
+        assert_eq!(p.visual_count(), 1);
+        assert_eq!(p.visual_at(0), p.visual_at(100));
+    }
+    let zero = action("[Begin Action 0]\n1,2,0,0,0");
     assert!(
         portrait::prepare(
             0,
-            still,
-            |_| panic!("no decode for static action"),
+            zero,
+            |_| panic!("zero-time frame should not decode"),
             || false
         )
         .unwrap()

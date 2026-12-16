@@ -45,6 +45,14 @@ impl PortraitAnimation {
     pub fn visual_count(&self) -> usize {
         self.frames.len()
     }
+    pub fn moving(&self) -> bool {
+        self.frames.len() > 1
+            || self
+                .timeline
+                .frames
+                .iter()
+                .any(|f| f.duration != 0 && f.sprite.is_none())
+    }
     pub fn visual_at(&self, tick: u64) -> Option<usize> {
         self.frame_map[self.timeline.frame_index_at(tick)]
     }
@@ -118,12 +126,11 @@ pub fn prepare(
     }
     let mut unique = Vec::new();
     let mut frame_map = Vec::with_capacity(timeline.frames.len());
-    let mut blank = false;
     let mut ids = BTreeSet::new();
     for f in &timeline.frames {
-        let Some(sprite) = f.sprite else {
+        // Zero-time AIR elements never constitute a visible pose.
+        let Some(sprite) = f.sprite.filter(|_| f.duration != 0) else {
             frame_map.push(None);
-            blank = true;
             continue;
         };
         let key = visual_key(*f);
@@ -140,12 +147,9 @@ pub fn prepare(
         };
         frame_map.push(Some(i));
     }
-    // One unchanging sprite is not an animated portrait; leave the real
-    // authored static 9000,1 portrait in place.
-    if unique.is_empty() || (unique.len() == 1 && !blank) {
-        return Ok(None);
-    }
-    if !timeline.frames.iter().any(|f| f.duration > 0) {
+    // A valid stationary idle is still a stance, even if it never changes.
+    // Only blank/zero-time actions fall back to the authored portrait.
+    if unique.is_empty() {
         return Ok(None);
     }
     let mut bitmaps = BTreeMap::new();

@@ -144,27 +144,50 @@ impl Prepared {
         &self.def
     }
 
-    /// An optional original engine-specific preview action. No character
-    /// scripts are evaluated, and the engine never edits the DEF.
-    pub fn portrait_animation(&self) -> Result<Option<(i32, Animation)>, String> {
+    /// Select literal idle hints without running character states. The first
+    /// candidate is the declared round-one stance, action 0 is the safe
+    /// conventional fallback. Explicit overrides are authoritative.
+    pub fn portrait_candidates(
+        &self,
+        root: &Path,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<(i32, Animation)>, String> {
         if self.kind == Kind::Stage {
-            return Ok(None);
+            return Ok(vec![]);
         }
-        let id = match self.def.get("customengine preview", "action") {
-            Some(v) => v
-                .trim()
-                .parse::<i32>()
-                .map_err(|_| "Invalid preview action")?,
-            None => 0,
-        };
-        if id < 0 {
-            return Ok(None);
+        let explicit = self
+            .def
+            .get("customengine preview", "action")
+            .map(|v| {
+                v.trim()
+                    .parse::<i32>()
+                    .map_err(|_| "Invalid preview action".to_owned())
+            })
+            .transpose()?;
+        if explicit.is_some_and(|id| id < 0) {
+            return Ok(vec![]);
         }
         let Some(path) = self.air.as_deref() else {
-            return Ok(None);
+            return Ok(vec![]);
         };
         let air = Def::load(path)?;
-        Ok(animation(&air, id).map(|a| (id, a)))
+        let ids = if let Some(id) = explicit {
+            vec![id]
+        } else {
+            let base = self
+                .manifest
+                .parent()
+                .ok_or("Manifest has no parent directory")?;
+            let mut ids = crate::idle_preview::discover(root, base, &self.def, &mut cancelled)?;
+            if !ids.contains(&0) {
+                ids.push(0);
+            }
+            ids
+        };
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| animation(&air, id).map(|a| (id, a)))
+            .collect())
     }
 
     pub fn open(&self, cache: Option<&ArchiveCache>) -> Result<(SpriteFile, bool), String> {

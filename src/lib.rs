@@ -4,6 +4,7 @@ pub mod cli;
 pub mod content;
 pub mod core;
 pub mod diagnostics;
+mod idle_preview;
 pub mod menu;
 pub mod portrait;
 pub mod preview_data;

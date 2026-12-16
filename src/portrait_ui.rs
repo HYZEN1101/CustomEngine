@@ -51,22 +51,37 @@ fn load(root: &Path, claim: Claim<usize, PathBuf>, archives: &ArchiveCache) -> L
         let (label, prepared) = preview_data::prepare(root, &claim.value, Kind::Large);
         name = label;
         let prepared = prepared?;
-        let Some((id, action)) = prepared.portrait_animation()? else {
+        let candidates = prepared.portrait_candidates(root, cancel)?;
+        if candidates.is_empty() {
             return Ok(None);
-        };
+        }
         if cancel() {
             return Err("Cancelled".into());
         }
         let (mut sprites, _) = prepared.open(Some(archives))?;
-        portrait::prepare(
-            id,
-            action,
-            |id| {
-                let index = sprites.find(id).ok_or("Sprite not found")?;
-                sprite_bitmap(&mut sprites, index)
-            },
-            cancel,
-        )
+        let mut failed = Vec::new();
+        for (id, action) in candidates {
+            if cancel() {
+                return Err("Cancelled".into());
+            }
+            match portrait::prepare(
+                id,
+                action,
+                |id| {
+                    let index = sprites.find(id).ok_or("Sprite not found")?;
+                    sprite_bitmap(&mut sprites, index)
+                },
+                cancel,
+            ) {
+                Ok(Some(p)) => return Ok(Some(p)),
+                Ok(None) => failed.push(format!("action {id}: no displayable stance")),
+                Err(e) => failed.push(format!("action {id}: {e}")),
+            }
+        }
+        if cancel() {
+            return Err("Cancelled".into());
+        }
+        Err(failed.join("; "))
     })();
     Loaded {
         key: claim.key,
@@ -497,6 +512,12 @@ impl<'a> PortraitPreviews<'a> {
         p.draw(canvas, x, y, w, h)?;
         Ok(true)
     }
+    pub fn moving(&self, key: usize) -> bool {
+        self.entries
+            .get(&key)
+            .and_then(|e| e.animation.as_ref())
+            .is_some_and(PortraitAnimation::moving)
+    }
     pub fn name(&self, key: usize) -> Option<&str> {
         self.entries
             .get(&key)
@@ -624,6 +645,39 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+    #[test]
+    fn worker_resolves_round_one_state_before_common_and_falls_back_on_bad_sprite() {
+        let f = Fixture::new();
+        let archives = ArchiveCache::default();
+        let request = || Claim {
+            key: 0,
+            value: f.manifest(),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            waited: Duration::ZERO,
+        };
+        let base = f.manifest().parent().unwrap().to_owned();
+        std::fs::write(f.manifest(),
+            "[Info]\nname=Original Test\n[Files]\nsprite=a.sff\nanim=a.air\nst=state.txt\nstcommon=common.cns").unwrap();
+        std::fs::write(base.join("state.txt"), "[Statedef 0]\n[State 0, first]\ntype=ChangeAnim\ntriggerall=roundno=1\ntrigger1=anim!=90 && anim!=5\nvalue=90\n[State 0, later]\ntype=ChangeAnim\ntriggerall=roundno=2\ntrigger1=1\nvalue=91").unwrap();
+        std::fs::write(base.join("common.cns"), "[Statedef 0]\nanim=0").unwrap();
+        let result = load(&f.0, request(), &archives);
+        assert_eq!(result.animation.unwrap().unwrap().action(), 90);
+        // The declared action exists but has an invalid sprite: fall back to 0.
+        std::fs::write(
+            base.join("a.air"),
+            "[Begin Action 0]\n0,0,0,0,2\n[Begin Action 90]\n99,99,0,0,2",
+        )
+        .unwrap();
+        let result = load(&f.0, request(), &archives);
+        let pose = result.animation.unwrap().unwrap();
+        assert_eq!(pose.action(), 0);
+        assert!(!pose.moving());
+        assert_eq!(pose.visual_count(), 1);
+        // An explicit override is not silently replaced.
+        std::fs::write(f.manifest(),
+            "[Info]\nname=Original Test\n[Files]\nsprite=a.sff\nanim=a.air\nst=state.txt\n[CustomEngine Preview]\naction=90").unwrap();
+        assert!(load(&f.0, request(), &archives).animation.is_err());
     }
     #[test]
     fn request_set_is_bounded_and_only_shows_valid_selected_fighters() {
