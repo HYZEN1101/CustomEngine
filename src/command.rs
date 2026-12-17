@@ -411,6 +411,7 @@ pub struct CommandState {
     facing: i8,
     counters: [u32; KEY_COUNT],
     armed: bool,
+    up_edge: bool,
 }
 impl CommandState {
     pub fn new(bank: Arc<CommandBank>) -> Self {
@@ -432,6 +433,7 @@ impl CommandState {
             facing: 1,
             counters: [0; KEY_COUNT],
             armed: true,
+            up_edge: false,
         }
     }
     pub fn reset(&mut self) {
@@ -446,6 +448,7 @@ impl CommandState {
         self.facing = 1;
         self.counters.fill(0);
         self.armed = true;
+        self.up_edge = false;
     }
     /// Lose focus or input routing: discard sequences and charges. Rebase on
     /// the next sample so a key held while unfocused cannot synthesize a tap.
@@ -458,6 +461,13 @@ impl CommandState {
     }
     pub fn tick(&self) -> u64 {
         self.tick
+    }
+    /// Native locomotion uses physical directions, not authored command names.
+    pub fn input(&self) -> InputFrame {
+        self.previous
+    }
+    pub fn up_pressed(&self) -> bool {
+        self.up_edge
     }
     pub fn active(&self, name: &str) -> bool {
         self.tick != 0
@@ -511,6 +521,7 @@ impl CommandState {
         };
         self.facing = facing;
         self.previous = input;
+        self.up_edge = edges.pressed & (1 << 8) != 0;
         self.armed = true;
         for (i, c) in self.counters.iter_mut().enumerate() {
             *c = if down & (1 << i) != 0 {

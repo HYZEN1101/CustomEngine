@@ -6,7 +6,7 @@ use crate::{
     script::{CharacterScripts, Role, SectionKind, SectionRef},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     path::PathBuf,
 };
@@ -108,6 +108,14 @@ enum Cached {
 }
 impl CompiledTriggers {
     pub fn compile(package: &CharacterScripts, cancel: &impl Fn() -> bool) -> Result<Self, String> {
+        Self::compile_subset(package, None, cancel)
+    }
+
+    pub(crate) fn compile_subset(
+        package: &CharacterScripts,
+        selected: Option<&BTreeSet<(usize, usize)>>,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Self, String> {
         let mut out = Self {
             constants: ConstantBank::from_scripts(package),
             ..Self::default()
@@ -120,7 +128,9 @@ impl CompiledTriggers {
                 if section % 64 == 0 && cancel() {
                     return Err("Cancelled".into());
                 }
-                if sec.kind != SectionKind::Controller {
+                if sec.kind != SectionKind::Controller
+                    || selected.is_some_and(|set| !set.contains(&(file, section)))
+                {
                     continue;
                 }
                 let mut all = Vec::new();
@@ -314,7 +324,8 @@ impl CompiledTriggers {
 }
 
 /// Numeric metadata only. The original source remains authoritative; this
-/// bank does not invent defaults, constant aliases or localcoord scaling.
+/// bank keeps authored numbers and the documented movement aliases; it does
+/// not synthesize other constants or apply localcoord scaling.
 #[derive(Debug, Default)]
 pub struct ConstantBank {
     values: BTreeMap<String, Value>,
@@ -380,6 +391,60 @@ impl ConstantBank {
                             }
                         }
                     }
+                }
+            }
+        }
+        // CNS velocity entries may be scalars even when Const uses an axis
+        // suffix. Jump Y is the neutral jump's vertical component. Do not
+        // grant arbitrary aliases to unrelated or unknown constants.
+        for key in [
+            "walk.fwd",
+            "walk.back",
+            "run.fwd",
+            "run.back",
+            "jump.neu",
+            "jump.fwd",
+            "jump.back",
+            "runjump.fwd",
+            "runjump.back",
+            "airjump.neu",
+            "airjump.fwd",
+            "airjump.back",
+        ] {
+            let base = format!("velocity.{key}");
+            let x = format!("{base}.x");
+            if bank.get(&x).is_none() {
+                if let Some(v) = bank.get(&base) {
+                    bank.insert(x, v);
+                }
+            }
+        }
+        for family in ["jump", "airjump"] {
+            let alias = format!("velocity.{family}.y");
+            if bank.get(&alias).is_none() {
+                if let Some(v) = bank.get(&format!("velocity.{family}.neu.y")) {
+                    bank.insert(alias, v);
+                }
+            }
+        }
+        // The legacy loader inherits omitted running/air jump values from
+        // the ordinary jump, rather than inventing a different trajectory.
+        for (dst, src) in [
+            ("runjump.fwd.x", "jump.fwd.x"),
+            ("runjump.back.x", "jump.back.x"),
+            ("runjump.fwd.y", "jump.y"),
+            ("runjump.back.y", "jump.y"),
+            ("airjump.neu.x", "jump.neu.x"),
+            ("airjump.neu.y", "jump.y"),
+            ("airjump.fwd.x", "jump.fwd.x"),
+            ("airjump.back.x", "jump.back.x"),
+            ("airjump.y", "jump.y"),
+            ("runjump.y", "runjump.fwd.y"),
+        ] {
+            let key = format!("velocity.{dst}");
+            if bank.get(&key).is_none() {
+                if let Some(v) = bank.get(&format!("velocity.{src}")) {
+                    bank.insert(key, v);
                 }
             }
         }

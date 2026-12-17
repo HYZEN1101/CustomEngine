@@ -18,6 +18,8 @@ pub enum Value {
     Int(i32),
     Float(f64),
     Text(Arc<str>),
+    /// A DEF name lookup; None represents an absent character, not an empty string.
+    Name(Option<Arc<str>>),
 }
 impl Value {
     pub fn text(s: impl AsRef<str>) -> Self {
@@ -56,6 +58,8 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n}"),
             Self::Text(s) => write!(f, "{s:?}"),
+            Self::Name(Some(s)) => write!(f, "{s:?}"),
+            Self::Name(None) => f.write_str("(absent name)"),
         }
     }
 }
@@ -1088,6 +1092,25 @@ fn binary(op: Op, a: Value, b: Value) -> Result<Value, EvalError> {
                 Op::BitAnd => a & b,
                 _ => a ^ b,
             }));
+        }
+        Op::Eq | Op::Ne
+            if matches!(
+                (&a, &b),
+                (Value::Name(_), Value::Text(_))
+                    | (Value::Text(_), Value::Name(_))
+                    | (Value::Name(_), Value::Name(_))
+            ) =>
+        {
+            fn name(v: &Value) -> Option<&str> {
+                match v {
+                    Value::Text(s) | Value::Name(Some(s)) => Some(s),
+                    _ => None,
+                }
+            }
+            let same = name(&a)
+                .zip(name(&b))
+                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y));
+            return Ok(Value::boolean(same == (op == Op::Eq)));
         }
         Op::Eq | Op::Ne if matches!((&a, &b), (Value::Text(_), Value::Text(_))) => {
             return Ok(Value::boolean((a == b) == (op == Op::Eq)));

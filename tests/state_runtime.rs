@@ -3,6 +3,7 @@ use custom_engine::{
     command::{CommandBank, CommandState, InputFrame, button_bit},
     expression::Value,
     expression_import::CompiledTriggers,
+    round_runtime::{RoundPhase, RoundTiming},
     scene::animations,
     script::CharacterScripts,
     state_runtime::{LiveMatch, RuntimeProgram},
@@ -22,7 +23,7 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         fs::write(
             root.join("test.def"),
-            "[Files]\ncns=test.cns\nst=test.cns\ncmd=test.cmd\nstcommon=common.cns",
+            "[Info]\nname=Fixture\nauthor=Test Author\n[Files]\ncns=test.cns\nst=test.cns\ncmd=test.cmd\nstcommon=common.cns",
         )
         .unwrap();
         fs::write(root.join("test.cns"), cns).unwrap();
@@ -88,6 +89,156 @@ fn var(m: &LiveMatch, i: usize, n: i32) -> i32 {
     m.actors[i].vars.read("var", n).unwrap().integer().unwrap()
 }
 #[test]
+fn authored_multitick_start_global_intro_and_control_delay() {
+    let f = Fixture::new(
+        r#"
+[Statedef -2]
+[State -2, record round]
+type=VarSet
+trigger1=1
+v=10
+value=RoundState
+[Statedef 5900]
+ctrl=0
+anim=0
+[State 5900, config]
+type=VarSet
+trigger1=Time=2
+v=1
+value=PalNo
+[State 5900, exit]
+type=ChangeState
+trigger1=Time=2
+value=5901
+[Statedef 5901]
+[State 5901, start]
+type=ChangeState
+trigger1=Time=0
+value=190
+[Statedef 190]
+anim=190
+ctrl=0
+[State 190, intro]
+type=AssertSpecial
+trigger1=Time<8+(TeamSide-1)*4
+flag=intro
+[State 190, offset]
+type=PosAdd
+trigger1=Time=0
+x=5
+[State 190, exit]
+type=ChangeState
+trigger1=Time>=8+(TeamSide-1)*4
+value=0
+[Statedef 0]
+anim=0
+velset=0,0
+[Statedef 200]
+anim=200
+ctrl=0
+"#,
+        "",
+    );
+    let (lab, mut c) = f.build_with(
+        "[Begin Action 0]\n0,0,0,0,2\n[Begin Action 190]\n0,0,0,0,10\n[Begin Action 200]\n0,0,0,0,10",
+        [1., 1.],
+    );
+    let make = || {
+        LiveMatch::new_round(
+            lab.programs.clone(),
+            [(-90., 0.), (90., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+            [1, 7],
+            RoundTiming {
+                start_wait: 4,
+                intro_wait: 3,
+                control_wait: 2,
+            },
+        )
+    };
+    let mut m = make();
+    assert_eq!([m.actors[0].state, m.actors[1].state], [5900, 5900]);
+    assert!(!m.actors[0].ctrl && !m.actors[1].ctrl);
+    let mut trace = Vec::new();
+    for t in 0..20 {
+        tick(&mut m, &mut c, [0, 0]);
+        trace.push(m.round_phase());
+        assert_eq!(var(&m, 0, 10), m.round_phase().state());
+        assert_eq!(var(&m, 1, 10), m.round_phase().state());
+        assert_eq!(m.actors[0].ctrl, t >= 19);
+        assert_eq!(m.actors[1].ctrl, t >= 19);
+        if t == 1 {
+            assert_eq!(m.actors[0].state, 5900);
+            assert_eq!(var(&m, 0, 1), 0);
+        }
+        if t == 2 {
+            assert_eq!([m.actors[0].state, m.actors[1].state], [190, 190]);
+            assert_eq!([var(&m, 0, 1), var(&m, 1, 1)], [1, 7]);
+            assert_eq!(m.actors[0].position[0], -85.);
+        }
+        if t == 10 {
+            assert_eq!([m.actors[0].state, m.actors[1].state], [0, 190]);
+            assert_eq!(m.round_phase(), RoundPhase::Intro);
+        }
+        if t == 17 {
+            assert_eq!(m.round_phase(), RoundPhase::ControlDelay);
+            assert_eq!(m.actors[0].position[0], -90.);
+            assert_eq!(m.actors[1].position[0], 90.);
+        }
+    }
+    assert_eq!(trace[..4], [RoundPhase::PreIntro; 4]);
+    assert_eq!(trace[4..17], [RoundPhase::Intro; 13]);
+    assert_eq!(trace[17..19], [RoundPhase::ControlDelay; 2]);
+    assert_eq!(trace[19], RoundPhase::Active);
+    assert_eq!([m.stats[0].errors, m.stats[1].errors], [0, 0]);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[0].state, 200);
+    let mut reset = make();
+    for (i, expected) in trace.into_iter().enumerate() {
+        reset.advance([None, None]);
+        assert_eq!(reset.round_phase(), expected, "reset tick {i}");
+    }
+    assert_eq!([var(&reset, 0, 1), var(&reset, 1, 1)], [1, 7]);
+}
+
+#[test]
+fn round_timing_defaults_bounds_and_zero_wait_still_execute_config() {
+    let parsed = RoundTiming::from_def(&Def::parse(
+        "[Round]\nstart.waittime=-2\nintro.time=999999\nctrl.time=bad",
+    ));
+    assert_eq!(parsed.start_wait, 0);
+    assert_eq!(parsed.intro_wait, 36000);
+    assert_eq!(parsed.control_wait, RoundTiming::default().control_wait);
+    let f = Fixture::new(
+        "[Statedef 5900]\nanim=0\n[State 5900, config]\ntype=VarSet\ntrigger1=Time=0\nv=1\nvalue=9\n[Statedef 0]\nanim=0",
+        "",
+    );
+    let (lab, _) = f.build();
+    let mut m = LiveMatch::new_round(
+        lab.programs,
+        [(-40., 0.), (40., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+        [1, 1],
+        RoundTiming {
+            start_wait: 0,
+            intro_wait: 0,
+            control_wait: 0,
+        },
+    );
+    m.advance([None, None]);
+    assert_eq!(var(&m, 0, 1), 9);
+    assert_eq!(m.round_phase(), RoundPhase::PreIntro);
+    m.advance([None, None]);
+    assert_eq!(m.round_phase(), RoundPhase::Active);
+    assert!(m.actors[0].ctrl);
+    assert_eq!(m.actors[0].state, 0);
+}
+
+#[test]
 fn real_commands_drive_state_entry_animation_and_return() {
     let f = Fixture::new(
         r#"
@@ -146,6 +297,74 @@ value=0
     assert_eq!(m.stats[0].errors, 0);
 }
 #[test]
+fn loop_start_does_not_retrigger_launch_velocity() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+anim=0
+ctrl=1
+physics=S
+[Statedef 200]
+anim=200
+ctrl=0
+physics=N
+[State 200, launch]
+type=VelSet
+trigger1=AnimElem=2, = 0
+y=-4
+[State 200, count launches]
+type=VarAdd
+trigger1=AnimElemTime(2)=0
+v=0
+value=1
+[State 200, gravity]
+type=VelAdd
+trigger1=AnimElem=2, >= 0
+y=1
+[State 200, end of loop]
+type=VarAdd
+trigger1=AnimTime=0
+v=1
+value=1
+[State 200, land]
+type=ChangeState
+trigger1=Vel Y>0 && Pos Y>=0
+value=201
+[Statedef 201]
+anim=201
+ctrl=0
+physics=N
+velset=0,0
+[State 201, floor]
+type=PosSet
+trigger1=Time=0
+y=0
+[State 201, idle]
+type=ChangeState
+trigger1=AnimTime=0
+value=0
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build_with(
+        "[Begin Action 0]\n0,0,0,0,2\n[Begin Action 200]\n0,0,0,0,2\nLoopStart\n0,1,0,0,2\n[Begin Action 201]\n0,0,0,0,3",
+        [1., 1.],
+    );
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    for _ in 0..45 {
+        tick(&mut m, &mut c, [0, 0]);
+        assert!(m.actors[0].position[1] >= -6.);
+    }
+    assert_eq!(var(&m, 0, 0), 1, "launch should happen only once");
+    assert!(var(&m, 0, 1) > 0, "end of loop must remain observable");
+    assert_eq!(
+        (m.actors[0].state, m.actors[0].position[1], m.actors[0].ctrl),
+        (0, 0., true)
+    );
+    assert_eq!(m.stats[0].errors, 0);
+}
+
+#[test]
 fn order_persistence_and_atomic_invalid_destination() {
     let f = Fixture::new(
         r#"
@@ -200,7 +419,7 @@ trigger1=var(4):=5
     assert_eq!(m.stats[0].skipped, 8);
 }
 #[test]
-fn positive_transition_stops_old_state_and_new_time_zero_runs_next_tick() {
+fn positive_transition_stops_old_state_and_new_time_zero_runs_same_tick() {
     let f = Fixture::new(
         r#"
 [Statedef 0]
@@ -238,12 +457,11 @@ y=-5
     let (mut m, mut c) = f.build();
     tick(&mut m, &mut c, [0, 0]);
     assert_eq!(m.actors[0].state, 200);
-    assert_eq!(m.actors[0].time, 0);
-    assert_eq!(var(&m, 0, 0), 0);
-    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.actors[0].time, 1);
     assert_eq!(var(&m, 0, 0), 2);
     tick(&mut m, &mut c, [0, 0]);
-    assert_eq!(m.actors[0].anim_elapsed, 2);
+    assert_eq!(m.actors[0].render_elapsed(), 2);
+    assert_eq!(m.actors[0].anim_elapsed, 3);
     assert_eq!(m.actors[0].position, [-17., -5.]);
     assert_eq!(m.actors[1].position, [17., -5.]);
 }
@@ -314,7 +532,7 @@ value=1
     }
     assert_eq!(m.actors[0].velocity[0], 1.);
     // Jump starts with authored negative velocity; acceleration changes the
-    // next tick's velocity. Landing enters authored state 52 at time zero.
+    // next tick's velocity. Landing executes authored state 52 on the crossing tick.
     tick(&mut m, &mut c, [0, 0]);
     assert_eq!(m.actors[0].state, 50);
     assert_eq!(m.actors[0].position[1], -4.);
@@ -323,11 +541,11 @@ value=1
         tick(&mut m, &mut c, [0, 0]);
     }
     assert_eq!(m.actors[0].state, 52);
-    assert_eq!(m.actors[0].time, 0);
+    assert_eq!(m.actors[0].time, 1);
     assert_eq!(m.actors[0].position[1], 0.);
     assert_eq!(m.actors[0].velocity[1], 0.);
     assert_eq!(m.stats[0].landings, 1);
-    assert_eq!(var(&m, 0, 0), 0);
+    assert_eq!(var(&m, 0, 0), 1);
     tick(&mut m, &mut c, [0, 0]);
     assert_eq!(var(&m, 0, 0), 1);
 }
@@ -456,4 +674,639 @@ fn missing_command_input_is_neutral_and_not_a_runtime_error() {
     m.advance([None, None]);
     assert_eq!(m.stats[0].errors, 0);
     assert_eq!(var(&m, 0, 0), 1);
+}
+
+fn direction_tick(m: &mut LiveMatch, c: &mut [CommandState; 2], x: i8, y: i8) {
+    c[0].advance(InputFrame { x, y, buttons: 0 }, m.actors[0].facing);
+    c[1].advance(InputFrame::default(), m.actors[1].facing);
+    m.advance([Some(&c[0]), Some(&c[1])]);
+}
+
+#[test]
+fn native_input_selects_authored_common_states_and_velocity_aliases() {
+    let f = Fixture::new(
+        r#"
+[Velocity]
+walk.fwd=2.5
+walk.back=-2
+jump.neu=0,-7
+[Movement]
+yaccel=1
+[Statedef 0]
+anim=0
+type=S
+physics=S
+ctrl=1
+velset=0,0
+[Statedef 20]
+type=S
+ctrl=1
+physics=N
+anim=200
+[State 20, forward]
+type=VelSet
+trigger1=1
+x=const(velocity.walk.fwd.x)
+[Statedef 40]
+type=S
+physics=N
+anim=0
+ctrl=0
+[State 40, jump]
+type=ChangeState
+trigger1=time=1
+value=50
+[Statedef 50]
+type=A
+physics=A
+anim=201
+ctrl=0
+velset=0,const(velocity.jump.y)
+[Statedef 52]
+type=S
+physics=S
+anim=0
+ctrl=0
+velset=0,0
+[State 52, floor]
+type=PosSet
+trigger1=1
+y=0
+[State 52, end]
+type=ChangeState
+trigger1=time=1
+value=0
+[Statedef 10]
+type=C
+ctrl=1
+physics=C
+anim=0
+[Statedef 12]
+type=S
+ctrl=1
+physics=S
+anim=0
+[State 12, stand]
+type=ChangeState
+trigger1=1
+value=0
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    direction_tick(&mut m, &mut c, 1, 0);
+    assert_eq!(m.actors[0].state, 20);
+    assert_eq!(m.actors[0].velocity[0], 2.5);
+    assert_eq!(m.actors[0].position[0], -17.5);
+    direction_tick(&mut m, &mut c, 0, 0);
+    assert_eq!(m.actors[0].state, 0);
+    direction_tick(&mut m, &mut c, 0, 1);
+    assert_eq!(m.actors[0].state, 10);
+    direction_tick(&mut m, &mut c, 0, 0);
+    assert_eq!(m.actors[0].state, 0);
+    direction_tick(&mut m, &mut c, 0, -1);
+    assert_eq!(m.actors[0].state, 40);
+    direction_tick(&mut m, &mut c, 0, 0);
+    assert_eq!(m.actors[0].state, 50);
+    assert_eq!(m.actors[0].position[1], -7.);
+    for _ in 0..20 {
+        direction_tick(&mut m, &mut c, 0, 0);
+    }
+    assert_eq!(m.actors[0].state, 0);
+    assert_eq!(m.actors[0].position[1], 0.);
+    assert_eq!(m.stats[0].errors, 0);
+    assert_eq!(m.stats[0].native_transitions, 5);
+}
+
+#[test]
+fn negative_passes_survive_a_transition_and_state_entry_has_defined_precedence() {
+    let f = Fixture::new(
+        r#"
+[Statedef -3]
+[State -3, first]
+type=ChangeState
+trigger1=Time=0 && StateNo=0
+value=200
+ctrl=0
+anim=201
+[Statedef -2]
+[State -2, observed]
+type=VarAdd
+trigger1=StateNo=200 && Time=0 && Anim=201 && !Ctrl
+v=0
+value=1
+[Statedef -1]
+[State -1, observed]
+type=VarAdd
+trigger1=StateNo=200 && Time=0
+v=0
+value=2
+[Statedef 0]
+anim=0
+ctrl=1
+[Statedef 200]
+anim=200
+ctrl=1
+poweradd=100
+[State 200, entry]
+type=VarAdd
+trigger1=Time=0 && Anim=200 && Ctrl
+v=0
+value=4
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(var(&m, 0, 0), 7);
+    assert_eq!(m.actors[0].power, 100);
+    assert_eq!(m.actors[0].anim, 200);
+    assert_eq!(m.actors[0].time, 1);
+}
+
+#[test]
+fn pathological_state_chain_is_bounded_and_diagnosed() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+anim=0
+ctrl=0
+[State 0, cycle]
+type=ChangeState
+trigger1=1
+value=200
+[Statedef 200]
+anim=200
+[State 200, cycle]
+type=ChangeState
+trigger1=1
+value=0
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    tick(&mut m, &mut c, [0, 0]);
+    assert!(m.stats[0].transitions <= 64);
+    assert!(m.stats[0].budget_ticks >= 1);
+    assert!(!m.diagnostics.is_empty());
+}
+
+#[test]
+#[ignore = "requires local authorized files supplied by CE_COMPAT_ROOT and CE_COMPAT_DEF"]
+fn real_roster_locomotion() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let def = root.join(std::env::var_os("CE_COMPAT_DEF").unwrap());
+    let manifest = Def::load(&def).unwrap();
+    let air = custom_engine::catalog::resolve(
+        &root,
+        def.parent().unwrap(),
+        manifest.get("files", "anim").unwrap(),
+    )
+    .unwrap();
+    let scripts = CharacterScripts::load(&root, &def, &|| false).unwrap();
+    let cmds = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+    let trig = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+    let p = Arc::new(
+        RuntimeProgram::build(
+            &scripts,
+            trig,
+            animations(&Def::load(&air).unwrap()),
+            &|| false,
+        )
+        .unwrap(),
+    );
+    let (mut m, mut c) = (
+        LiveMatch::new(
+            [p.clone(), p],
+            [(-90., 0.), (90., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        ),
+        [CommandState::new(cmds.clone()), CommandState::new(cmds)],
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for (label, x, y, ticks) in [
+        ("idle", 0, 0, 12),
+        ("forward", 1, 0, 15),
+        ("release", 0, 0, 15),
+        ("back", -1, 0, 15),
+        ("release", 0, 0, 15),
+        ("crouch", 0, 1, 15),
+        ("release", 0, 0, 15),
+        ("jump", 0, -1, 1),
+        ("air", 0, 0, 90),
+    ] {
+        let start_x = m.actors[0].position[0];
+        let mut min_y = 0.0f64;
+        for _ in 0..ticks {
+            direction_tick(&mut m, &mut c, x, y);
+            seen.insert(m.actors[0].state);
+            min_y = min_y.min(m.actors[0].position[1]);
+        }
+        println!(
+            "{label}: state={} anim={} dx={:.2} min_y={:.2} ctrl={} errors={}",
+            m.actors[0].state,
+            m.actors[0].anim,
+            m.actors[0].position[0] - start_x,
+            min_y,
+            m.actors[0].ctrl,
+            m.stats[0].errors
+        );
+        if label == "forward" {
+            assert!(m.actors[0].position[0] > start_x + 5.);
+        }
+        if label == "back" {
+            assert!(m.actors[0].position[0] < start_x - 5.);
+        }
+        if label == "air" {
+            assert!(min_y < -10.);
+            assert!(m.actors[0].position[1].abs() < 0.1);
+        }
+    }
+    println!(
+        "states: {seen:?}; first diagnostics: {:?}",
+        m.diagnostics.iter().take(8).collect::<Vec<_>>()
+    );
+    assert!(seen.contains(&20) && seen.contains(&40) && seen.contains(&50));
+    assert!(seen.contains(&10) || seen.contains(&11));
+}
+
+#[test]
+fn two_root_identity_queries_use_manifest_and_absent_names() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+anim=0
+ctrl=1
+[State 0, real names]
+type=VarAdd
+trigger1=Name="fixture" && P2Name="FIXTURE" && AuthorName="test author" && TeamMode=single && NumPartner=0
+v=0
+value=1
+[State 0, no third or fourth root]
+type=VarAdd
+trigger1=P3Name!="fixture" && P4Name!="fixture" && !(P4Name="")
+v=0
+value=2
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(var(&m, 0, 0), 3);
+    assert_eq!(m.stats[0].errors, 0);
+}
+
+#[test]
+fn movement_assertions_and_airjump_use_authored_state_and_rising_edge() {
+    let f = Fixture::new(
+        r#"
+[Movement]
+airjump.num=1
+airjump.height=1
+[Statedef 0]
+type=S
+physics=N
+anim=0
+ctrl=1
+[State 0, no walk]
+type=AssertSpecial
+trigger1=time<3
+flag=NoWalk
+[Statedef 20]
+anim=200
+ctrl=1
+[Statedef 40]
+type=A
+physics=N
+anim=200
+ctrl=1
+velset=0,-2
+[Statedef 45]
+type=A
+physics=N
+anim=201
+ctrl=1
+[State 45, count]
+type=VarAdd
+trigger1=time=0
+v=0
+value=1
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    direction_tick(&mut m, &mut c, 0, 0);
+    for _ in 0..3 {
+        direction_tick(&mut m, &mut c, 1, 0);
+        assert_eq!(m.actors[0].state, 0);
+    }
+    direction_tick(&mut m, &mut c, 1, 0);
+    assert_eq!(m.actors[0].state, 20);
+    direction_tick(&mut m, &mut c, 0, -1);
+    assert_eq!(m.actors[0].state, 40);
+    direction_tick(&mut m, &mut c, 0, -1);
+    assert_eq!(m.actors[0].state, 40);
+    direction_tick(&mut m, &mut c, 0, 0);
+    direction_tick(&mut m, &mut c, 0, -1);
+    assert_eq!(m.actors[0].state, 45);
+    direction_tick(&mut m, &mut c, 0, 0);
+    direction_tick(&mut m, &mut c, 0, -1);
+    assert_eq!(var(&m, 0, 0), 1);
+    assert_eq!(m.stats[0].errors, 0);
+}
+
+#[test]
+fn palette_bootstrap_and_default_movement_type_restore() {
+    let f = Fixture::new(
+        r#"
+[Statedef 5900]
+type=S
+[State init]
+type=VarRangeSet
+trigger1=PrevStateNo != 5901 && RoundsExisted=0
+fvalue=0
+[State init]
+type=ChangeState
+trigger1=PrevStateNo != 5901
+value=5901
+[State init]
+type=ChangeState
+trigger1=PrevStateNo=5901
+value=190
+[Statedef 5901]
+[State config]
+type=VarSet
+trigger1=PalNo=1 || PalNo=2
+fvar(1)=1
+[State config]
+type=ChangeState
+trigger1=1
+value=5900
+[Statedef 190]
+[State intro]
+type=VarSet
+trigger1=1
+v=5
+value=99
+[Statedef 0]
+type=S
+physics=S
+[State idle]
+type=ChangeAnim
+triggerall=fvar(1)=0
+trigger1=Anim!=0
+value=0
+[State idle]
+type=ChangeAnim
+triggerall=fvar(1)=1
+trigger1=Anim!=1
+value=1
+[Statedef 200]
+type=S
+movetype=A
+physics=N
+anim=200
+ctrl=0
+[State attack]
+type=ChangeState
+trigger1=AnimTime=0
+value=0
+ctrl=1
+"#,
+        "",
+    );
+    let (initial, c) = f.build_with(
+        "[Begin Action 0]\n0,0,0,0,3\n[Begin Action 1]\n1,0,0,0,4\n[Begin Action 200]\n2,0,0,0,3",
+        [1., 1.],
+    );
+    let mut c = c;
+    let mut m = LiveMatch::new_with_palettes(
+        initial.programs,
+        [(-40., 0.), (40., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+        [1, 7],
+    );
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!([m.actors[0].anim, m.actors[1].anim], [1, 0]);
+    assert_eq!(
+        m.actors[0].vars.read("fvar", 1).unwrap().number().unwrap(),
+        1.
+    );
+    assert_eq!(
+        m.actors[1].vars.read("fvar", 1).unwrap().number().unwrap(),
+        0.
+    );
+    assert_eq!(var(&m, 0, 5), 0); // intro not run
+    tick(&mut m, &mut c, [button_bit('a'), button_bit('a')]);
+    assert_eq!(m.actors[0].move_type, 'a');
+    for _ in 0..10 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!([m.actors[0].state, m.actors[1].state], [0, 0]);
+    assert_eq!([m.actors[0].anim, m.actors[1].anim], [1, 0]);
+    assert_eq!(m.actors[0].move_type, 'i');
+    assert_eq!(m.actors[0].physics, 's');
+    assert_eq!(m.stats[0].errors, 0);
+}
+
+#[test]
+#[ignore = "requires the locally supplied Orochi-HY files"]
+fn orochi_palette_idle_and_attack_return() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let def = root.join(std::env::var_os("CE_COMPAT_DEF").unwrap());
+    let (_, prepared) =
+        custom_engine::preview_data::prepare(&root, &def, custom_engine::preview_data::Kind::Large);
+    let prepared = prepared.unwrap();
+    let candidates = prepared.portrait_candidates(&root, || false).unwrap();
+    println!(
+        "default preview candidates: {:?}",
+        candidates
+            .iter()
+            .map(|(id, a)| (*id, a.frames.len()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(candidates[0].0, 1);
+    assert_eq!(candidates[0].1.frames.len(), 26);
+    let (mut archive, _) = prepared.open(None).unwrap();
+    for frame in &candidates[0].1.frames {
+        if let Some(sprite) = frame.sprite {
+            let index = archive
+                .find(custom_engine::sprite_file::Id(sprite.0, sprite.1))
+                .unwrap();
+            let decoded = archive.decode(index).unwrap();
+            assert!(decoded.width > 0 && decoded.height > 0);
+        }
+    }
+    let scripts = CharacterScripts::load(&root, &def, &|| false).unwrap();
+    let cmds = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+    let trig = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+    let p = Arc::new(
+        RuntimeProgram::build(
+            &scripts,
+            trig,
+            animations(&Def::load(prepared.air.as_ref().unwrap()).unwrap()),
+            &|| false,
+        )
+        .unwrap(),
+    );
+    let mut round = LiveMatch::new_round(
+        [p.clone(), p.clone()],
+        [(-90., 0.), (90., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+        [1, 7],
+        RoundTiming::default(),
+    );
+    let mut seen_intro = [false; 2];
+    for _ in 0..1800 {
+        round.advance([None, None]);
+        for i in 0..2 {
+            seen_intro[i] |= round.actors[i].state == 191;
+        }
+        if round.round_phase() == RoundPhase::Active {
+            break;
+        }
+    }
+    println!(
+        "Orochi first round: tick {}, phase {:?}, states {:?}, diagnostics {:?}",
+        round.tick,
+        round.round_phase(),
+        [round.actors[0].state, round.actors[1].state],
+        round.diagnostics
+    );
+    assert_eq!(seen_intro, [true, true]);
+    assert_eq!(round.round_phase(), RoundPhase::Active);
+    for i in 0..2 {
+        assert_eq!(
+            (
+                round.actors[i].state,
+                round.actors[i].anim,
+                round.actors[i].ctrl
+            ),
+            (0, 1 - i as i32, true)
+        );
+    }
+    for palette in [1, 4, 7, 12] {
+        let mut m = LiveMatch::new_with_palettes(
+            [p.clone(), p.clone()],
+            [(-90., 0.), (90., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+            [palette, palette],
+        );
+        let mut c = [
+            CommandState::new(cmds.clone()),
+            CommandState::new(cmds.clone()),
+        ];
+        let expected = if palette <= 6 { 1 } else { 0 };
+        tick(&mut m, &mut c, [0, 0]);
+        println!(
+            "palette {palette}: state={} anim={} config={:?} diagnostics={:?}",
+            m.actors[0].state,
+            m.actors[0].anim,
+            m.actors[0].vars.read("fvar", 1),
+            m.diagnostics
+        );
+        assert_eq!((m.actors[0].state, m.actors[0].anim), (0, expected));
+        for (x, y, ticks) in [
+            (1, 0, 8),
+            (0, 0, 20),
+            (-1, 0, 8),
+            (0, 0, 20),
+            (0, 1, 15),
+            (0, 0, 20),
+            (0, -1, 1),
+            (0, 0, 90),
+        ] {
+            for _ in 0..ticks {
+                direction_tick(&mut m, &mut c, x, y);
+            }
+            if x == 0 && y == 0 {
+                assert_eq!((m.actors[0].state, m.actors[0].anim), (0, expected));
+            }
+        }
+        // The first back tap, release, and second back tap must exercise
+        // the actual CMD double-back command for both mirrored players.
+        let other_palette = if palette <= 6 {
+            palette + 6
+        } else {
+            palette - 6
+        };
+        let mut dash = LiveMatch::new_with_palettes(
+            [p.clone(), p.clone()],
+            [(-90., 0.), (90., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+            [palette, other_palette],
+        );
+        let mut dash_cmd = [
+            CommandState::new(cmds.clone()),
+            CommandState::new(cmds.clone()),
+        ];
+        for back in [true, false, true] {
+            for i in 0..2 {
+                dash_cmd[i].advance(
+                    InputFrame {
+                        x: if back { -dash.actors[i].facing } else { 0 },
+                        ..Default::default()
+                    },
+                    dash.actors[i].facing,
+                );
+            }
+            dash.advance([Some(&dash_cmd[0]), Some(&dash_cmd[1])]);
+        }
+        assert_eq!([dash.actors[0].state, dash.actors[1].state], [105, 105]);
+        let mut landed = [false; 2];
+        for _ in 0..120 {
+            tick(&mut dash, &mut dash_cmd, [0, 0]);
+            for i in 0..2 {
+                landed[i] |= dash.actors[i].state == 106;
+                assert!(
+                    dash.actors[i].position[1] > -100.,
+                    "palette {palette}: P{} drifted upwards",
+                    i + 1
+                );
+            }
+        }
+        assert_eq!(landed, [true, true]);
+        for (i, a) in dash.actors.iter().enumerate() {
+            let idle = if i == 0 { expected } else { 1 - expected };
+            assert_eq!(
+                (a.state, a.anim, a.position[1], a.ctrl),
+                (0, idle, 0., true)
+            );
+        }
+        println!("palette {palette}: mirrored backdash landed and returned to idle");
+        for b in ['a', 'b', 'c', 'x', 'y', 'z'] {
+            tick(&mut m, &mut c, [button_bit(b), 0]);
+            let started = m.actors[0].state;
+            for _ in 0..180 {
+                tick(&mut m, &mut c, [0, 0]);
+            }
+            println!(
+                "palette={palette}, button={b}, start={started}, end={}/{}, ctrl={}, errors={}",
+                m.actors[0].state, m.actors[0].anim, m.actors[0].ctrl, m.stats[0].errors
+            );
+            if m.stats[0].errors != 0 {
+                println!("remaining diagnostics: {:?}", m.diagnostics);
+            }
+            assert_ne!(started, 0, "attack did not enter state: {b}");
+            assert_eq!(
+                (
+                    m.actors[0].state,
+                    m.actors[0].anim,
+                    m.actors[0].move_type,
+                    m.actors[0].ctrl
+                ),
+                (0, expected, 'i', true)
+            );
+        }
+    }
 }

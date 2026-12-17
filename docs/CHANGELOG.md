@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.9 — Phase 4F1: scripted first-round initialization
+
+- F12 first-round lab, distinct from the immediate F9 workbench; fixed-tick pre-intro, intro, fight call and active phases.
+- Motif fight.def round waits, shared AssertSpecial intro hold, TeamSide query and delayed control release.
+- Real multi-tick authored StateDef 5900 chains; stage spawn restoration; standard intro AIR actions prioritized within existing bounds.
+- Compatibility schedule audit and deterministic synthetic/real character regression. Helpers, effects, fight announcements, KO and later rounds remain pending.
+
+## 0.4.8 — Phase 4E3: AIR loop boundary timing
+
+- Use the pre-wrap action time for AnimElem and AnimElemTime, consistent with AnimTime; do not change render pacing.
+- Synthetic launch/gravity/landing regression and actual mirrored Orochi-HY double-back regression, with different palettes.
+- No new dependencies, forced state changes, or changes to character files.
+
+## 0.4.7 — Phase 4E2: configured idle stance and restoration
+
+- Execute bounded pre-round 5900/5901 configuration in the F9 lab, with actual PalNo, RoundsExisted and VarRangeSet. Stop before intro; preserve configuration state.
+- Apply legacy default StateDef type/move/physics unless explicitly unchanged; recover the numeric duration of an AIR frame with a glued duplicate action header.
+- Narrow default-palette preview probe for variable-conditioned idle actions. No per-palette portrait variants yet.
+- Local Orochi-HY regression covers movement, all six ground button inputs and idle return across sampled palettes; original character files unmodified.
+
+## 0.4.6 — Phase 4E1: state scheduler and native movement compatibility
+
+- Native input requests authored common locomotion states; selected movement flags, velocity constant aliases, air-jump edge/count, and bounded StateDef initialization.
+- Independent negative passes, same-tick positive state chains and landing execution, shared per-tick work/transition limits.
+- Frame alignment for rendering/boxes, AnimElemNo, entry facep2/poweradd and two-root name/team queries; debug panels hidden unless explicitly requested.
+- Cadio/Infernox script movement regression; round/intro, helpers, hits, advanced controller semantics and complete compatibility remain pending. No new dependencies or roster changes.
+
 ## 0.4.5 — Phase 4E: movement physics and AIR geometry
 
 - Authored gravity and standing/crouching friction, floor crossing and StateDef 52 entry, explicit VelMul/Gravity/Turn/PlayerPush.

@@ -109,17 +109,52 @@ impl Animation {
         }
         self.loop_tick + (tick.saturating_sub(self.loop_tick)) % cycle
     }
+    /// Script triggers observe the end of a finite cycle before it restarts.
+    /// Rendering already resolves the boundary to the first loop frame;
+    /// exposing that wrapped position to AnimElemTime would spuriously fire
+    /// the loop-start element's time-zero controllers on every repeat.
+    pub fn trigger_tick(&self, tick: u64) -> u64 {
+        let position = self.timeline_tick(tick);
+        if !self.held && tick >= self.duration && position == self.loop_tick {
+            self.duration
+        } else {
+            position
+        }
+    }
+
     pub fn anim_time(&self, tick: u64) -> i32 {
         if self.held {
             return -(self.duration.saturating_sub(tick).clamp(1, i32::MAX as u64) as i32);
         }
-        if tick >= self.duration && self.timeline_tick(tick) == self.loop_tick {
-            return 0;
-        }
         -(self
             .duration
-            .saturating_sub(self.timeline_tick(tick))
+            .saturating_sub(self.trigger_tick(tick))
             .min(i32::MAX as u64) as i32)
+    }
+    /// Element number for a signed relative tick. Prefix/loop math is bounded
+    /// even for large offsets and actions with zero-duration elements.
+    pub fn frame_index_offset(&self, tick: u64, offset: i32) -> usize {
+        if offset == 0 {
+            return self.frame_index_at(tick);
+        }
+        let current = self.timeline_tick(tick) as i128;
+        let mut target = current + i128::from(offset);
+        let start = if current >= i128::from(self.loop_tick) {
+            self.loop_tick
+        } else {
+            0
+        };
+        if target < i128::from(start) {
+            if self.held {
+                return self.frames.len() - 1;
+            }
+            let cycle = self.duration.saturating_sub(start);
+            if cycle > 0 {
+                target =
+                    i128::from(start) + (target - i128::from(start)).rem_euclid(i128::from(cycle));
+            }
+        }
+        self.frame_index_at(target.clamp(0, u64::MAX as i128) as u64)
     }
     pub fn collision_at(&self, tick: u64) -> Option<&FrameCollision> {
         self.collision.get(self.frame_index_at(tick))
@@ -233,7 +268,24 @@ fn parse_frame(row: &str) -> Option<Frame> {
     let number = it.next()?.parse::<i32>().ok()?;
     let x = it.next()?.parse::<i32>().ok()?.clamp(-8192, 8192);
     let y = it.next()?.parse::<i32>().ok()?.clamp(-8192, 8192);
-    let duration = it.next()?.parse::<i32>().ok()?.clamp(-1, 60_000);
+    let duration = it.next()?;
+    // Some authored AIR files contain a duplicate action header glued to
+    // a frame's last numeric field. Legacy numeric parsing retains that
+    // duration; a header not at the beginning of a line is not a new group.
+    let duration = duration
+        .parse::<i32>()
+        .ok()
+        .or_else(|| {
+            let (number, header) = duration.split_once('[')?;
+            let header = header.strip_suffix(']')?.trim().to_ascii_lowercase();
+            header
+                .strip_prefix("begin action ")?
+                .trim()
+                .parse::<i32>()
+                .ok()?;
+            number.trim().parse::<i32>().ok()
+        })?
+        .clamp(-1, 60_000);
     let flip = it.next().unwrap_or("").to_ascii_uppercase();
     let transparency = it.next();
     Some(Frame {
@@ -490,6 +542,52 @@ mod tests {
         assert_eq!(a[&1].frame_at(5).sprite, Some(SpriteId(1, 1)));
         assert_eq!(a[&1].frame_at(6).sprite, Some(SpriteId(1, 0)));
         assert_eq!(a[&2].frame_at(999).sprite, Some(SpriteId(1, 1)));
+        assert_eq!(a[&1].frame_index_offset(2, -1), 2);
+        assert_eq!(a[&1].frame_index_offset(5, 1), 1);
+        assert_eq!(a[&1].frame_index_offset(0, -1), 2);
+        assert_eq!(a[&2].frame_index_offset(999, 1), 1);
+        assert_eq!(a[&2].frame_index_offset(0, -1), 1);
+        assert_eq!(a[&2].frame_index_offset(1, -1), 0);
+    }
+    #[test]
+    fn trigger_clock_preserves_cycle_end_without_delaying_rendering() {
+        let actions = animations(&Def::parse(
+            "[Begin Action 1]\n1,0,0,0,2\nLoopStart\n1,1,0,0,2\n1,2,0,0,3\n[Begin Action 2]\n2,0,0,0,2\n[Begin Action 3]\n3,0,0,0,2\n3,1,0,0,-1",
+        ));
+        let a = &actions[&1];
+        for (tick, trigger, frame) in [
+            (0, 0, 0),
+            (2, 2, 1),
+            (4, 4, 2),
+            (6, 6, 2),
+            (7, 7, 1),
+            (8, 3, 1),
+            (9, 4, 2),
+            (12, 7, 1),
+        ] {
+            assert_eq!(a.trigger_tick(tick), trigger);
+            assert_eq!(a.frame_index_at(tick), frame);
+            assert_eq!(a.anim_time(tick), trigger as i32 - 7);
+        }
+        let full_loop = &actions[&2];
+        assert_eq!(full_loop.trigger_tick(0), 0);
+        assert_eq!(full_loop.trigger_tick(2), 2);
+        assert_eq!(full_loop.trigger_tick(3), 1);
+        let held = &actions[&3];
+        assert_eq!(held.trigger_tick(100), 100);
+        assert_eq!(held.frame_index_at(100), 1);
+    }
+
+    #[test]
+    fn glued_action_header_keeps_numeric_frame_duration() {
+        let def = Def::parse(
+            "[Begin Action 001]\n1,0,0,0,6[Begin Action 001]\n1,1,0,0,6\n[Begin Action 0]\n0,0,0,0,2",
+        );
+        let a = animations(&def);
+        assert_eq!(a[&1].frames.len(), 2);
+        assert_eq!(a[&1].frames[0].duration, 6);
+        assert_eq!(a[&1].frame_at(0).sprite, Some(SpriteId(1, 0)));
+        assert_eq!(a[&1].frame_at(6).sprite, Some(SpriteId(1, 1)));
     }
     #[test]
     fn duplicate_air_actions_keep_first_parseable_definition() {

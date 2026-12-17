@@ -4,6 +4,7 @@ use crate::{
     command::CommandState,
     expression::{Context, EvalError, Evaluator, Program, Value, compile},
     expression_import::{CompiledTriggers, Variables},
+    round_runtime::{RoundClock, RoundPhase, RoundTiming},
     scene::Animation,
     script::{CharacterScripts, SectionRef},
 };
@@ -13,6 +14,7 @@ use std::{
 };
 
 const MAX_VISITS: usize = 2048;
+const MAX_TRANSITIONS: usize = 64;
 const MAX_WORK: usize = 65_536;
 const MAX_PARAMS: usize = 8 * 1024 * 1024;
 const MAX_ACTION_FRAMES: usize = 100_000;
@@ -71,6 +73,8 @@ struct Entry {
     anim: Option<Param>,
     ctrl: Option<Param>,
     velocity: [Option<Param>; 2],
+    facep2: Option<Param>,
+    poweradd: Option<Param>,
     types: [Option<char>; 3],
 }
 #[derive(Debug)]
@@ -79,14 +83,41 @@ enum Op {
     Anim(Param, Option<Param>),
     Ctrl(Param),
     Var(&'static str, Param, Param, bool),
+    VarRange(&'static str, Option<Param>, Option<Param>, Param),
     Vector(bool, bool, [Option<Param>; 2]),
     Types([Option<char>; 3]),
     VelMul([Option<Param>; 2]),
     Gravity,
     Turn,
     PlayerPush(Param),
+    Assert(u16),
     Null,
     Unsupported,
+}
+// Per-tick flags are retained through the next native action pass, then
+// cleared before script execution. Only flags relevant to this runtime exist.
+const NO_WALK: u16 = 1;
+const NO_TURN: u16 = 2;
+const NO_JUMP: u16 = 4;
+const NO_CROUCH: u16 = 8;
+const NO_STAND: u16 = 16;
+const NO_BRAKE: u16 = 32;
+const NO_AIRJUMP: u16 = 64;
+const NO_KEYS: u16 = 128;
+const INTRO: u16 = 256;
+fn movement_flag(s: &str) -> u16 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "nowalk" => NO_WALK,
+        "noautoturn" => NO_TURN,
+        "nojump" => NO_JUMP,
+        "nocrouch" => NO_CROUCH,
+        "nostand" => NO_STAND,
+        "nobrake" => NO_BRAKE,
+        "noairjump" => NO_AIRJUMP,
+        "nohardcodedkeys" => NO_KEYS,
+        "intro" => INTRO,
+        _ => 0,
+    }
 }
 #[derive(Debug)]
 struct Controller {
@@ -151,6 +182,8 @@ struct Action {
 #[derive(Debug, Clone, Copy)]
 struct PhysicsProfile {
     gravity: f64,
+    airjumps: u32,
+    airjump_height: f64,
     friction: [f64; 2],
     threshold: [f64; 2],
     // Local axis widths (back, front), ground then air.
@@ -169,13 +202,15 @@ impl PhysicsProfile {
         };
         Self {
             gravity: get("movement.yaccel", 0.44, -1000., 1000.),
+            airjumps: get("movement.airjump.num", 0., 0., 255.) as u32,
+            airjump_height: get("movement.airjump.height", 35., 0., 10000.),
             friction: [
                 get("movement.stand.friction", 0.85, -16., 16.),
                 get("movement.crouch.friction", 0.82, -16., 16.),
             ],
             threshold: [
-                get("movement.stand.friction.threshold", 2., 0., 1000.),
-                get("movement.crouch.friction.threshold", 0.05, 0., 1000.),
+                get("movement.stand.friction.threshold", 1., 0., 1000.),
+                get("movement.crouch.friction.threshold", 0., 0., 1000.),
             ],
             widths: [
                 [
@@ -202,6 +237,8 @@ impl PhysicsProfile {
 #[derive(Debug)]
 pub struct RuntimeProgram {
     pub triggers: Arc<CompiledTriggers>,
+    character_name: Option<Arc<str>>,
+    author_name: Option<Arc<str>>,
     physics: PhysicsProfile,
     params: Params,
     states: BTreeMap<i32, State>,
@@ -224,6 +261,8 @@ impl RuntimeProgram {
     ) -> std::result::Result<Self, String> {
         let mut p = Self {
             physics: PhysicsProfile::load(&triggers),
+            character_name: scripts.character_name.as_deref().map(Arc::from),
+            author_name: scripts.author_name.as_deref().map(Arc::from),
             triggers,
             params: Params::default(),
             states: BTreeMap::new(),
@@ -278,9 +317,9 @@ impl RuntimeProgram {
             }
             let entry = (|| -> Result<Entry> {
                 let types = [
-                    kind(get("type"), "sacl")?,
-                    kind(get("movetype"), "iah")?,
-                    kind(get("physics"), "scan")?,
+                    kind(Some(get("type").unwrap_or("s")), "sacl")?,
+                    kind(Some(get("movetype").unwrap_or("i")), "iah")?,
+                    kind(Some(get("physics").unwrap_or("n")), "scan")?,
                 ];
                 let velocity = if let Some(raw) = get("velset") {
                     let (x, y) = pair(raw).ok_or_else(|| err("Invalid statedef velset"))?;
@@ -291,6 +330,8 @@ impl RuntimeProgram {
                 Ok(Entry {
                     types,
                     velocity,
+                    facep2: get("facep2").map(|x| p.params.add(x)).transpose()?,
+                    poweradd: get("poweradd").map(|x| p.params.add(x)).transpose()?,
                     anim: get("anim").map(|x| p.params.add(x)).transpose()?,
                     ctrl: get("ctrl").map(|x| p.params.add(x)).transpose()?,
                 })
@@ -362,6 +403,18 @@ impl RuntimeProgram {
                                 add,
                             )
                         }
+                        "varrangeset" => {
+                            let (bank, value) = if let Some(v) = optional("value")? {
+                                ("var", v)
+                            } else {
+                                (
+                                    "fvar",
+                                    optional("fvalue")?
+                                        .ok_or_else(|| err("Missing range value"))?,
+                                )
+                            };
+                            Op::VarRange(bank, optional("first")?, optional("last")?, value)
+                        }
                         "velset" | "veladd" | "posset" | "posadd" => Op::Vector(
                             ty.starts_with("pos"),
                             ty.ends_with("add"),
@@ -373,6 +426,17 @@ impl RuntimeProgram {
                         "playerpush" => Op::PlayerPush(
                             optional("value")?.ok_or_else(|| err("Missing push value"))?,
                         ),
+                        "assertspecial" => {
+                            let flags = ["flag", "flag2", "flag3"]
+                                .into_iter()
+                                .filter_map(get)
+                                .fold(0, |acc, raw| acc | movement_flag(raw));
+                            if flags == 0 {
+                                Op::Unsupported
+                            } else {
+                                Op::Assert(flags)
+                            }
+                        }
                         "statetypeset" => Op::Types([
                             kind(get("statetype"), "sacl")?,
                             kind(get("movetype"), "iah")?,
@@ -421,8 +485,9 @@ impl RuntimeProgram {
     pub fn action_ids(&self) -> impl Iterator<Item = i32> + '_ {
         let mut seen = BTreeSet::new();
         [
-            0, 5, 6, 10, 11, 12, 20, 21, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 51, 52, 100, 105,
-            120, 130, 200, 210, 220, 230, 240, 250, 400, 410, 420, 430,
+            0, 5, 6, 10, 11, 12, 20, 21, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 51, 52, 53, 100,
+            105, 120, 130, 200, 210, 220, 230, 240, 250, 400, 410, 420, 430, 190, 191, 192, 193,
+            194, 195,
         ]
         .into_iter()
         .chain(self.priority.iter().copied())
@@ -449,10 +514,14 @@ pub struct Actor {
     pub power: i32,
     pub life_max: i32,
     pub power_max: i32,
+    pub palette: u16,
     pub push: bool,
     turned: bool,
     state_epoch: u64,
-    anim_epoch: u64,
+    display_elapsed: u64,
+    pending_entry: bool,
+    movement_flags: u16,
+    airjumps: u32,
 }
 fn int(n: u64) -> Value {
     Value::Int(n.min(i32::MAX as u64) as i32)
@@ -488,10 +557,14 @@ impl Actor {
             power: 0,
             life_max,
             power_max: constant(p, "data.power", 3000).max(0),
+            palette: 1,
             push: true,
             turned: false,
             state_epoch: 1,
-            anim_epoch: 1,
+            display_elapsed: 0,
+            pending_entry: false,
+            movement_flags: 0,
+            airjumps: 0,
         }
     }
     fn face(&mut self, facing: i8) {
@@ -512,10 +585,13 @@ impl Actor {
             self.physics = t;
         }
     }
+    pub fn render_elapsed(&self) -> u64 {
+        self.display_elapsed
+    }
     fn animation(&mut self, id: i32, elapsed: u64) {
         self.anim = id;
         self.anim_elapsed = elapsed;
-        self.anim_epoch = self.anim_epoch.wrapping_add(1);
+        self.display_elapsed = elapsed;
     }
 }
 struct LiveContext<'a> {
@@ -524,6 +600,8 @@ struct LiveContext<'a> {
     commands: [Option<&'a CommandState>; 2],
     scales: [f64; 2],
     tick: u64,
+    initializing: bool,
+    round_state: i32,
 }
 impl Context for LiveContext<'_> {
     fn query(&mut self, entity: u32, name: &str, args: &[Value]) -> Result<Value> {
@@ -561,6 +639,14 @@ impl Context for LiveContext<'_> {
                 "animexist" | "selfanimexist" => {
                     Ok(Value::Int(p.actions.contains_key(&arg.integer()?) as i32))
                 }
+                "animelemno" => Ok(Value::Int(
+                    action
+                        .ok_or_else(|| err("Animation unavailable"))?
+                        .timeline
+                        .frame_index_offset(a.anim_elapsed, arg.integer()?)
+                        as i32
+                        + 1,
+                )),
                 "animelemtime" => {
                     let idx = arg
                         .integer()?
@@ -572,7 +658,7 @@ impl Context for LiveContext<'_> {
                         .starts
                         .get(idx)
                         .ok_or_else(|| err("Element unavailable"))?;
-                    let t = action.timeline.timeline_tick(a.anim_elapsed);
+                    let t = action.timeline.trigger_tick(a.anim_elapsed);
                     Ok(Value::Int(
                         (t as i128 - start as i128).clamp(i32::MIN as i128, i32::MAX as i128)
                             as i32,
@@ -631,7 +717,20 @@ impl Context for LiveContext<'_> {
             "p2statetype" => Value::text(b.state_type.to_string()),
             "p2movetype" => Value::text(b.move_type.to_string()),
             "p2life" => Value::Int(b.life),
-            "roundstate" => Value::Int(2),
+            "name" | "p1name" => Value::Name(p.character_name.clone()),
+            "p2name" => Value::Name(self.programs[1 - i].character_name.clone()),
+            "p3name" | "p4name" => Value::Name(None),
+            "authorname" => Value::Name(p.author_name.clone()),
+            "teammode" => Value::text("single"),
+            "numpartner" => Value::Int(0),
+            "roundstate" => Value::Int(if self.initializing {
+                0
+            } else {
+                self.round_state
+            }),
+            "teamside" => Value::Int(i as i32 + 1),
+            "roundsexisted" => Value::Int(0),
+            "palno" => Value::Int(i32::from(a.palette)),
             "roundno" | "numenemy" => Value::Int(1),
             "ailevel" | "ishelper" | "numhelper" | "numproj" | "numtarget" | "numexplod"
             | "movehit" | "movecontact" | "moveguarded" | "movereversed" | "hitpausetime"
@@ -670,57 +769,151 @@ fn animation_offset(p: &RuntimeProgram, id: i32, elem: i32) -> Result<u64> {
         .copied()
         .ok_or_else(|| err("Unknown animation element"))
 }
-fn enter(
+/// ChangeState makes the destination number/time visible immediately. The
+/// destination StateDef is initialized at positive-state execution, after
+/// the remaining special states. Controller overrides precede StateDef.
+fn request_state(
     p: &RuntimeProgram,
-    e: &mut Evaluator,
     c: &mut LiveContext<'_>,
     i: usize,
     id: i32,
-    ctrl: Option<bool>,
+    ctrl: Option<i32>,
     anim: Option<i32>,
 ) -> Result<()> {
-    let entry = p
-        .states
+    p.states
         .get(&id)
         .filter(|_| id >= 0)
         .ok_or_else(|| err(format!("Unknown state {id}")))?
         .entry
         .as_ref()
         .map_err(|e| err(e.clone()))?;
-    let mut value = |id: Option<Param>| id.map(|id| p.params.eval(id, e, c, i as u32)).transpose();
-    let anim = match anim {
-        Some(n) => Some(n),
-        None => value(entry.anim)?.map(|v| v.integer()).transpose()?,
-    };
-    let ctrl = match ctrl {
-        Some(n) => Some(n),
-        None => value(entry.ctrl)?.map(|v| v.truth()).transpose()?,
-    };
-    let velocity = [
-        value(entry.velocity[0])?.map(|v| v.number()).transpose()?,
-        value(entry.velocity[1])?.map(|v| v.number()).transpose()?,
-    ];
-    if let Some(id) = anim {
-        animation_offset(p, id, 1)?;
+    if let Some(anim) = anim.filter(|x| *x != -1) {
+        animation_offset(p, anim, 1)?;
     }
     let a = &mut c.actors[i];
+    if let Some(v) = ctrl.filter(|v| *v != -1) {
+        a.ctrl = v != 0;
+    }
+    if let Some(v) = anim.filter(|v| *v != -1) {
+        a.animation(v, 0);
+    }
     a.previous = a.state;
     a.state = id;
     a.time = 0;
     a.state_epoch = a.state_epoch.wrapping_add(1);
-    a.types(entry.types);
-    if let Some(v) = ctrl {
-        a.ctrl = v;
+    a.pending_entry = true;
+    Ok(())
+}
+fn initialize_state(
+    p: &RuntimeProgram,
+    e: &mut Evaluator,
+    c: &mut LiveContext<'_>,
+    i: usize,
+) -> Result<()> {
+    let id = c.actors[i].state;
+    if !c.actors[i].pending_entry {
+        return Ok(());
     }
-    if let Some(v) = anim {
-        a.animation(v, 0);
+    c.actors[i].pending_entry = false;
+    let entry = p
+        .states
+        .get(&id)
+        .ok_or_else(|| err(format!("Unknown state {id}")))?
+        .entry
+        .as_ref()
+        .map_err(|e| err(e.clone()))?;
+    c.actors[i].types(entry.types);
+    if id == 40 {
+        c.actors[i].airjumps = 0;
     }
-    for (n, v) in velocity.into_iter().enumerate() {
-        if let Some(v) = v {
-            a.velocity[n] = bounded(v);
+    let val =
+        |p: &RuntimeProgram, e: &mut Evaluator, c: &mut LiveContext<'_>, id: Option<Param>| {
+            id.map(|id| p.params.eval(id, e, c, i as u32)).transpose()
+        };
+    e.begin_controller();
+    if val(p, e, c, entry.facep2)?
+        .map(|v| v.truth())
+        .transpose()?
+        .unwrap_or(false)
+    {
+        let delta =
+            c.actors[1 - i].position[0] * c.scales[1 - i] - c.actors[i].position[0] * c.scales[i];
+        if delta != 0. {
+            c.actors[i].face(if delta > 0. { 1 } else { -1 });
         }
     }
+    for axis in 0..2 {
+        if let Some(v) = val(p, e, c, entry.velocity[axis])? {
+            c.actors[i].velocity[axis] = bounded(v.number()?);
+        }
+    }
+    if let Some(v) = val(p, e, c, entry.anim)? {
+        let id = v.integer()?;
+        if id != -1 {
+            animation_offset(p, id, 1)?;
+            c.actors[i].animation(id, 0);
+        }
+    }
+    if let Some(v) = val(p, e, c, entry.ctrl)? {
+        let v = v.integer()?;
+        if v != -1 {
+            c.actors[i].ctrl = v != 0;
+        }
+    }
+    if let Some(v) = val(p, e, c, entry.poweradd)? {
+        c.actors[i].power = c.actors[i]
+            .power
+            .saturating_add(v.integer()?)
+            .clamp(0, c.actors[i].power_max);
+    }
     Ok(())
+}
+
+/// Native input selects existing authored common states, never fabricated
+/// motion or animation. A script may override that state in a special pass.
+fn native_action(
+    p: &RuntimeProgram,
+    a: &Actor,
+    command: Option<&CommandState>,
+) -> Option<(i32, bool)> {
+    let flags = a.movement_flags;
+    if flags & NO_KEYS != 0 {
+        return None;
+    }
+    let input = command.map(|c| c.input()).unwrap_or_default();
+    let up = input.y < 0;
+    let down = input.y > 0;
+    let lateral = input.x != 0;
+    if a.ctrl {
+        if a.state_type == 's' && up && flags & NO_JUMP == 0 {
+            if a.state != 40 {
+                return Some((40, false));
+            }
+        } else if a.state_type == 'a'
+            && command.is_some_and(|c| c.up_pressed())
+            && flags & NO_AIRJUMP == 0
+            && a.position[1] <= -p.physics.airjump_height
+            && a.airjumps < p.physics.airjumps
+        {
+            if a.state != 45 || a.time > 0 {
+                return Some((45, false));
+            }
+        } else if a.state_type == 's' && down && flags & NO_CROUCH == 0 {
+            if a.state != 10 {
+                return Some((10, a.state != 100));
+            }
+        } else if a.state_type == 'c' && !down && flags & NO_STAND == 0 {
+            if a.state != 12 {
+                return Some((12, false));
+            }
+        } else if a.state_type == 's' && lateral && flags & NO_WALK == 0 && a.state != 20 {
+            return Some((20, false));
+        }
+    }
+    if a.state == 20 && !lateral && flags & NO_BRAKE == 0 {
+        return Some((0, false));
+    }
+    None
 }
 fn execute(
     p: &RuntimeProgram,
@@ -736,14 +929,14 @@ fn execute(
             let ctrl = ctrl
                 .map(&mut val)
                 .transpose()?
-                .map(|v| v.truth())
+                .map(|v| v.integer())
                 .transpose()?;
             let anim = anim
                 .map(&mut val)
                 .transpose()?
                 .map(|v| v.integer())
                 .transpose()?;
-            enter(p, e, c, i, id, ctrl, anim)?;
+            request_state(p, c, i, id, ctrl, anim)?;
             return Ok(true);
         }
         Op::Anim(id, elem) => {
@@ -773,6 +966,27 @@ fn execute(
                 };
             }
             c.actors[i].vars.write(bank, index, v)?;
+        }
+        Op::VarRange(bank, first, last, value) => {
+            let first = first
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(0);
+            let limit = if *bank == "var" { 59 } else { 39 };
+            let last = last
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(limit);
+            let value = val(*value)?;
+            // Clamp the inclusive range, not individual writes: a huge or
+            // disjoint authored range is bounded and cannot allocate.
+            for index in first.max(0)..=last.min(limit) {
+                c.actors[i].vars.write(bank, index, value.clone())?;
+            }
         }
         Op::Vector(pos, add, ids) => {
             let values = [
@@ -834,6 +1048,7 @@ fn execute(
             let push = val(*id)?.truth()?;
             c.actors[i].push = push;
         }
+        Op::Assert(flags) => c.actors[i].movement_flags |= *flags,
         Op::Types(types) => c.actors[i].types(*types),
         Op::Null | Op::Unsupported => {}
     }
@@ -849,12 +1064,136 @@ pub struct Stats {
     pub transitions: u64,
     pub landings: u64,
     pub push_ticks: u64,
+    pub native_transitions: u64,
+    pub state_loop_limits: u64,
 }
 #[derive(Clone, Copy, Default)]
 struct Persistence {
     epoch: u64,
     last: Option<u64>,
 }
+/// One actor's shared tick budget, including all destination states and
+/// the landing pass. Limits stop the loop without restarting the budget.
+struct StateScheduler<'a> {
+    i: usize,
+    tick: u64,
+    visits: usize,
+    transitions: usize,
+    exhausted: bool,
+    stats: &'a mut Stats,
+    persistence: &'a mut [Persistence],
+    diagnostics: &'a mut Vec<String>,
+    logged: &'a mut BTreeSet<(usize, usize)>,
+}
+impl StateScheduler<'_> {
+    fn warn(&mut self, key: usize, message: String) {
+        self.stats.errors = self.stats.errors.saturating_add(1);
+        if self.diagnostics.len() < 32 && self.logged.insert((self.i, key)) {
+            self.diagnostics.push(format!("P{} {message}", self.i + 1));
+        }
+    }
+    fn run_pass(
+        &mut self,
+        p: &RuntimeProgram,
+        e: &mut Evaluator,
+        c: &mut LiveContext<'_>,
+        n: i32,
+    ) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        let Some(state) = p.states.get(&n) else {
+            return false;
+        };
+        for &id in &state.controllers {
+            if self.visits >= MAX_VISITS || e.tick_exhausted() {
+                self.exhausted = true;
+                return false;
+            }
+            self.visits += 1;
+            self.stats.visited = self.stats.visited.saturating_add(1);
+            let plan = &p.controllers[id];
+            if matches!(plan.op, Op::Unsupported) {
+                self.stats.skipped = self.stats.skipped.saturating_add(1);
+                continue;
+            }
+            let epoch = if n < 0 {
+                1
+            } else {
+                c.actors[self.i].state_epoch
+            };
+            let pers = &mut self.persistence[id];
+            if pers.epoch != epoch {
+                *pers = Persistence { epoch, last: None };
+            }
+            if pers.last.is_some_and(|last| {
+                plan.persistent == 0 || self.tick.saturating_sub(last) < u64::from(plan.persistent)
+            }) {
+                continue;
+            }
+            let result = (|| -> Result<Option<bool>> {
+                let compiled = p
+                    .triggers
+                    .controller(plan.at)
+                    .ok_or_else(|| err("Missing compiled controller"))?;
+                if !p.triggers.evaluate(compiled, e, c, self.i as u32)? {
+                    return Ok(None);
+                }
+                e.begin_controller();
+                execute(p, &plan.op, e, c, self.i).map(Some)
+            })();
+            match result {
+                Ok(Some(changed)) => {
+                    pers.last = Some(self.tick);
+                    self.stats.fired = self.stats.fired.saturating_add(1);
+                    if changed {
+                        self.stats.transitions = self.stats.transitions.saturating_add(1);
+                        self.transitions += 1;
+                        return true;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => self.warn(
+                    id,
+                    format!(
+                        "state {n}, {}:{}: {error}",
+                        p.sources[plan.at.file].display(),
+                        plan.line
+                    ),
+                ),
+            }
+        }
+        false
+    }
+    fn run_current(&mut self, p: &RuntimeProgram, e: &mut Evaluator, c: &mut LiveContext<'_>) {
+        while !self.exhausted && !e.tick_exhausted() {
+            if self.transitions >= MAX_TRANSITIONS {
+                self.stats.state_loop_limits += 1;
+                self.exhausted = true;
+                self.warn(
+                    usize::MAX - 2,
+                    format!("state transition loop limit at {}", c.actors[self.i].state),
+                );
+                break;
+            }
+            let n = c.actors[self.i].state;
+            if c.initializing && !matches!(n, 5900 | 5901) {
+                break;
+            }
+            if let Err(error) = initialize_state(p, e, c, self.i) {
+                self.warn(
+                    usize::MAX - 3,
+                    format!("StateDef {n} initialization: {error}"),
+                );
+                break;
+            }
+            if !self.run_pass(p, e, c, n) {
+                break;
+            }
+        }
+    }
+}
+
 pub struct LiveMatch {
     pub actors: [Actor; 2],
     pub programs: [Arc<RuntimeProgram>; 2],
@@ -866,6 +1205,9 @@ pub struct LiveMatch {
     bounds: (f64, f64),
     eval: [Evaluator; 2],
     persistence: [Vec<Persistence>; 2],
+    round: RoundClock,
+    spawn: [[f64; 2]; 2],
+    spawn_facing: [i8; 2],
 }
 impl LiveMatch {
     pub fn new(
@@ -875,6 +1217,54 @@ impl LiveMatch {
         scales: [f64; 2],
         idle: [i32; 2],
     ) -> Self {
+        Self::new_with_palettes(programs, positions, facings, scales, idle, [1, 1])
+    }
+
+    /// Lab-only first-round bootstrap. Run the authored initialization chain
+    /// at time zero, then stop before the intro; do not simulate an intro or
+    /// invent its helpers. Both real roots carry their selected palette.
+    pub fn new_with_palettes(
+        programs: [Arc<RuntimeProgram>; 2],
+        positions: [(f32, f32); 2],
+        facings: [i8; 2],
+        scales: [f64; 2],
+        idle: [i32; 2],
+        palettes: [u16; 2],
+    ) -> Self {
+        Self::new_internal(programs, positions, facings, scales, idle, palettes, None)
+    }
+
+    /// Start a real, multi-tick first-round diagnostic. The old immediate
+    /// lab remains separate and uses the bounded metadata bootstrap.
+    pub fn new_round(
+        programs: [Arc<RuntimeProgram>; 2],
+        positions: [(f32, f32); 2],
+        facings: [i8; 2],
+        scales: [f64; 2],
+        idle: [i32; 2],
+        palettes: [u16; 2],
+        timing: RoundTiming,
+    ) -> Self {
+        Self::new_internal(
+            programs,
+            positions,
+            facings,
+            scales,
+            idle,
+            palettes,
+            Some(timing),
+        )
+    }
+
+    fn new_internal(
+        programs: [Arc<RuntimeProgram>; 2],
+        positions: [(f32, f32); 2],
+        facings: [i8; 2],
+        scales: [f64; 2],
+        idle: [i32; 2],
+        palettes: [u16; 2],
+        timing: Option<RoundTiming>,
+    ) -> Self {
         let scales = scales.map(|s| {
             if s.is_finite() {
                 s.clamp(0.001, 128.)
@@ -883,7 +1273,7 @@ impl LiveMatch {
             }
         });
         let actors = std::array::from_fn(|i| {
-            Actor::new(
+            let mut actor = Actor::new(
                 &programs[i],
                 [
                     positions[i].0 as f64 / scales[i],
@@ -891,10 +1281,13 @@ impl LiveMatch {
                 ],
                 facings[i],
                 idle[i],
-            )
+            );
+            actor.palette = palettes[i].clamp(1, 12);
+            actor
         });
         let persistence =
             std::array::from_fn(|i| vec![Persistence::default(); programs[i].controllers.len()]);
+        let spawn = std::array::from_fn(|i| actors[i].position);
         let mut m = Self {
             actors,
             programs,
@@ -906,22 +1299,141 @@ impl LiveMatch {
             bounds: (-100_000., 100_000.),
             eval: [Evaluator::new(0xCE01), Evaluator::new(0xCE02)],
             persistence,
+            round: RoundClock::new(timing),
+            spawn,
+            spawn_facing: facings,
         };
         for i in 0..2 {
+            let p = Arc::clone(&m.programs[i]);
+            let spawn = m.actors[i].position;
+            let facing = m.actors[i].facing;
             let mut ctx = LiveContext {
                 actors: &mut m.actors,
                 programs: &m.programs,
                 commands: [None, None],
                 scales,
                 tick: 0,
+                initializing: false,
+                round_state: m.round.phase.state(),
             };
+            if timing.is_some() {
+                let actor = &mut ctx.actors[i];
+                actor.ctrl = false;
+                if p.actions.contains_key(&0) {
+                    actor.animation(0, 0);
+                }
+                let state = if p.states.contains_key(&5900) {
+                    5900
+                } else if p.states.contains_key(&190) {
+                    190
+                } else {
+                    0
+                };
+                if let Err(error) = request_state(&p, &mut ctx, i, state, None, None) {
+                    m.diagnostics
+                        .push(format!("P{} round start StateDef {state}: {error}", i + 1));
+                }
+                // Do not run controllers or consume animation time here:
+                // both roots see the same first simulation tick.
+                continue;
+            }
+            if p.states.contains_key(&5900) {
+                ctx.initializing = true;
+                ctx.actors[i].ctrl = false;
+                let e = &mut m.eval[i];
+                e.begin_tick(MAX_WORK);
+                let mut sched = StateScheduler {
+                    i,
+                    tick: 0,
+                    visits: 0,
+                    transitions: 0,
+                    exhausted: false,
+                    stats: &mut m.stats[i],
+                    persistence: &mut m.persistence[i],
+                    diagnostics: &mut m.diagnostics,
+                    logged: &mut m.logged,
+                };
+                if let Err(error) = request_state(&p, &mut ctx, i, 5900, None, None) {
+                    sched.warn(usize::MAX - 4, format!("initial StateDef 5900: {error}"));
+                } else {
+                    sched.run_current(&p, e, &mut ctx);
+                    if matches!(ctx.actors[i].state, 5900 | 5901) || sched.exhausted {
+                        sched.warn(usize::MAX - 5, "pre-round configuration did not exit within one bounded pass; intro not simulated".into());
+                    }
+                }
+                e.end_tick();
+                // The lab intentionally bypasses intros. Keep script variables
+                // and palette, but place the roots back at their stage spawn.
+                let actor = &mut ctx.actors[i];
+                actor.position = spawn;
+                actor.velocity = [0., 0.];
+                actor.facing = facing;
+                actor.ctrl = true;
+                actor.movement_flags = 0;
+                actor.push = true;
+                actor.turned = false;
+                actor.airjumps = 0;
+                ctx.initializing = false;
+            }
             m.eval[i].begin_controller();
-            if let Err(e) = enter(&m.programs[i], &mut m.eval[i], &mut ctx, i, 0, None, None) {
+            let result = request_state(&m.programs[i], &mut ctx, i, 0, Some(1), None)
+                .and_then(|_| initialize_state(&m.programs[i], &mut m.eval[i], &mut ctx, i));
+            if let Err(e) = result {
                 m.diagnostics
                     .push(format!("P{} initial StateDef 0: {e}", i + 1));
             }
         }
         m
+    }
+    pub fn round_phase(&self) -> RoundPhase {
+        self.round.phase
+    }
+    pub fn round_phase_ticks(&self) -> u64 {
+        self.round.elapsed
+    }
+    pub fn round_mode(&self) -> bool {
+        self.round.scripted
+    }
+    fn begin_round_tick(&mut self) {
+        let asserted = self.actors.iter().any(|a| a.movement_flags & INTRO != 0);
+        let events = self.round.begin(asserted);
+        if events.place {
+            for i in 0..2 {
+                let a = &mut self.actors[i];
+                a.position = self.spawn[i];
+                a.velocity = [0., 0.];
+                a.facing = self.spawn_facing[i];
+            }
+        }
+        if events.release {
+            for i in 0..2 {
+                let p = Arc::clone(&self.programs[i]);
+                let mut ctx = LiveContext {
+                    actors: &mut self.actors,
+                    programs: &self.programs,
+                    commands: [None, None],
+                    scales: self.scales,
+                    tick: self.tick,
+                    initializing: false,
+                    round_state: self.round.phase.state(),
+                };
+                ctx.actors[i].ctrl = true;
+                if ctx.actors[i].state != 0 {
+                    if let Err(error) = request_state(&p, &mut ctx, i, 0, Some(1), None) {
+                        if self.diagnostics.len() < 32 {
+                            self.diagnostics
+                                .push(format!("P{} round control release: {error}", i + 1));
+                        }
+                    }
+                }
+            }
+        }
+        if self.round.phase == RoundPhase::Intro
+            && self.round.elapsed == 3600
+            && self.diagnostics.len() < 32
+        {
+            self.diagnostics.push("Intro has held for 3600 ticks; inspect authored AssertSpecial intro and unfinished controllers. Use F9 for the immediate lab.".into());
+        }
     }
     pub fn stage_position(&self, i: usize) -> (f32, f32) {
         let p = self.actors[i].position;
@@ -978,9 +1490,9 @@ impl LiveMatch {
         let actor = &self.actors[i];
         let program = &self.programs[i];
         let action = program.action(actor.anim);
-        let frame = action.map(|a| a.frame_at(actor.anim_elapsed));
+        let frame = action.map(|a| a.frame_at(actor.display_elapsed));
         let boxes = action
-            .and_then(|a| a.collision_at(actor.anim_elapsed))
+            .and_then(|a| a.collision_at(actor.display_elapsed))
             .map(|b| {
                 if attack {
                     b.attack.as_ref()
@@ -1007,6 +1519,7 @@ impl LiveMatch {
             .any(|a| self.collision_boxes(1 - i, false).any(|b| a.overlaps(b)))
     }
     pub fn advance(&mut self, commands: [Option<&CommandState>; 2]) {
+        self.begin_round_tick();
         let was_grounded = self
             .actors
             .iter()
@@ -1028,112 +1541,53 @@ impl LiveMatch {
                 commands,
                 scales: self.scales,
                 tick: self.tick,
+                initializing: false,
+                round_state: self.round.phase.state(),
             };
             let e = &mut self.eval[i];
             e.begin_tick(MAX_WORK);
-            let anim_epoch = ctx.actors[i].anim_epoch;
-            let mut visits = 0;
-            let mut exhausted = false;
-            let mut negative_changed = false;
-            let mut positive_epoch = ctx.actors[i].state_epoch;
-            for pass in 0..4 {
-                if exhausted {
-                    break;
-                }
-                if pass < 3 && negative_changed {
-                    continue;
-                }
-                let n = if pass < 3 {
-                    pass - 3
-                } else {
-                    positive_epoch = ctx.actors[i].state_epoch;
-                    ctx.actors[i].state
-                };
-                let Some(state) = p.states.get(&n) else {
-                    continue;
-                };
-                for &id in &state.controllers {
-                    if visits >= MAX_VISITS || e.tick_exhausted() {
-                        exhausted = true;
-                        break;
-                    }
-                    visits += 1;
-                    let stats = &mut self.stats[i];
-                    stats.visited = stats.visited.saturating_add(1);
-                    let plan = &p.controllers[id];
-                    if matches!(plan.op, Op::Unsupported) {
-                        stats.skipped = stats.skipped.saturating_add(1);
-                        continue;
-                    }
-                    let epoch = if n < 0 { 1 } else { ctx.actors[i].state_epoch };
-                    let pers = &mut self.persistence[i][id];
-                    if pers.epoch != epoch {
-                        *pers = Persistence { epoch, last: None };
-                    }
-                    if let Some(last) = pers.last {
-                        if plan.persistent == 0
-                            || self.tick.saturating_sub(last) < u64::from(plan.persistent)
-                        {
-                            continue;
+            let mut sched = StateScheduler {
+                i,
+                tick: self.tick,
+                visits: 0,
+                transitions: 0,
+                exhausted: false,
+                stats: &mut self.stats[i],
+                persistence: &mut self.persistence[i],
+                diagnostics: &mut self.diagnostics,
+                logged: &mut self.logged,
+            };
+            // Native input is processed before the special state passes, as
+            // in both reference engines. It changes only the state request.
+            if self.round.phase == RoundPhase::Active
+                && let Some((id, brake)) = native_action(&p, &ctx.actors[i], commands[i])
+            {
+                match request_state(&p, &mut ctx, i, id, None, None) {
+                    Ok(()) => {
+                        if brake {
+                            ctx.actors[i].velocity[0] = 0.;
                         }
+                        if id == 45 {
+                            ctx.actors[i].airjumps += 1;
+                        }
+                        sched.stats.native_transitions += 1;
+                        sched.stats.transitions += 1;
                     }
-                    let result = (|| -> Result<Option<bool>> {
-                        let compiled = p
-                            .triggers
-                            .controller(plan.at)
-                            .ok_or_else(|| err("Missing compiled controller"))?;
-                        if !p.triggers.evaluate(compiled, e, &mut ctx, i as u32)? {
-                            return Ok(None);
-                        }
-                        e.begin_controller();
-                        execute(&p, &plan.op, e, &mut ctx, i).map(Some)
-                    })();
-                    match result {
-                        Ok(Some(changed)) => {
-                            pers.last = Some(self.tick);
-                            stats.fired = stats.fired.saturating_add(1);
-                            if changed {
-                                stats.transitions = stats.transitions.saturating_add(1);
-                                negative_changed = true;
-                                break;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            stats.errors = stats.errors.saturating_add(1);
-                            if self.diagnostics.len() < 32 && self.logged.insert((i, id)) {
-                                self.diagnostics.push(format!(
-                                    "P{} state {n}, {}:{}: {error}",
-                                    i + 1,
-                                    p.sources[plan.at.file].display(),
-                                    plan.line
-                                ));
-                            }
-                        }
-                    }
+                    Err(error) => sched.warn(usize::MAX - 1, format!("native state {id}: {error}")),
                 }
             }
-            if exhausted || e.tick_exhausted() {
-                self.stats[i].budget_ticks = self.stats[i].budget_ticks.saturating_add(1);
+            ctx.actors[i].movement_flags = 0;
+            if ctx.actors[i].state_type != 'a' {
+                ctx.actors[i].airjumps = 0;
             }
+            for state in [-3, -2, -1] {
+                sched.run_pass(&p, e, &mut ctx, state);
+            }
+            sched.run_current(&p, e, &mut ctx);
+            // Integrate once per tick. State 105 owns its scripted landing.
             let a = &mut ctx.actors[i];
-            if a.state_epoch == positive_epoch {
-                a.time = a.time.saturating_add(1);
-            }
-            if a.anim_epoch == anim_epoch {
-                a.anim_elapsed = a.anim_elapsed.saturating_add(1);
-            }
-            e.end_tick();
-        }
-        // Controller passes for both actors finish before the physics step.
-        for i in 0..2 {
-            let p = Arc::clone(&self.programs[i]);
-            let a = &mut self.actors[i];
-            let old_y = a.position[1];
             a.position[0] = bounded(a.position[0] + a.velocity[0] * f64::from(a.facing));
             a.position[1] = bounded(a.position[1] + a.velocity[1]);
-            let landed =
-                a.physics == 'a' && old_y <= 0. && a.position[1] >= 0. && a.velocity[1] > 0.;
             match a.physics {
                 's' | 'c' => {
                     let j = usize::from(a.physics == 'c');
@@ -1142,44 +1596,41 @@ impl LiveMatch {
                         a.velocity[0] = 0.;
                     }
                 }
-                'a' if landed => {
-                    a.position[1] = 0.;
-                    a.velocity[1] = 0.;
-                }
                 'a' => a.velocity[1] = bounded(a.velocity[1] + p.physics.gravity),
                 _ => {}
             }
+            let landed =
+                a.physics == 'a' && a.state != 105 && a.position[1] >= 0. && a.velocity[1] > 0.;
             if landed {
-                self.stats[i].landings = self.stats[i].landings.saturating_add(1);
-                let mut ctx = LiveContext {
-                    actors: &mut self.actors,
-                    programs: &self.programs,
-                    commands,
-                    scales: self.scales,
-                    tick: self.tick,
-                };
-                // A single authored landing entry, no recursive controller execution.
-                // Failure leaves the actor on the floor without fabricating state 52.
-                let e = &mut self.eval[i];
-                e.begin_tick(MAX_WORK);
-                e.begin_controller();
-                let result = enter(&p, e, &mut ctx, i, 52, None, None);
-                e.end_tick();
-                match result {
+                sched.stats.landings = sched.stats.landings.saturating_add(1);
+                match request_state(&p, &mut ctx, i, 52, None, None) {
                     Ok(()) => {
-                        self.stats[i].transitions = self.stats[i].transitions.saturating_add(1)
+                        sched.stats.transitions += 1;
+                        // Execute authored landing immediately, not a second
+                        // physics integration. The landing state owns its
+                        // PosSet/VelSet, so those triggers see incoming velocity.
+                        sched.run_current(&p, e, &mut ctx);
                     }
                     Err(error) => {
-                        self.stats[i].errors = self.stats[i].errors.saturating_add(1);
-                        if self.diagnostics.len() < 32 && self.logged.insert((i, usize::MAX)) {
-                            self.diagnostics
-                                .push(format!("P{} landing StateDef 52: {error}", i + 1));
-                        }
-                        // Hold just on the floor until authored logic changes physics.
+                        sched.warn(usize::MAX, format!("landing StateDef 52: {error}"));
+                        ctx.actors[i].position[1] = 0.;
+                        ctx.actors[i].velocity[1] = 0.;
                         ctx.actors[i].physics = 'n';
                     }
                 }
             }
+            if sched.exhausted || e.tick_exhausted() {
+                sched.stats.budget_ticks = sched.stats.budget_ticks.saturating_add(1);
+            }
+            let a = &mut ctx.actors[i];
+            if !a.pending_entry {
+                a.time = a.time.saturating_add(1);
+            }
+            // Render and collision use the frame evaluated this tick, while
+            // next tick's trigger clock advances exactly once.
+            a.display_elapsed = a.anim_elapsed;
+            a.anim_elapsed = a.anim_elapsed.saturating_add(1);
+            e.end_tick();
         }
         self.clamp_axes();
         // Airborne crossovers may swap sides before landing. Only prevent
@@ -1196,6 +1647,7 @@ impl LiveMatch {
             let dx = self.x_world(1 - i) - self.x_world(i);
             let a = &mut self.actors[i];
             if !a.turned
+                && a.movement_flags & NO_TURN == 0
                 && a.ctrl
                 && a.move_type == 'i'
                 && matches!(a.state_type, 's' | 'c')
@@ -1206,5 +1658,50 @@ impl LiveMatch {
             }
         }
         self.tick = self.tick.saturating_add(1);
+        self.round.end();
     }
+}
+
+/// Read-only preview of a variable-selected idle. Only configuration and
+/// state-0 controllers are compiled; all other states retain just their
+/// definitions so a real ChangeState destination can be verified. This is
+/// intentionally not a full character simulation or intro preview.
+pub(crate) fn configured_idle_action(
+    root: &std::path::Path,
+    manifest: &std::path::Path,
+    air: &crate::catalog::Def,
+    palette: u16,
+    cancel: &impl Fn() -> bool,
+) -> Option<i32> {
+    let mut scripts = CharacterScripts::load(root, manifest, cancel).ok()?;
+    if !scripts.state_index.contains_key(&5900) {
+        return None;
+    }
+    let mut selected = BTreeSet::new();
+    for state in &mut scripts.states {
+        if matches!(state.number, 0 | 5900 | 5901) {
+            selected.extend(state.controllers.iter().map(|r| (r.file, r.section)));
+        } else {
+            state.controllers.clear();
+        }
+    }
+    let trig = Arc::new(CompiledTriggers::compile_subset(&scripts, Some(&selected), cancel).ok()?);
+    let p = Arc::new(
+        RuntimeProgram::build(&scripts, trig, crate::scene::animations(air), cancel).ok()?,
+    );
+    if cancel() {
+        return None;
+    }
+    let mut m = LiveMatch::new_with_palettes(
+        [p.clone(), p],
+        [(-80., 0.), (80., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+        [palette; 2],
+    );
+    m.advance([None, None]);
+    let a = &m.actors[0];
+    (a.state == 0 && m.stats[0].errors == 0 && m.programs[0].action(a.anim).is_some())
+        .then_some(a.anim)
 }

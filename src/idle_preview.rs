@@ -214,12 +214,33 @@ fn references(def: &Def) -> Vec<&str> {
         .take(MAX_FILES)
         .collect()
 }
+fn has_variable_idle(def: &Def) -> bool {
+    let Some(i) = def
+        .sections
+        .iter()
+        .position(|s| state_number(&s.name) == Some(0))
+    else {
+        return false;
+    };
+    def.sections
+        .iter()
+        .skip(i + 1)
+        .take_while(|s| state_controller(&s.name))
+        .any(|s| {
+            value(s, "type").is_some_and(|v| v.eq_ignore_ascii_case("changeanim"))
+                && s.lines.iter().any(|(_, row)| {
+                    let row = row.to_ascii_lowercase();
+                    row.starts_with("trigger") && row.contains("var(")
+                })
+        })
+}
+
 pub(crate) fn discover(
     root: &Path,
     base: &Path,
     def: &Def,
     mut cancelled: impl FnMut() -> bool,
-) -> Result<Vec<i32>, String> {
+) -> Result<(Vec<i32>, bool), String> {
     let mut seen = BTreeSet::<PathBuf>::new();
     let mut total = 0usize;
     for reference in references(def) {
@@ -255,11 +276,12 @@ pub(crate) fn discover(
         if bytes.contains(&0) {
             continue;
         }
-        if let Some(hints) = state_hints(&Def::parse(&String::from_utf8_lossy(&bytes))) {
-            return Ok(hints);
+        let script = Def::parse(&String::from_utf8_lossy(&bytes));
+        if let Some(hints) = state_hints(&script) {
+            return Ok((hints, has_variable_idle(&script)));
         }
     }
-    Ok(vec![])
+    Ok((vec![], false))
 }
 
 #[cfg(test)]

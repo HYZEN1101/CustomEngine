@@ -531,6 +531,8 @@ impl fmt::Display for ScriptStats {
 #[derive(Debug)]
 pub struct CharacterScripts {
     pub manifest: PathBuf,
+    pub character_name: Option<String>,
+    pub author_name: Option<String>,
     pub files: Vec<ScriptFile>,
     pub states: Vec<StateBlock>,
     pub state_index: BTreeMap<i32, Vec<usize>>,
@@ -617,6 +619,14 @@ impl CharacterScripts {
         }
         let mut out = Self {
             manifest: manifest.clone(),
+            character_name: def
+                .get("info", "name")
+                .filter(|s| s.len() <= 1024)
+                .map(str::to_owned),
+            author_name: def
+                .get("info", "author")
+                .filter(|s| s.len() <= 1024)
+                .map(str::to_owned),
             files: Vec::new(),
             states: Vec::new(),
             state_index: BTreeMap::new(),

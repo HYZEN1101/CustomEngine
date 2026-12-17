@@ -19,6 +19,7 @@ use custom_engine::{
     menu::Menu,
     palette::load_bank,
     preview_data::{self, Kind},
+    round_runtime::RoundTiming,
     script::CharacterScripts,
     sprite_file::{ArchiveCache, Id},
     stage_scene::{BattleSurface, StageDefinition, StageScene, project_origin},
@@ -46,6 +47,7 @@ struct Request {
     fighters: [PathBuf; 2],
     palettes: [Option<u16>; 2],
     stage: PathBuf,
+    motif: Option<PathBuf>,
 }
 impl Request {
     fn from_menu(root: &Path, catalog: &Catalog, menu: &Menu) -> Result<Self, String> {
@@ -65,6 +67,7 @@ impl Request {
             fighters: [fighter(0)?, fighter(1)?],
             palettes: menu.fighter_palettes,
             stage,
+            motif: Some(catalog.motif.clone()),
         })
     }
 }
@@ -81,6 +84,8 @@ struct Assets {
     script_errors: [Option<String>; 2],
     runtime: [Option<Arc<RuntimeProgram>>; 2],
     action_visuals: [Option<Arc<ActionVisuals>>; 2],
+    round_timing: RoundTiming,
+    round_source: String,
 }
 fn load_fighter(
     root: &Path,
@@ -255,6 +260,36 @@ fn load(
             }
         }
     }
+    // The motif chooses the fight definition. Resolve inside the content
+    // root and parse on the asset worker, never in the frame loop.
+    let fight_path = request
+        .motif
+        .as_ref()
+        .and_then(|motif| {
+            let def = Def::load(motif).ok()?;
+            let reference = def.get("files", "fight").unwrap_or("fight.def");
+            [motif.parent()?, request.root.as_path()]
+                .into_iter()
+                .find_map(|base| {
+                    resolve(&request.root, base, reference)
+                        .ok()
+                        .filter(|p| p.is_file())
+                })
+        })
+        .or_else(|| resolve(&request.root, &request.root, "data/fight.def").ok());
+    let (round_timing, round_source) = fight_path
+        .as_ref()
+        .and_then(|path| {
+            Def::load(path)
+                .ok()
+                .map(|def| (RoundTiming::from_def(&def), path.display().to_string()))
+        })
+        .unwrap_or_else(|| {
+            (
+                RoundTiming::default(),
+                "default lab timing (fight.def unavailable)".into(),
+            )
+        });
     Ok(Assets {
         fighters: [first, second],
         palettes: request.palettes,
@@ -268,6 +303,8 @@ fn load(
         script_errors,
         runtime,
         action_visuals,
+        round_timing,
+        round_source,
     })
 }
 struct Info {
@@ -357,6 +394,7 @@ pub struct Workbench<'a> {
     command_debug: bool,
     collision_debug: bool,
     live_enabled: bool,
+    round_enabled: bool,
     live: Option<LiveMatch>,
     live_diagnostics: usize,
     last_states: [i32; 2],
@@ -429,6 +467,7 @@ impl<'a> Workbench<'a> {
             command_debug: false,
             collision_debug: false,
             live_enabled: false,
+            round_enabled: false,
             live: None,
             live_diagnostics: 0,
             last_states: [0; 2],
@@ -532,7 +571,15 @@ impl<'a> Workbench<'a> {
             Keycode::F10 => self.collision_debug = !self.collision_debug,
             Keycode::F9 => {
                 if self.assets.is_some() {
-                    self.live_enabled = !self.live_enabled;
+                    self.live_enabled = !self.live_enabled || self.round_enabled;
+                    self.round_enabled = false;
+                    self.reset = true;
+                }
+            }
+            Keycode::F12 => {
+                if self.assets.is_some() {
+                    self.live_enabled = true;
+                    self.round_enabled = true;
                     self.reset = true;
                 }
             }
@@ -697,13 +744,35 @@ impl<'a> Workbench<'a> {
                         let scales = std::array::from_fn(|i| {
                             f64::from(a.stage.localcoord().0 / a.fighters[i].geometry.local_width)
                         });
-                        let mut live = LiveMatch::new(
-                            [p.clone(), q.clone()],
-                            s.positions,
-                            s.facing,
-                            scales,
-                            std::array::from_fn(|i| a.fighters[i].stance.action),
-                        );
+                        let programs = [p.clone(), q.clone()];
+                        let idle = std::array::from_fn(|i| a.fighters[i].stance.action);
+                        let palettes = std::array::from_fn(|i| {
+                            a.fighters[i].palette.chosen(a.palettes[i]).unwrap_or(1)
+                        });
+                        let mut live = if self.round_enabled {
+                            log.info(format!(
+                                "Round start timing: {:?} from {}",
+                                a.round_timing, a.round_source
+                            ));
+                            LiveMatch::new_round(
+                                programs,
+                                s.positions,
+                                s.facing,
+                                scales,
+                                idle,
+                                palettes,
+                                a.round_timing,
+                            )
+                        } else {
+                            LiveMatch::new_with_palettes(
+                                programs,
+                                s.positions,
+                                s.facing,
+                                scales,
+                                idle,
+                                palettes,
+                            )
+                        };
                         live.set_stage_bounds(a.layout.reachable_bounds());
                         Some(live)
                     }
@@ -774,7 +843,17 @@ impl<'a> Workbench<'a> {
                         } else {
                             a.layout.reachable_bounds()
                         });
+                        let old_phase = live.round_phase();
                         live.advance(frames);
+                        if live.round_mode() && old_phase != live.round_phase() {
+                            log.info(format!(
+                                "ROUND tick {}: {} -> {} (RoundState={})",
+                                live.tick,
+                                old_phase.label(),
+                                live.round_phase().label(),
+                                live.round_phase().state()
+                            ));
+                        }
                         for i in 0..2 {
                             let actor = &live.actors[i];
                             s.positions[i] = live.stage_position(i);
@@ -867,7 +946,7 @@ impl<'a> Workbench<'a> {
                             visuals,
                             program,
                             actor.anim,
-                            actor.anim_elapsed,
+                            actor.render_elapsed(),
                             local.0,
                             s.positions[i],
                             s.facing[i],
@@ -1032,7 +1111,17 @@ impl<'a> Workbench<'a> {
             8.,
             &format!(
                 "BATTLE {} | {} | {}",
-                if paused { "PAUSED" } else { "VISUAL TEST" },
+                if paused {
+                    "PAUSED"
+                } else if let Some(live) = &self.live {
+                    if live.round_mode() {
+                        live.round_phase().label()
+                    } else {
+                        "LIVE TEST"
+                    }
+                } else {
+                    "VISUAL TEST"
+                },
                 if self.cpu {
                     "CPU REFERENCE"
                 } else if self.backend.is_empty() {
@@ -1093,16 +1182,23 @@ impl<'a> Workbench<'a> {
                 )?;
             }
         }
-        if let Some(live) = &self.live {
+        if (self.debug || self.command_debug)
+            && let Some(live) = &self.live
+        {
             canvas.set_draw_color(Color::RGB(17, 23, 32));
             canvas
-                .fill_rect(FRect::new(0., 248., 640., 55.))
+                .fill_rect(FRect::new(0., 64., 640., 50.))
                 .map_err(|e| e.to_string())?;
             label(
                 canvas,
                 12.,
-                252.,
-                "LIVE STATE / PHYSICS | F9 EXIT | F10 BOXES",
+                68.,
+                &format!(
+                    "{} RS{} T{} | F9 LAB F12 ROUND",
+                    live.round_phase().label(),
+                    live.round_phase().state(),
+                    live.round_phase_ticks()
+                ),
                 76,
             )?;
             for (i, actor) in live.actors.iter().enumerate() {
@@ -1114,7 +1210,7 @@ impl<'a> Workbench<'a> {
                 label(
                     canvas,
                     12.,
-                    266. + i as f32 * 12.,
+                    82. + i as f32 * 12.,
                     &format!(
                         "P{} ST {} T {} A {} C {} PH {} Y {:.1} V {:.1},{:.1} {}",
                         i + 1,
@@ -1173,17 +1269,17 @@ impl<'a> Workbench<'a> {
         if self.command_debug {
             canvas.set_draw_color(Color::RGB(17, 23, 32));
             canvas
-                .fill_rect(FRect::new(0., 303., 640., 71.))
+                .fill_rect(FRect::new(0., 116., 640., 71.))
                 .map_err(|e| e.to_string())?;
             label(
                 canvas,
                 12.,
-                307.,
+                120.,
                 "CMD DEBUG | INPUT / ACTIVE / LAST MATCH",
                 76,
             )?;
             for (i, state) in self.command_states.iter().enumerate() {
-                let y = 321. + i as f32 * 25.;
+                let y = 134. + i as f32 * 25.;
                 if let Some(c) = state {
                     let facing = self.state.as_ref().map_or(1, |s| s.facing[i]);
                     let active = c.active_names().take(4).collect::<Vec<_>>().join(", ");
@@ -1304,7 +1400,7 @@ impl<'a> Workbench<'a> {
             canvas,
             12.,
             451.,
-            "WASD P1 ARROWS P2 F3 CAM F8 CMD F9 STATE F10 BOX",
+            "WASD P1 ARROWS P2 F8 CMD F9 LAB F10 BOX F12 ROUND",
             66,
         )?;
         label(
@@ -1360,6 +1456,17 @@ mod tests {
             ));
             std::fs::create_dir_all(root.join("chars")).unwrap();
             std::fs::create_dir_all(root.join("stages")).unwrap();
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            std::fs::write(
+                root.join("data/system.def"),
+                "[Files]\nfight=round-fixture.def",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("data/round-fixture.def"),
+                "[Round]\nstart.waittime=2\nintro.time=3\nctrl.time=2",
+            )
+            .unwrap();
             // Original tiny SFF2 tile, one indexed opaque pixel. Use it for
             // an idle actor with two ACT colors and for a tiled background.
             let mut b = vec![0; 121];
@@ -1457,6 +1564,15 @@ mod tests {
         let request = Request::from_menu(&f.0, &catalog, &menu).unwrap();
         let assets = load(request, &ArchiveCache::default(), None, &|| false).unwrap();
         assert!(Arc::ptr_eq(&assets.fighters[0], &assets.fighters[1]));
+        assert_eq!(
+            assets.round_timing,
+            RoundTiming {
+                start_wait: 2,
+                intro_wait: 3,
+                control_wait: 2
+            }
+        );
+        assert!(assets.round_source.ends_with("round-fixture.def"));
         assert!(Arc::ptr_eq(
             assets.scripts[0].as_ref().unwrap(),
             assets.scripts[1].as_ref().unwrap()
@@ -1608,6 +1724,26 @@ mod tests {
         assert!(b.collision_debug);
         assert_eq!(b.live.as_ref().unwrap().stats[0].errors, 0);
         assert_eq!(b.live.as_ref().unwrap().actors[0].state, 0);
+        // The paused round mode reads the motif's actual waits, steps
+        // through all phases, resets and returns to the immediate lab.
+        b.key(Keycode::F12);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert!(b.live.as_ref().unwrap().round_mode());
+        assert_eq!(b.live.as_ref().unwrap().round_phase().state(), 0);
+        for _ in 0..8 {
+            b.key(Keycode::N);
+            b.draw(&mut canvas, &mut log).unwrap();
+        }
+        assert_eq!(
+            b.live.as_ref().unwrap().round_phase(),
+            custom_engine::round_runtime::RoundPhase::Active
+        );
+        b.key(Keycode::R);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert_eq!(b.live.as_ref().unwrap().round_phase().state(), 0);
+        b.key(Keycode::F9);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert!(!b.live.as_ref().unwrap().round_mode());
         b.key(Keycode::F9);
         b.draw(&mut canvas, &mut log).unwrap();
         assert!(b.live.is_none());
@@ -1667,6 +1803,7 @@ mod tests {
                 fighters: [first, second],
                 palettes: [Some(1), Some(2)],
                 stage: path("CE_BATTLE_STAGE"),
+                motif: None,
             },
             &ArchiveCache::default(),
             None,

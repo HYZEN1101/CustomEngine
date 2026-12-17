@@ -1,0 +1,126 @@
+# Legacy-format compatibility: independent Rust runtime
+
+Reference snapshots studied:
+- MUGEN Unleashed, https://github.com/zxmarcos/mugen-unleashed, commit cc94cfe.
+  Behavioral reference only: char.c, playerstate.c, statedef.c, trigger.c and
+  globals.c. Decompiled proprietary code does not provide a blanket license
+  to copy or redistribute the original engine; no such code is included.
+- Ikemen GO, https://github.com/ikemen-engine/Ikemen-GO, commit 0319e5b.
+  MIT-licensed engine implementation; especially char.go, compiler.go,
+  bytecode.go and anim.go. MIT notice retained in third-party-notices.txt.
+  Used to cross-check movement selection, state flow, timing and aliases.
+- User-supplied Cadio and Infernox scripts, read locally without modifying
+  originals. They are not included in this patch or executable.
+
+The Rust scheduler is independently implemented. Neither reference is a
+linked dependency or bundled engine. The target remains a single executable
+that loads the user's authorized content. Neither reference alone establishes
+exact compatibility; behavior must be checked against real legacy content.
+
+## Scope of this pass
+
+- Authored common StateDefs, not hardcoded walking speed or graphics.
+- Controller ordering, transition chains, state-entry overrides and
+  display-clock alignment. Limits (64 script transitions, 2,048 controller
+  visits, 65,536 expression steps per actor per tick) are explicit safety
+  choices; legacy pathological behavior is intentionally not reproduced.
+- Two-root single mode only; names and partner presence use actual loaded
+  metadata/root count. No multiplayer/team simulation or fabricated helpers.
+- Velocity aliases cover common authored movement data. Other constants,
+  localcoord rounding, exact AIR edge cases, trigger evaluation/persistence,
+  collision push and scheduling are still subject to future parity tests.
+- Infernox uses an intro-spawned helper to choose its idle animation. This
+  milestone does not fake the helper, skip its guard, or force animation 0.
+
+## Testing
+
+Run cargo test as usual. Optional read-only local script test (PowerShell):
+    $env:CE_COMPAT_ROOT = "C:\Your\KOFM Selected Roster"
+    $env:CE_COMPAT_DEF = "chars\Cadio-CKOFM\Cadio-CKOFM.def"
+    cargo test --locked --target x86_64-pc-windows-msvc --test state_runtime real_roster_locomotion -- --ignored --nocapture
+
+Set CE_COMPAT_DEF to the actual relative DEF path for Infernox to repeat.
+This particular regression traces 12 neutral ticks, fixed forward/backward
+holds, release, crouch and jump/landing. It assumes a controllable character
+with authored common states. It does not test hits, helpers, full battle
+lifecycle or GPU rendering. F9 in the workbench enables live simulation;
+F2/F8 show state and command traces, F10 shows geometry.
+
+Next: audit unsupported-controller and trigger coverage; implement round/intro
+execution and helper lifetime, entity-owned clocks and redirects; then
+evaluate hit/guard resolution, pauses, custom states, effects and AI against
+both references and representative local content.
+
+## 4E2 follow-up: configuration-dependent idle
+
+Both reference engines start a round at StateDef 5900. The lab now
+executes the immediate 5900/5901 chain before bypassing intros. This
+covers a subset of first-round configuration, not the full lifecycle.
+The StateDef S/I/N defaults and VarRangeSet range defaults were checked
+against Unleashed statedef.c/sctrl.c and Ikemen GO compiler/runtime.
+AIR numeric-prefix handling was checked against Unleashed anim.c; the
+specific glued-header recovery does not modify the original AIR or
+deduplicate normally repeated animation frames.
+
+
+## AIR trigger clock (4E3)
+
+Cross-checked the finite-loop timing of both reference snapshots:
+the action end is observable by the trigger phase before the animation
+update wraps the timeline. The independent Rust timeline now distinguishes
+that trigger boundary from the displayed frame. A loop-start element
+therefore does not spuriously report elapsed zero when it wraps, but
+later element starts remain visible. Finite AnimTime=0 still reports
+each end of cycle. Held animations and rendering are unchanged.
+The Orochi-HY StateDef 105 backdash regression exercises the real CMD
+double tap and authored motion, gravity and landing on both roots.
+This is a targeted finite-loop fix; other AIR edge cases and combat
+triggers remain subject to compatibility tests.
+
+## Round and entity lifecycle audit (4F1)
+
+Target is MUGEN's observable first-round state machine. References are
+the pinned local snapshots listed above, not runtime dependencies.
+
+| Observable behavior | Unleashed reference | IKEMEN reference | Rust coverage |
+| --- | --- | --- | --- |
+| First-round reset and initial state | matchload.c Round_Reset | system.go reset | 5900 requested on both roots, selected palettes intact |
+| RoundState zero until start wait | round.c Round_RunState | system.go roundState/stepRoundState | F12 fixed-tick clock |
+| Intro assertion | round.c Round_RunState, sctrl.c AssertSpecial | system.go stepRoundState | reset shared quiet countdown using previous tick's assertions |
+| Fight call/ordinary control | round.c Round_RunState, matchload.c Round_PlacePlayers | system.go stepRoundState | MUGEN: state 2 starts at fight call, Ctrl released after ctrl.time |
+| Intro skip | round.c Round_RunState | system.go intro skip logic | F9 separate immediate lab, not exact skip |
+| Player update ordering | round.c tick update loops | char.go character action scheduler | existing deterministic root order; attack-first/child ordering still pending |
+| Helper creation | helper.c Helper_Create | char.go newHelper/helperInit | not implemented |
+| Destruction, recursive children | helper.c Helper_Remove | char.go destroySelf | not implemented |
+| NumHelper, ID resolution | trigger.c helper-related cases | char.go numHelper/helperTrigger | zero actual helpers; entity redirection pending |
+| Round end and later-round reset | round.c/matchload.c | system.go stepRoundState/reset | not implemented |
+
+Round-state transitions occur before the root update frame; the intro
+assertion is collected independently on both roots, then consumed before
+the next tick. The fight call restores spawn positions, zero velocity and
+initial facing. At control release, the engine enables Ctrl and requests
+own StateDef 0 only if the actor is not already there. The existing
+per-actor limits, negative passes and positive-state transition chain
+are unchanged. An explicit minimum one-tick initialization window,
+zero-duration intro assertion hold, 36,000-tick configuration bound and
+defaults 30/70/30 are diagnostic safety/fallback decisions, not asserted
+byte-for-byte parity. No round timer or win handling exists.
+
+The next entity pass needs a bounded stable-ID arena, separate root and
+parent ownership, shared immutable runtime programs/assets, independent
+helper state/animation/variable/persistence and RNG clocks, deterministic
+same-tick spawn scheduling under one total budget, proper helper-ID vs
+entity-ID lookup, and removal visible immediately to later NumHelper
+queries. Actor destruction must release links and optionally recurse;
+do not substitute fake helper counts or force idle animation when a
+helper-dependent guard fails. Helper rendering, binding, hit/target and
+effects semantics will be validated separately.
+
+Tests: synthetic exact 20-tick first-round phase trace with a delayed
+5900 entry, different intro durations on both roots, palette variables,
+spawn reset, control delay, post-release CMD and deterministic restart;
+zero/malformed/extreme timing fixture; local Orochi-HY mixed palettes
+with real state 191, return to control, previous movement/backdash and
+attack regressions. The SDL dummy test covers F12, pause-step, R and F9
+plus motif timing resolution. This proves internal regression behavior,
+not tick-by-tick execution against an original executable.

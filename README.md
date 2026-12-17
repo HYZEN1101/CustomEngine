@@ -1,5 +1,5 @@
-# Custom Engine — Phase 4E
-Version 0.4.5. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4F1
+Version 0.4.9. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The opt-in state workbench executes a bounded subset of character scripts. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -668,7 +668,7 @@ counts. No source files are modified. Re-run the command audit to check
 coverage; contradictory AI-only sequences still require separate compatibility
 work.
 
-## Phase 4D — Opt-in live state lab (v0.4.4)
+## Phase 4D — Opt-in live state lab (v0.4.4, historical; see 4E1 below)
 
 The visual workbench still starts in its previous idle/manual-motion mode.
 Enter Match Preview, press Enter to open the workbench, then **F9** to reset
@@ -731,7 +731,7 @@ Phase 4E will build on it rather than treating this subset as compatibility
 certification.
 
 
-## Phase 4E — Movement and AIR collision geometry (v0.4.5)
+## Phase 4E — Movement and AIR collision geometry (v0.4.5, historical; see 4E1 below)
 
 Enter a battle workbench and press F9 to enable the live state lab. Use WASD
 (P1) and the arrow keys (P2); the characters' own CMD and CNS determine which
@@ -782,3 +782,104 @@ reference renderer; F9 returns to the idle-only visual workbench.
 
 The next milestone is concrete combat contact and hit reactions, not
 claiming compatibility based on the presence of collision boxes.
+
+## Phase 4E1 — Native movement and state scheduling compatibility (v0.4.6)
+
+The live workbench still starts in the visual mode; press F9 to opt in. F2
+or F8 shows live state diagnostics; both overlays are hidden by default.
+F10 remains geometry-only. The engine selects authored common states 20
+(walk), 40 (jump), 45 (air jump), 10 (crouch), 12 (stand), and 0 (brake)
+when the actor permits them; the character defines velocity and animation.
+No forced movement fallback if a state is absent. Supported movement
+AssertSpecial flags can disable these native actions. No fake AI inputs.
+
+All three negative blocks run independently in order. A ChangeState ends
+that block's remaining controllers, but not later blocks. The destination
+StateDef is initialized before executing that positive state's controllers.
+Positive transitions chain in the same tick, up to 64 script transitions
+within the existing per-tick work budget. Landing in automatic A physics
+executes StateDef 52 on the crossing tick; custom physics N and state 105
+remain script-owned. The rendered AIR frame and collision geometry use the
+same evaluated tick. Added selected scalar/vector velocity aliases,
+AnimElemNo, entry facep2/poweradd and two-root identity/team queries.
+
+Cadio and Infernox local movement regression: walk forward and backward,
+crouch/release, jump and return to ground. Infernox's idle restoration
+depends on an intro-created helper (not implemented); movement may leave
+its previous animation visible on returning to StateDef 0. No changes
+to authored scripts. F9 remains a diagnostic, not a functional match.
+
+See [compatibility notes](docs/COMPATIBILITY.md) for both references, test
+scope and remaining barriers. The next priority is round/intro execution,
+helper lifecycle and state ownership; hit resolution follows after this
+foundation is stable.
+
+## Phase 4E2 — Palette-conditioned idle restoration (v0.4.7)
+
+The F9 lab now performs one bounded, time-zero pass through authored
+StateDef 5900/5901 initialization before entering StateDef 0. It retains
+configuration variables (including VarRangeSet), uses the selected PalNo,
+and stops at the exit to intro or another state. This is **not** a full
+round, intro or helper runtime. A configuration chain that does not exit
+within the pass is diagnosed. R resets the same selected palette.
+
+StateDef defaults now match legacy standing/idle/no-physics rules when
+type/movetype/physics are omitted; explicit U still retains the old field.
+The AIR reader retains a valid numeric duration when a duplicate action
+header has accidentally been appended to that frame's duration, as in
+the supplied Orochi-HY AIR. The source remains unchanged.
+
+If a StateDef 0 ChangeAnim condition refers to variables, the background
+preview worker may run a narrow metadata-only configuration probe with
+the DEF's default palette. The result is a stance hint, not full gameplay.
+Explicit preview actions still win, and uncertain probes fall back to
+existing hints. Menu portraits currently share one stance per fighter;
+only the F9 live match resolves animation separately for each selected
+palette.
+
+Local regression: Orochi-HY uses action 1 on palettes 1–6 and action 0
+on palettes 7–12, as authored in 06_Config.txt. Tests cover palettes 1,
+4, 7 and 12, movement, normal attack entry and return, and decoding
+all frames of the corrected action 1. Combat/effects are still incomplete.
+
+
+## Phase 4E3 — AIR loop boundary timing (v0.4.8)
+
+The live script clock reports the finite action end once per cycle
+before wrapping. AnimElem and AnimElemTime now agree with AnimTime
+at that boundary; rendering still wraps to the authored LoopStart
+sprite on schedule. This prevents time-zero launch controllers on
+the loop-start element from executing repeatedly and trapping
+fighters in scripted movement such as backdashes.
+
+The Orochi-HY local regression now enters StateDef 105 through the
+actual double-back CMD input on both mirrored fighters, waits for
+authored StateDef 106 landing and checks return to the selected
+palette's idle with neutral vertical position and control restored.
+No character-specific override, automatic forced landing, or content
+edit is used. The full round and combat runtime remains pending.
+
+## Phase 4F1 — Scripted first-round start (v0.4.9)
+
+F12 opens the first-round lab (or starts it again); R resets the current
+lab mode and F9 returns to the existing immediate-movement lab. F2 shows
+the round state, phase clock, state number, animation and Ctrl for both
+roots. Space pauses; N steps exactly one simulation tick.
+
+The loader reads the active motif's [Files] fight definition and its
+[Round] start.waittime, intro.time and ctrl.time, with bounded defaults
+30/70/30 if unavailable. The round runs StateDef 5900 and authored follow-up
+states over real ticks, rather than performing the immediate-mode
+time-zero configuration probe. Both players' reasserted intro flags hold
+the shared announcement clock. The stage spawn positions/facings are
+restored at the fight call; RoundState becomes 2 before control release
+after ctrl.time (MUGEN rather than IKEMEN's delayed RoundState 2).
+No new asset budget or library dependency.
+
+This is a first-round lifecycle diagnostic, not a rendered fight.def
+announcement, full round simulator, or helper/effect runtime. There is
+no KO, timer expiry, later-round or team progression. Native movement
+waits for ACTIVE; authored scripts still have their own Ctrl/command
+semantics. If an intro depends on helpers or other unsupported
+controllers it may remain in INTRO. A long hold is diagnosed rather than
+silently skipping it. Use F9 for movement testing in that case.

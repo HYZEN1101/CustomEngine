@@ -17,6 +17,7 @@ pub mod portrait;
 pub mod preview_data;
 pub mod preview_disk;
 pub mod preview_jobs;
+pub mod round_runtime;
 pub mod scene;
 pub mod script;
 pub mod sff;

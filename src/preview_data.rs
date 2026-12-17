@@ -144,9 +144,9 @@ impl Prepared {
         &self.def
     }
 
-    /// Select literal idle hints without running character states. The first
-    /// candidate is the declared round-one stance, action 0 is the safe
-    /// conventional fallback. Explicit overrides are authoritative.
+    /// Select literal idle hints or, for variable-selected idle states,
+    /// a bounded default-palette configuration probe. Action 0 remains
+    /// the conventional fallback. Explicit preview overrides win.
     pub fn portrait_candidates(
         &self,
         root: &Path,
@@ -197,7 +197,34 @@ impl Prepared {
                 .manifest
                 .parent()
                 .ok_or("Manifest has no parent directory")?;
-            let mut ids = crate::idle_preview::discover(root, base, &self.def, &mut cancelled)?;
+            let (mut ids, config_dependent) =
+                crate::idle_preview::discover(root, base, &self.def, &mut cancelled)?;
+            if config_dependent {
+                // Preview assets share a stance across palettes: approximate
+                // the DEF's default slot. Live matches use each actual PalNo.
+                let palette = self
+                    .def
+                    .get("info", "pal.defaults")
+                    .into_iter()
+                    .flat_map(|v| v.split(','))
+                    .filter_map(|v| v.trim().parse::<u16>().ok())
+                    .find(|v| (1..=12).contains(v))
+                    .unwrap_or(1);
+                let cancel = std::cell::RefCell::new(&mut cancelled);
+                if let Some(id) = crate::state_runtime::configured_idle_action(
+                    root,
+                    &self.manifest,
+                    &air,
+                    palette,
+                    &|| (cancel.borrow_mut())(),
+                ) {
+                    ids.retain(|v| *v != id);
+                    ids.insert(0, id);
+                }
+            }
+            if cancelled() {
+                return Err("Cancelled".into());
+            }
             if !ids.contains(&0) {
                 ids.push(0);
             }
