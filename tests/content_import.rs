@@ -1,25 +1,14 @@
+mod support;
 use custom_engine::{
     catalog::{Catalog, resolve},
     sff::Archive,
 };
-use std::{
-    fs,
-    path::PathBuf,
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::PathBuf, process::Command};
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "custom-engine-content-{}-{now}",
-            std::process::id()
-        ));
+        let root = support::reserve_temp("custom-engine-content");
         fs::create_dir_all(root.join("data")).unwrap();
         fs::create_dir_all(root.join("chars/Test Fighter")).unwrap();
         fs::create_dir_all(root.join("stages")).unwrap();

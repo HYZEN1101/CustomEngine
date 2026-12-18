@@ -180,3 +180,54 @@ hop on early Up release. Her gravity remains the authored .44. The patch
 restores the distinction between tap and held jumps. The authored -2
 variable writes still follow -3, so no fabricated extra acceleration is
 applied. Actual hit immunity and visual effects are outside this phase.
+
+### Phase 4F2 independent direct-contact pass
+
+Behavioral study of the two local reference snapshots cross-checked collision
+eligibility, HitDef state lifetime, hitpause, and GetHitVar timing. The original
+Rust implementation uses a bounded two-root snapshot and two separate passes
+for attacker rewards and defender reactions. Unlike a complete runtime it
+does not yet implement hit priorities, guard, target lists, ReversalDef,
+throws, helpers, projectiles or custom state ownership. No proprietary
+code or data is copied. Authored common hit states execute through the same
+scheduler as other states; unavailable controllers remain diagnostic.
+
+### Phase 4F2 startup hotfix (0.4.14)
+
+Battle entry now creates one live combat runtime automatically, with the
+authored startup phases; Enter skips the intro by restarting active combat
+using the existing bounded configuration bootstrap. Neither F1 information
+nor F2 collision boxes alters simulation. The visual-only movement test
+remains an internal renderer regression harness, not a playable UI mode.
+Parallel test directories are allocated with atomic serials and exclusive
+creation; this eliminates the coarse clock-resolution collision pattern
+possible on Windows. This is not a change to hit priority, guard, helpers
+or other deferred compatibility features.
+
+### Phase 4F2 knockdown recovery (0.4.15)
+
+Independent review of the local reference implementations' common-state update
+behavior established that 5110's countdown and automatic change to 5120 are
+engine-owned, not necessarily specified in common CNS. The runtime now updates
+that countdown after authored controllers; actual 5120 initialization and exit
+remain authored. A life-zero actor never takes the native get-up path. Stored
+fall velocity, recoverability, duration, fall damage and count are available
+to the author through standard fall operators. PosFreeze preserves position
+without stopping state/animation time. Repeated bounce timing is tracked;
+full down-hit routing, fall defence multipliers, guard, KO round resolution,
+helper and projectile mechanics remain incomplete. No character files are
+modified.
+
+### Phase 4F2 state entry (0.4.16)
+
+The local behavioral references both permit a single StateDef velocity
+component, leaving the other component unchanged. Treating every such state
+as invalid blocked legitimate commands before any action or HitDef executed.
+The original Rust parser now compiles the supplied component independently.
+Optional movement/friction/bounce and recovery constants omitted by legacy CNS
+files are resolved using MUGEN's default values (dimensioned values follow
+the character's local width; multipliers remain dimensionless). Explicit
+character values still take precedence. The user-provided Akuma HY script
+regression confirms five standing attacks, roll, four crouching attacks, and
+authored CD/sweep recovery. This does not implement special-move projectiles,
+helpers, throws, audiovisual effects, or all other missing controllers.

@@ -534,6 +534,7 @@ pub struct CharacterScripts {
     pub manifest: PathBuf,
     pub character_name: Option<String>,
     pub author_name: Option<String>,
+    pub local_width: f32,
     pub files: Vec<ScriptFile>,
     pub states: Vec<StateBlock>,
     pub state_index: BTreeMap<i32, Vec<usize>>,
@@ -628,6 +629,7 @@ impl CharacterScripts {
                 .get("info", "author")
                 .filter(|s| s.len() <= 1024)
                 .map(str::to_owned),
+            local_width: crate::battle::FighterGeometry::parse(&def, None).local_width,
             files: Vec::new(),
             states: Vec::new(),
             state_index: BTreeMap::new(),

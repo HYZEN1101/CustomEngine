@@ -1,3 +1,4 @@
+mod support;
 use custom_engine::{
     catalog::Def,
     command::{CommandBank, CommandState, InputFrame, button_bit},
@@ -12,15 +13,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 struct Fixture(PathBuf);
 impl Fixture {
     fn new(cns: &str, common: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "ce-state-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
+        let root = support::reserve_temp("ce-state");
         fs::write(
             root.join("test.def"),
             "[Info]\nname=Fixture\nauthor=Test Author\n[Files]\ncns=test.cns\nst=test.cns\ncmd=test.cmd\nstcommon=common.cns",
@@ -1779,4 +1772,585 @@ value=0
     assert_eq!(m.actors[0].state, 200);
     assert_eq!(m.actors[0].position[0], x + 4.);
     assert_eq!(var(&m, 0, 0), 7);
+}
+
+const COMBAT_AIR: &str = r#"
+[Begin Action 0]
+Clsn2Default: 1
+Clsn2[0] = -12,-35,12,0
+0,0,0,0,-1
+[Begin Action 200]
+Clsn1Default: 1
+Clsn1[0] = 0,-30,55,-2
+Clsn2Default: 1
+Clsn2[0] = -12,-35,12,0
+0,0,0,0,12
+[Begin Action 5000]
+Clsn2Default: 1
+Clsn2[0] = -12,-35,12,0
+0,0,0,0,-1
+"#;
+const COMBAT_CNS: &str = r#"
+[Statedef 0]
+type=S
+movetype=I
+physics=N
+anim=0
+ctrl=1
+[Statedef 200]
+type=S
+movetype=A
+physics=N
+anim=200
+ctrl=0
+[State 200, strike]
+type=HitDef
+trigger1=time=0
+attr=S,NA
+damage=100,0
+pausetime=3,4
+ground.velocity=-2
+ground.hittime=5
+ground.slidetime=4
+getpower=75
+givepower=25
+[State 200, confirmed]
+type=VarSet
+trigger1=MoveHit=1
+v=1
+value=1
+[State 200, finish]
+type=ChangeState
+trigger1=AnimTime=0
+value=0
+ctrl=1
+"#;
+const COMBAT_COMMON: &str = r#"
+[Statedef 5000]
+type=S
+movetype=H
+physics=N
+anim=5000
+ctrl=0
+[State 5000, reaction data]
+type=VarSet
+trigger1=time=0
+v=2
+value=GetHitVar(damage)
+[State 5000, recoil]
+type=HitVelSet
+trigger1=HitShakeOver
+persistent=0
+x=1
+y=1
+[State 5000, recover]
+type=ChangeState
+trigger1=HitOver
+value=0
+ctrl=1
+"#;
+
+#[test]
+fn direct_hit_uses_authored_boxes_reaction_and_independent_hitpause() {
+    let f = Fixture::new(COMBAT_CNS, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[1].life, 900);
+    assert_eq!(m.actors[1].state, 5000);
+    assert_eq!(m.actors[0].combat.pause, 3);
+    assert_eq!(m.actors[1].combat.incoming.shake, 4);
+    assert_eq!(m.actors[0].power, 75);
+    assert_eq!(m.actors[1].power, 25);
+    let t = m.actors[0].time;
+    let anim = m.actors[0].anim_elapsed;
+    for _ in 0..3 {
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(m.actors[0].time, t);
+        assert_eq!(m.actors[0].anim_elapsed, anim);
+        assert_eq!(m.actors[1].life, 900);
+    }
+    assert_eq!(var(&m, 1, 2), 100);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(var(&m, 0, 1), 1);
+    for _ in 0..20 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.actors[1].life, 900);
+    assert_eq!(m.actors[1].state, 0);
+    assert_eq!(m.stats[0].hits, 1);
+    assert!(m.actors[1].position[0] > 20.);
+    assert_eq!(
+        [m.stats[0].errors, m.stats[1].errors],
+        [0, 0],
+        "{:?}",
+        m.diagnostics
+    );
+}
+
+#[test]
+fn collision_only_disabled_whiff_and_invulnerability_do_not_damage() {
+    let f = Fixture::new(COMBAT_CNS, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert!(m.attack_overlap(0));
+    assert_eq!(m.actors[1].life, 1000);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    m.actors[1].position[0] = 200.;
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[1].life, 1000);
+    let f = Fixture::new(
+        &format!(
+            "{COMBAT_CNS}\n[Statedef -2]\n[State -2, immunity]\ntype=NotHitBy\ntrigger1=TeamSide=2\nvalue=SCA\ntime=1"
+        ),
+        COMBAT_COMMON,
+    );
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    for buttons in [[button_bit('a'), 0], [0, 0], [0, 0]] {
+        tick(&mut m, &mut c, buttons);
+        assert!(m.attack_overlap(0));
+        assert_eq!(m.actors[1].life, 1000);
+    }
+}
+
+#[test]
+fn simultaneous_strikes_trade_without_order_bias() {
+    let f = Fixture::new(COMBAT_CNS, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'); 2]);
+    for i in 0..2 {
+        assert_eq!(m.actors[i].life, 900);
+        assert_eq!(m.actors[i].state, 5000);
+        assert_eq!(m.actors[i].combat.hits, 1);
+        assert_eq!(m.actors[i].combat.incoming.shake, 4);
+        assert_eq!(m.actors[i].power, 100);
+        assert_eq!(m.stats[i].hits, 1);
+    }
+}
+
+#[test]
+#[ignore = "requires authorized local character scripts and AIR"]
+fn local_direct_combat() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let def = root.join(std::env::var_os("CE_COMPAT_DEF").unwrap());
+    let manifest = Def::load(&def).unwrap();
+    let air = custom_engine::catalog::resolve(
+        &root,
+        def.parent().unwrap(),
+        manifest.get("files", "anim").unwrap(),
+    )
+    .unwrap();
+    let scripts = CharacterScripts::load(&root, &def, &|| false).unwrap();
+    let bank = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+    let trig = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+    let p = Arc::new(
+        RuntimeProgram::build(
+            &scripts,
+            trig,
+            animations(&Def::load(&air).unwrap()),
+            &|| false,
+        )
+        .unwrap(),
+    );
+    let mut hits = 0;
+    for button in ['a', 'b', 'c', 'x', 'y', 'z'] {
+        let mut m = LiveMatch::new(
+            [p.clone(), p.clone()],
+            [(-17., 0.), (17., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        );
+        m.set_combat(true);
+        let mut c = [
+            CommandState::new(bank.clone()),
+            CommandState::new(bank.clone()),
+        ];
+        for _ in 0..10 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        tick(&mut m, &mut c, [button_bit(button), 0]);
+        let mut states = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            tick(&mut m, &mut c, [0, 0]);
+            states.insert(m.actors[0].state);
+        }
+        hits += m.stats[0].hits;
+        eprintln!(
+            "{button}: states {states:?}; hits={} life={}/{} target state={}",
+            m.stats[0].hits, m.actors[1].life, m.actors[1].life_max, m.actors[1].state
+        );
+    }
+    assert!(
+        hits > 0,
+        "no direct strike landed in this local character smoke test"
+    );
+}
+
+#[test]
+fn positive_damage_is_at_least_one_and_nonlethal_damage_leaves_one_hp() {
+    let f = Fixture::new(
+        &format!("[Data]\nlife=10\nattack=1\ndefence=1000\n{}", COMBAT_CNS),
+        COMBAT_COMMON,
+    );
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[1].life, 9);
+    let f = Fixture::new(
+        &format!(
+            "[Data]\nlife=10\n{}",
+            COMBAT_CNS.replace("damage=100,0", "damage=100,0\nkill=0")
+        ),
+        COMBAT_COMMON,
+    );
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[1].life, 1);
+}
+
+#[test]
+fn parallel_fixtures_never_share_scripts_or_paths() {
+    use std::{collections::BTreeSet, sync::Barrier};
+    let barrier = Arc::new(Barrier::new(16));
+    let paths = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..16)
+            .map(|n| {
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    let cns = format!(
+                        "[Statedef 0]\n[State 0, unique]\ntype=VarSet\ntrigger1=1\nv=0\nvalue={n}"
+                    );
+                    let f = Fixture::new(&cns, "");
+                    barrier.wait();
+                    assert_eq!(fs::read_to_string(f.0.join("test.cns")).unwrap(), cns);
+                    let (mut m, mut c) = f.build();
+                    tick(&mut m, &mut c, [0, 0]);
+                    assert_eq!(var(&m, 0, 0), n);
+                    f.0.clone()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<BTreeSet<_>>()
+    });
+    assert_eq!(paths.len(), 16);
+}
+
+// Authored common state 5110 deliberately has NO ChangeState to 5120.
+// The legacy engine owns its countdown. Test the whole flight/bounce/lie/get-up
+// cycle, not merely a synthetic jump from 5110 to idle.
+const FALL_COMMON: &str = r#"
+[Statedef 5000]
+type=S
+movetype=H
+physics=N
+anim=5000
+ctrl=0
+[State 5000, launch]
+type=ChangeState
+trigger1=HitShakeOver
+value=5050
+[Statedef 5050]
+type=A
+movetype=H
+physics=N
+anim=5050
+[State 5050, velocity]
+type=HitVelSet
+trigger1=Time=0
+x=1
+y=1
+[State 5050, gravity]
+type=VelAdd
+trigger1=1
+y=GetHitVar(yaccel)
+[State 5050, recovery info]
+type=VarSet
+trigger1=!!CanRecover
+v=3
+value=GetHitVar(fall.time)
+[State 5050, ground]
+type=ChangeState
+trigger1=Vel Y>0 && Pos Y>=0
+value=5100
+[Statedef 5100]
+type=L
+movetype=H
+physics=N
+anim=5100
+[State 5100, ground]
+type=PosSet
+trigger1=Time=0
+y=0
+[State 5100, impact damage]
+type=HitFallDamage
+trigger1=1
+[State 5100, stay]
+type=PosFreeze
+trigger1=1
+[State 5100, bounce]
+type=ChangeState
+trigger1=Time=2
+value=5160
+[Statedef 5160]
+type=A
+movetype=H
+physics=N
+anim=5160
+[State 5160, velocity]
+type=HitFallVel
+trigger1=Time=0
+[State 5160, record]
+type=VarSet
+trigger1=Time=0
+v=4
+value=floor(Vel Y)
+[State 5160, gravity]
+type=VelAdd
+trigger1=1
+y=GetHitVar(yaccel)
+[State 5160, ground]
+type=ChangeState
+trigger1=Vel Y>0 && Pos Y>=0
+value=5110
+[Statedef 5110]
+type=L
+movetype=H
+physics=N
+anim=5110
+velset=0,0
+[State 5110, ground]
+type=PosSet
+trigger1=Time=0
+y=0
+[State 5110, count]
+type=VarSet
+trigger1=1
+v=5
+value=GetHitVar(recovertime)
+[State 5110, fall count]
+type=VarSet
+trigger1=Time=0
+v=6
+value=GetHitVar(fallcount)
+[Statedef 5120]
+type=S
+movetype=I
+physics=N
+anim=5120
+ctrl=0
+[State 5120, completed]
+type=ChangeState
+trigger1=AnimTime=0
+value=0
+ctrl=1
+"#;
+
+fn fall_fixture(extra: &str) -> Fixture {
+    Fixture::new(
+        &format!(
+            "[Data]\nliedown.time=9\n{}\n",
+            COMBAT_CNS.replace("ground.velocity=-2", &format!("ground.velocity=-2,-3\nfall=1\nfall.yvelocity=-2\nfall.damage=20\nfall.recovertime=4\nyaccel=0.5\n{extra}"))
+        ),
+        FALL_COMMON,
+    )
+}
+
+fn fall_air() -> String {
+    format!(
+        "{COMBAT_AIR}\n[Begin Action 5050]\n0,0,0,0,-1\n[Begin Action 5100]\n0,0,0,0,-1\n[Begin Action 5160]\n0,0,0,0,-1\n[Begin Action 5110]\n0,0,0,0,-1\n[Begin Action 5120]\n0,0,0,0,5"
+    )
+}
+
+#[test]
+fn knockdown_bounce_uses_authored_getup_and_character_liedown_time() {
+    let f = fall_fixture("");
+    let (mut m, mut c) = f.build_with(&fall_air(), [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    let mut visited = Vec::new();
+    let mut lying = 0;
+    for _ in 0..120 {
+        tick(&mut m, &mut c, [0, 0]);
+        let a = &m.actors[1];
+        if visited.last() != Some(&a.state) {
+            visited.push(a.state);
+        }
+        if a.state == 5110 {
+            lying += 1;
+            assert!(!a.ctrl);
+        }
+    }
+    assert_eq!(visited, [5000, 5050, 5100, 5160, 5110, 5120, 0]);
+    assert_eq!(lying, 9);
+    assert_eq!(m.actors[1].life, 880);
+    assert!(var(&m, 1, 3) >= 4);
+    assert_eq!(var(&m, 1, 4), -2);
+    assert_eq!(var(&m, 1, 5), 0);
+    assert_eq!(var(&m, 1, 6), 1);
+    assert_eq!(m.actors[1].combat.incoming.fall_count, 0);
+    assert!(!m.actors[1].combat.incoming.fall);
+    assert!(m.actors[1].ctrl);
+    assert_eq!(m.actors[1].position[1], 0.);
+    assert_eq!(m.stats[1].errors, 0, "{:?}", m.diagnostics);
+}
+
+#[test]
+fn knockdown_does_not_get_up_after_fatal_fall_and_recovery_can_be_disabled() {
+    let f = fall_fixture("fall.recover=0");
+    let (mut m, mut c) = f.build_with(&fall_air(), [1., 1.]);
+    m.set_combat(true);
+    m.actors[1].life = 110;
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    for _ in 0..120 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.actors[1].life, 0);
+    assert_eq!(m.actors[1].state, 5110);
+    assert!(!m.actors[1].ctrl);
+    assert_eq!(var(&m, 1, 3), 0);
+    assert_eq!(m.stats[1].errors, 0, "{:?}", m.diagnostics);
+}
+
+#[test]
+fn scalar_statedef_velocity_sets_x_and_preserves_y() {
+    for (value, expected) in [
+        ("0", [0., -3.]),
+        ("ifelse(1,2,4)", [2., -3.]),
+        ("0,0", [0., 0.]),
+    ] {
+        let f = Fixture::new(
+            &format!(
+                r#"
+[Statedef 0]
+type=A
+physics=N
+anim=0
+ctrl=1
+[Statedef 200]
+type=A
+movetype=A
+physics=N
+anim=200
+ctrl=0
+velset={value}
+"#
+            ),
+            "",
+        );
+        let (mut m, mut c) = f.build();
+        m.actors[0].velocity = [5., -3.];
+        m.actors[0].position[1] = -20.;
+        tick(&mut m, &mut c, [button_bit('a'), 0]);
+        assert_eq!(m.actors[0].state, 200, "{value}: {:?}", m.diagnostics);
+        assert_eq!(m.actors[0].velocity, expected);
+        assert_eq!(m.stats[0].errors, 0, "{:?}", m.diagnostics);
+    }
+}
+
+// User-provided fixture, not bundled with the repository. Distinguish normal
+// attacks from the intentional evasive roll and verify the actual common CNS
+// recovery states, not a substitute state machine.
+#[test]
+#[ignore = "requires authorized Akuma HY DEF/CNS/CMD/AIR via CE_COMPAT_ROOT and CE_COMPAT_DEF"]
+fn local_akuma_normals_and_recovery() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let def = root.join(std::env::var_os("CE_COMPAT_DEF").unwrap());
+    let manifest = Def::load(&def).unwrap();
+    let air = custom_engine::catalog::resolve(
+        &root,
+        def.parent().unwrap(),
+        manifest.get("files", "anim").unwrap(),
+    )
+    .unwrap();
+    let scripts = CharacterScripts::load(&root, &def, &|| false).unwrap();
+    let bank = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+    let trig = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+    let p = Arc::new(
+        RuntimeProgram::build(
+            &scripts,
+            trig,
+            animations(&Def::load(&air).unwrap()),
+            &|| false,
+        )
+        .unwrap(),
+    );
+    for (button, down, expected, strike) in [
+        ('x', false, 200, true),
+        ('y', false, 212, true),
+        ('a', false, 230, true),
+        ('b', false, 240, true),
+        ('c', false, 940, true),
+        ('z', false, 700, false),
+        ('x', true, 400, true),
+        ('y', true, 410, true),
+        ('a', true, 430, true),
+        ('b', true, 440, true),
+    ] {
+        let mut m = LiveMatch::new(
+            [p.clone(), p.clone()],
+            [(-17., 0.), (17., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        );
+        m.set_combat(true);
+        let mut c = [
+            CommandState::new(bank.clone()),
+            CommandState::new(bank.clone()),
+        ];
+        for _ in 0..15 {
+            direction_tick(&mut m, &mut c, 0, i8::from(down));
+        }
+        c[0].advance(
+            InputFrame {
+                y: i8::from(down),
+                buttons: button_bit(button),
+                ..Default::default()
+            },
+            m.actors[0].facing,
+        );
+        c[1].advance(InputFrame::default(), m.actors[1].facing);
+        m.advance([Some(&c[0]), Some(&c[1])]);
+        let mut history = vec![m.actors[0].state];
+        let mut defender = vec![m.actors[1].state];
+        for _ in 0..240 {
+            tick(&mut m, &mut c, [0, 0]);
+            if history.last() != Some(&m.actors[0].state) {
+                history.push(m.actors[0].state);
+            }
+            if defender.last() != Some(&m.actors[1].state) {
+                defender.push(m.actors[1].state);
+            }
+        }
+        eprintln!(
+            "{button} down={down}: P1 {history:?}, P2 {defender:?}, hits {}, life {}, diagnostics {:?}",
+            m.stats[0].hits, m.actors[1].life, m.diagnostics
+        );
+        assert!(
+            history.contains(&expected),
+            "{button} down={down}: {history:?}"
+        );
+        assert_eq!(m.actors[1].state, 0, "{button}: {defender:?}");
+        assert_eq!(m.actors[0].state, 0, "{button}: {history:?}");
+        assert_eq!(m.stats[0].hits > 0, strike);
+        assert!(
+            !m.diagnostics
+                .iter()
+                .any(|d| d.contains("Invalid statedef velset") || d.contains("Missing constant")),
+            "{:?}",
+            m.diagnostics
+        );
+        if button == 'c' {
+            assert!(defender.contains(&5110) && defender.contains(&5120));
+        }
+    }
 }

@@ -324,8 +324,9 @@ impl CompiledTriggers {
 }
 
 /// Numeric metadata only. The original source remains authoritative; this
-/// bank keeps authored numbers and the documented movement aliases; it does
-/// not synthesize other constants or apply localcoord scaling.
+/// bank keeps authored numbers, documented movement aliases, and the legacy
+/// defaults for optional movement/recovery constants. Only defaults are
+/// scaled to character local coordinates; authored values remain untouched.
 #[derive(Debug, Default)]
 pub struct ConstantBank {
     values: BTreeMap<String, Value>,
@@ -446,6 +447,46 @@ impl ConstantBank {
                 if let Some(v) = bank.get(&format!("velocity.{src}")) {
                     bank.insert(key, v);
                 }
+            }
+        }
+        // The optional common-state constants exist even in older CNS files
+        // that omit them. Resolve their defaults in the character's local
+        // units, not the stage width or sprite size. Unknown names still fail.
+        let unit = f64::from(package.local_width) / 320.;
+        for (key, value) in [
+            ("movement.stand.friction.threshold", 2.),
+            ("movement.crouch.friction.threshold", 0.),
+            ("movement.air.gethit.groundlevel", 10.),
+            ("movement.air.gethit.groundrecover.ground.threshold", -20.),
+            ("movement.air.gethit.groundrecover.groundlevel", 10.),
+            ("movement.air.gethit.airrecover.threshold", -1.),
+            ("movement.air.gethit.airrecover.yaccel", 0.35),
+            ("movement.air.gethit.trip.groundlevel", 15.),
+            ("movement.down.bounce.offset.x", 0.),
+            ("movement.down.bounce.offset.y", 20.),
+            ("movement.down.bounce.yaccel", 0.4),
+            ("movement.down.bounce.groundlevel", 12.),
+            ("movement.down.friction.threshold", 0.05),
+            ("velocity.air.gethit.groundrecover.x", -0.15),
+            ("velocity.air.gethit.groundrecover.y", -3.5),
+            ("velocity.air.gethit.airrecover.add.x", 0.),
+            ("velocity.air.gethit.airrecover.add.y", -4.5),
+            ("velocity.air.gethit.airrecover.back", -1.),
+            ("velocity.air.gethit.airrecover.fwd", 0.),
+            ("velocity.air.gethit.airrecover.up", -2.),
+            ("velocity.air.gethit.airrecover.down", 1.5),
+        ] {
+            if bank.get(key).is_none() {
+                bank.insert(key.into(), Value::Float(value * unit));
+            }
+        }
+        // Multipliers are dimensionless.
+        for (key, value) in [
+            ("velocity.air.gethit.airrecover.mul.x", 0.5),
+            ("velocity.air.gethit.airrecover.mul.y", 0.2),
+        ] {
+            if bank.get(key).is_none() {
+                bank.insert(key.into(), Value::Float(value));
             }
         }
         bank

@@ -394,15 +394,12 @@ pub struct Workbench<'a> {
     paused: bool,
     step: bool,
     reset: bool,
+    skip_intro: bool,
     dirty: bool,
-    input: VisualInput,
     command_frames: [InputFrame; 2],
     pending_buttons: [u16; 2],
     command_states: [Option<CommandState>; 2],
-    command_debug: bool,
     collision_debug: bool,
-    live_enabled: bool,
-    round_enabled: bool,
     live: Option<LiveMatch>,
     live_diagnostics: usize,
     last_states: [i32; 2],
@@ -421,8 +418,6 @@ pub struct Workbench<'a> {
     audio: Option<BattleAudio>,
     audio_available: bool,
     audio_settings: AudioSettings,
-    audio_notice: String,
-    audio_notice_until: Option<Instant>,
 }
 impl Drop for Workbench<'_> {
     fn drop(&mut self) {
@@ -469,16 +464,13 @@ impl<'a> Workbench<'a> {
             debug: false,
             paused: false,
             step: false,
-            reset: false,
+            reset: true,
+            skip_intro: false,
             dirty: true,
-            input: VisualInput::default(),
             command_frames: [InputFrame::default(); 2],
             pending_buttons: [0; 2],
             command_states: [None, None],
-            command_debug: false,
             collision_debug: false,
-            live_enabled: false,
-            round_enabled: false,
             live: None,
             live_diagnostics: 0,
             last_states: [0; 2],
@@ -497,12 +489,9 @@ impl<'a> Workbench<'a> {
             audio: None,
             audio_available,
             audio_settings: menu.audio,
-            audio_notice: String::new(),
-            audio_notice_until: None,
         })
     }
-    pub fn input(&mut self, input: VisualInput, frames: [InputFrame; 2], focused: bool) {
-        self.input = input;
+    pub fn input(&mut self, frames: [InputFrame; 2], focused: bool) {
         self.command_frames = frames;
         if focused != self.command_focused {
             self.clear_command_input();
@@ -544,81 +533,20 @@ impl<'a> Workbench<'a> {
                 self.audio_cmd(AudioCommand::Pause(true));
                 self.step = true;
             }
-            Keycode::R => self.reset = true,
-            Keycode::F5 | Keycode::F6 => {
-                self.audio_cmd(AudioCommand::Audition(usize::from(key == Keycode::F6)));
-                self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
+            Keycode::R => {
+                self.reset = true;
+                self.skip_intro = false;
             }
-            Keycode::F7 => {
-                self.audio_cmd(AudioCommand::Stop {
-                    owner: 0,
-                    channel: None,
-                });
-                self.audio_cmd(AudioCommand::Stop {
-                    owner: 1,
-                    channel: None,
-                });
-                self.audio_notice = "Sound channels stopped".into();
-                self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
-            }
-            Keycode::Minus | Keycode::Equals | Keycode::Comma | Keycode::Period => {
-                self.audio_settings.adjust(
-                    matches!(key, Keycode::Minus | Keycode::Equals),
-                    if matches!(key, Keycode::Minus | Keycode::Comma) {
-                        -5
-                    } else {
-                        5
-                    },
-                );
-                self.audio_cmd(AudioCommand::Settings(self.audio_settings));
-                self.audio_notice = format!(
-                    "MUSIC {}%  SFX {}%",
-                    self.audio_settings.music, self.audio_settings.effects
-                );
-                self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
-            }
-            Keycode::F2 => self.debug = !self.debug,
-            Keycode::F8 => self.command_debug = !self.command_debug,
-            Keycode::F10 => self.collision_debug = !self.collision_debug,
-            Keycode::F9 => {
-                if self.assets.is_some() {
-                    self.live_enabled = !self.live_enabled || self.round_enabled;
-                    self.round_enabled = false;
+            Keycode::Return | Keycode::KpEnter => {
+                if self.live.as_ref().is_some_and(|m| {
+                    m.round_phase() != custom_engine::round_runtime::RoundPhase::Active
+                }) {
+                    self.skip_intro = true;
                     self.reset = true;
                 }
             }
-            Keycode::F12 => {
-                if self.assets.is_some() {
-                    self.live_enabled = true;
-                    self.round_enabled = true;
-                    self.reset = true;
-                }
-            }
-            Keycode::F3 => {
-                if let (Some(a), Some(s)) = (&self.assets, &mut self.state) {
-                    s.manual_camera = !s.manual_camera;
-                    if !s.manual_camera {
-                        s.follow(a.layout);
-                    }
-                    self.dirty = true;
-                }
-            }
-            Keycode::F4 => {
-                self.cpu = !self.cpu;
-                self.dirty = true;
-                if self.cpu {
-                    self.renderer.clear();
-                } else {
-                    self.texture = None;
-                    self.surface = None;
-                }
-            }
-            Keycode::PageUp | Keycode::PageDown => {
-                if let (Some(a), Some(s)) = (&self.assets, &mut self.state) {
-                    s.zoom_by(a.layout, if key == Keycode::PageUp { 0.05 } else { -0.05 });
-                    self.dirty = true;
-                }
-            }
+            Keycode::F1 => self.debug = !self.debug,
+            Keycode::F2 => self.collision_debug = !self.collision_debug,
             _ => {}
         }
     }
@@ -658,7 +586,7 @@ impl<'a> Workbench<'a> {
                 for (i, compiled) in assets.expressions.iter().enumerate() {
                     if let Some(c) = compiled {
                         log.info(format!(
-                            "P{} expressions: {} (compile only; runtime not connected)",
+                            "P{} expressions: {} (compiled for battle)",
                             i + 1,
                             c.stats
                         ));
@@ -677,7 +605,7 @@ impl<'a> Workbench<'a> {
                 for (i, bank) in assets.commands.iter().enumerate() {
                     if let Some(bank) = bank {
                         log.info(format!(
-                            "P{} CMD: {} (matching only; controllers not run)",
+                            "P{} CMD: {} (compiled for battle)",
                             i + 1,
                             bank.stats
                         ));
@@ -761,7 +689,7 @@ impl<'a> Workbench<'a> {
                 audio.send(AudioCommand::Reset);
             }
             *s = BattleState::new(&a.stage, a.layout);
-            self.live = if self.live_enabled {
+            self.live = {
                 match (&a.runtime[0], &a.runtime[1]) {
                     (Some(p), Some(q)) => {
                         let scales = std::array::from_fn(|i| {
@@ -772,7 +700,7 @@ impl<'a> Workbench<'a> {
                         let palettes = std::array::from_fn(|i| {
                             a.fighters[i].palette.chosen(a.palettes[i]).unwrap_or(1)
                         });
-                        let mut live = if self.round_enabled {
+                        let mut live = if !std::mem::take(&mut self.skip_intro) {
                             log.info(format!(
                                 "Round start timing: {:?} from {}",
                                 a.round_timing, a.round_source
@@ -797,6 +725,7 @@ impl<'a> Workbench<'a> {
                             )
                         };
                         live.set_stage_bounds(a.layout.movement_bounds);
+                        live.set_combat(true);
                         live.set_screen_limits(
                             a.layout.reachable_bounds(),
                             a.layout.maximum_screen_gap(),
@@ -804,22 +733,30 @@ impl<'a> Workbench<'a> {
                         Some(live)
                     }
                     _ => {
-                        log.info("Live state lab unavailable for this pair");
-                        self.live_enabled = false;
+                        log.info("Battle runtime unavailable for this pair");
+                        self.error = Some(
+                            "Character state program unavailable. See log for details.".into(),
+                        );
                         None
                     }
                 }
-            } else {
-                None
             };
             self.live_diagnostics = 0;
             self.live_logged_actions.clear();
             self.last_states =
                 std::array::from_fn(|i| self.live.as_ref().map_or(0, |m| m.actors[i].state));
-            log.info(format!(
-                "Live state lab: {} (reset; combat disabled)",
-                if self.live.is_some() { "ON" } else { "OFF" }
-            ));
+            if let Some(live) = &self.live {
+                log.info(format!(
+                    "Combat started: {} (reset; hit resolution ON)",
+                    live.round_phase().label()
+                ));
+                // Render the real initial state and axes immediately, including authored intros.
+                for i in 0..2 {
+                    s.positions[i] = live.stage_position(i);
+                    s.facing[i] = live.actors[i].facing;
+                }
+                s.follow(a.layout);
+            }
             self.pending_buttons = [0; 2];
             for command in self.command_states.iter_mut().flatten() {
                 command.reset();
@@ -828,7 +765,7 @@ impl<'a> Workbench<'a> {
             self.clock = FixedClock::default();
             self.step = false;
             self.dirty = true;
-        } else {
+        } else if self.live.is_some() && self.error.is_none() {
             let step = std::mem::take(&mut self.step);
             let ticks = if self.paused {
                 self.clock.reset_fraction();
@@ -844,7 +781,7 @@ impl<'a> Workbench<'a> {
                                 let mut frame = self.command_frames[i];
                                 frame.buttons |= std::mem::take(&mut self.pending_buttons[i]);
                                 c.advance(frame, s.facing[i]);
-                                if self.command_debug && c.new_names().next().is_some() {
+                                if self.debug && c.new_names().next().is_some() {
                                     let names =
                                         c.new_names().take(8).collect::<Vec<_>>().join(", ");
                                     let total = c.new_names().count();
@@ -866,7 +803,23 @@ impl<'a> Workbench<'a> {
                         // inactive banks available to negative command triggers.
                         let frames = std::array::from_fn(|i| self.command_states[i].as_ref());
                         let old_phase = live.round_phase();
+                        let previous_hits = live.actors.each_ref().map(|actor| actor.combat.hits);
+                        let previous_life = live.actors.each_ref().map(|actor| actor.life);
                         live.advance(frames);
+                        for i in 0..2 {
+                            if live.actors[i].combat.hits != previous_hits[i] {
+                                let j = 1 - i;
+                                log.info(format!(
+                                    "HIT P{} -> P{} tick {} damage {} HP {} state {}",
+                                    i + 1,
+                                    j + 1,
+                                    live.tick,
+                                    previous_life[j] - live.actors[j].life,
+                                    live.actors[j].life,
+                                    live.actors[j].state
+                                ));
+                            }
+                        }
                         if live.round_mode() && old_phase != live.round_phase() {
                             log.info(format!(
                                 "ROUND tick {}: {} -> {} (RoundState={})",
@@ -881,7 +834,7 @@ impl<'a> Workbench<'a> {
                             s.positions[i] = live.stage_position(i);
                             s.facing[i] = actor.facing;
                             if actor.state != self.last_states[i] {
-                                if self.debug || self.command_debug {
+                                if self.debug {
                                     log.info(format!(
                                         "STATE P{} tick {} {} -> {} anim {} ctrl {}",
                                         i + 1,
@@ -902,7 +855,7 @@ impl<'a> Workbench<'a> {
                         s.advance_view(
                             &a.stage,
                             a.layout,
-                            self.input,
+                            VisualInput::default(),
                             live.actors.each_ref().map(|actor| actor.move_camera),
                         );
                         if live.tick % 120 == 0 {
@@ -911,8 +864,6 @@ impl<'a> Workbench<'a> {
                                 live.tick, live.stats[0], live.stats[1]
                             ));
                         }
-                    } else {
-                        s.advance(&a.stage, a.layout, self.input, 1);
                     }
                 }
                 self.dirty = true;
@@ -1023,9 +974,9 @@ impl<'a> Workbench<'a> {
         let local = a.stage.localcoord();
         // Reserve space for the workbench controls instead of painting them
         // over fighters' feet. The game view can use the full window later.
-        let scale = (640. / local.0).min(408. / local.1);
+        let scale = (640. / local.0).min(379. / local.1);
         let (w, h) = (local.0 * scale, local.1 * scale);
-        let (x, y) = ((640. - w) * 0.5, 38. + (408. - h) * 0.5);
+        let (x, y) = ((640. - w) * 0.5, 67. + (379. - h) * 0.5);
         let viewport = FRect::new(x, y, w, h);
         let actors: Vec<_> = a
             .fighters
@@ -1186,12 +1137,7 @@ impl<'a> Workbench<'a> {
     pub fn draw(&mut self, canvas: &mut WindowCanvas, log: &mut Logger) -> Result<(), String> {
         self.poll(log);
         if let Some(audio) = &mut self.audio {
-            let old = audio.status.clone();
             audio.poll(log);
-            if audio.status != old {
-                self.audio_notice = audio.status.clone();
-                self.audio_notice_until = Some(Instant::now() + Duration::from_secs(3));
-            }
         }
         self.advance(log);
         self.stream_artwork(log);
@@ -1210,39 +1156,24 @@ impl<'a> Workbench<'a> {
         canvas
             .fill_rect(FRect::new(0., 446., 640., 34.))
             .map_err(|e| e.to_string())?;
-        let paused = self.paused;
-        label(
-            canvas,
-            12.,
-            8.,
-            &format!(
-                "BATTLE {} | {} | {}",
-                if paused {
-                    "PAUSED"
-                } else if let Some(live) = &self.live {
-                    if live.round_mode() {
-                        live.round_phase().label()
-                    } else {
-                        "LIVE TEST"
-                    }
-                } else {
-                    "VISUAL TEST"
-                },
-                if self.cpu {
-                    "CPU REFERENCE"
-                } else if self.backend.is_empty() {
-                    "NATIVE"
-                } else {
-                    &self.backend
-                },
-                if self.state.as_ref().is_some_and(|s| s.manual_camera) {
-                    "MANUAL CAMERA"
-                } else {
-                    "AUTO CAMERA"
-                }
-            ),
-            75,
-        )?;
+        let phase = if self.error.is_some() {
+            "UNAVAILABLE"
+        } else if self.paused {
+            "PAUSED"
+        } else if let Some(live) = &self.live {
+            match live.round_phase() {
+                custom_engine::round_runtime::RoundPhase::Active => "COMBAT TEST",
+                _ => "ROUND START - ENTER TO SKIP",
+            }
+        } else {
+            "LOADING"
+        };
+        let heading = if self.collision_debug {
+            format!("{phase} | RED ATTACK / GREEN HURT")
+        } else {
+            phase.to_owned()
+        };
+        label(canvas, 12., 8., &heading, 76)?;
         if let Some(info) = &self.info {
             let p = |i: usize| info.palettes[i].map_or(String::new(), |p| format!(" P{p:02}"));
             label(
@@ -1250,7 +1181,7 @@ impl<'a> Workbench<'a> {
                 12.,
                 23.,
                 &format!(
-                    "{}{}  vs  {}{} | {}",
+                    "{}{} vs {}{} | {}",
                     info.names[0],
                     p(0),
                     info.names[1],
@@ -1259,222 +1190,103 @@ impl<'a> Workbench<'a> {
                 ),
                 76,
             )?;
+        }
+        if let Some(live) = &self.live {
+            let y = 38.;
+            canvas.set_draw_color(Color::RGB(17, 23, 32));
+            canvas
+                .fill_rect(FRect::new(0., y, 640., 29.))
+                .map_err(|e| e.to_string())?;
+            for (i, a) in live.actors.iter().enumerate() {
+                let x = 12. + i as f32 * 320.;
+                canvas.set_draw_color(Color::RGB(88, 36, 40));
+                canvas
+                    .fill_rect(FRect::new(x, y + 2., 296., 7.))
+                    .map_err(|e| e.to_string())?;
+                canvas.set_draw_color(Color::RGB(52, 190, 139));
+                let w = 296. * (a.life as f32 / a.life_max as f32).clamp(0., 1.);
+                if w > 0. {
+                    let left = if i == 1 { x + 296. - w } else { x };
+                    canvas
+                        .fill_rect(FRect::new(left, y + 2., w, 7.))
+                        .map_err(|e| e.to_string())?;
+                }
+                label(
+                    canvas,
+                    x,
+                    y + 13.,
+                    &format!("P{} HP {}/{}  POWER {}", i + 1, a.life, a.life_max, a.power),
+                    36,
+                )?;
+            }
             if self.debug {
+                canvas.set_draw_color(Color::RGB(17, 23, 32));
+                canvas
+                    .fill_rect(FRect::new(0., 67., 640., 65.))
+                    .map_err(|e| e.to_string())?;
                 label(
                     canvas,
                     12.,
-                    416.,
+                    69.,
                     &format!(
-                        "TICK {} | {:.1} FPS | {:.2} MS | DROP {} | Z {:.2}",
-                        self.tick,
+                        "{} RS{} T{} | {:.1} FPS | DROP {} | {}",
+                        live.round_phase().label(),
+                        live.round_phase().state(),
+                        live.tick,
                         self.measured_fps,
-                        self.measured_ms,
                         self.dropped,
-                        self.state.as_ref().map_or(1., |s| s.camera.zoom)
-                    ),
-                    75,
-                )?;
-            }
-            if !info.warnings.is_empty() {
-                label(
-                    canvas,
-                    12.,
-                    432.,
-                    &format!(
-                        "Stage partially supported: {} warnings (see log)",
-                        info.warnings.len()
-                    ),
-                    75,
-                )?;
-            }
-        }
-        if (self.debug || self.command_debug)
-            && let Some(live) = &self.live
-        {
-            canvas.set_draw_color(Color::RGB(17, 23, 32));
-            canvas
-                .fill_rect(FRect::new(0., 64., 640., 50.))
-                .map_err(|e| e.to_string())?;
-            label(
-                canvas,
-                12.,
-                68.,
-                &format!(
-                    "{} RS{} T{} | F9 LAB F12 ROUND",
-                    live.round_phase().label(),
-                    live.round_phase().state(),
-                    live.round_phase_ticks()
-                ),
-                76,
-            )?;
-            for (i, actor) in live.actors.iter().enumerate() {
-                label(
-                    canvas,
-                    12.,
-                    82. + i as f32 * 12.,
-                    &format!(
-                        "P{} ST {} T {} A {} C {} PH {} Y {:.1} V {:.1},{:.1} {}",
-                        i + 1,
-                        actor.state,
-                        actor.time,
-                        actor.anim,
-                        u8::from(actor.ctrl),
-                        actor.physics.to_ascii_uppercase(),
-                        actor.position[1],
-                        actor.velocity[0],
-                        actor.velocity[1],
-                        self.artwork_status(i),
+                        if self.cpu { "CPU" } else { &self.backend }
                     ),
                     76,
                 )?;
-            }
-        }
-        if self.collision_debug {
-            canvas.set_draw_color(Color::RGB(17, 23, 32));
-            canvas
-                .fill_rect(FRect::new(0., 38., 640., 24.))
-                .map_err(|e| e.to_string())?;
-            if let Some(live) = &self.live {
-                label(
-                    canvas,
-                    12.,
-                    40.,
-                    "F10 RED ATTACK / GREEN HURT | GEOMETRY ONLY",
-                    76,
-                )?;
-                label(
-                    canvas,
-                    12.,
-                    51.,
-                    &format!(
-                        "P1 {}/{} TOUCH {}   P2 {}/{} TOUCH {}",
-                        live.collision_boxes(0, true).count(),
-                        live.collision_boxes(0, false).count(),
-                        u8::from(live.attack_overlap(0)),
-                        live.collision_boxes(1, true).count(),
-                        live.collision_boxes(1, false).count(),
-                        u8::from(live.attack_overlap(1))
-                    ),
-                    76,
-                )?;
-            } else {
-                label(
-                    canvas,
-                    12.,
-                    41.,
-                    "F10 COLLISION OVERLAY | ENABLE F9 LIVE MODE",
-                    76,
-                )?;
-            }
-        }
-        if self.command_debug {
-            canvas.set_draw_color(Color::RGB(17, 23, 32));
-            canvas
-                .fill_rect(FRect::new(0., 116., 640., 71.))
-                .map_err(|e| e.to_string())?;
-            label(
-                canvas,
-                12.,
-                120.,
-                "CMD DEBUG | INPUT / ACTIVE / LAST MATCH",
-                76,
-            )?;
-            for (i, state) in self.command_states.iter().enumerate() {
-                let y = 134. + i as f32 * 25.;
-                if let Some(c) = state {
-                    let facing = self.state.as_ref().map_or(1, |s| s.facing[i]);
-                    let active = c.active_names().take(4).collect::<Vec<_>>().join(", ");
-                    let recent = c.recent_names().take(4).collect::<Vec<_>>().join(", ");
-                    let age = c.recent_age().map_or("-".into(), |n| format!("{n}t"));
+                for (i, actor) in live.actors.iter().enumerate() {
+                    let y = 81. + i as f32 * 24.;
                     label(
                         canvas,
                         12.,
                         y,
                         &format!(
-                            "P{} {} | ACTIVE {}",
+                            "P{} ST{} T{} A{} C{} PH{} Y{:.1} V{:.1},{:.1} H{} P{} {}",
                             i + 1,
-                            self.command_frames[i].held(facing),
-                            if active.is_empty() { "-" } else { &active }
+                            actor.state,
+                            actor.time,
+                            actor.anim,
+                            u8::from(actor.ctrl),
+                            actor.physics.to_ascii_uppercase(),
+                            actor.position[1],
+                            actor.velocity[0],
+                            actor.velocity[1],
+                            actor.combat.hits,
+                            actor.combat.pause + actor.combat.incoming.shake,
+                            self.artwork_status(i)
                         ),
                         76,
                     )?;
+                    let cmd = self.command_states[i]
+                        .as_ref()
+                        .map(|c| c.recent_names().take(3).collect::<Vec<_>>().join(", "))
+                        .unwrap_or_default();
                     label(
                         canvas,
                         12.,
                         y + 12.,
                         &format!(
-                            "LAST ({age}): {}",
-                            if recent.is_empty() { "-" } else { &recent }
+                            "    {} | BOX {}/{} TOUCH {} DEF {} | LAST {}",
+                            self.command_frames[i].held(actor.facing),
+                            live.collision_boxes(i, true).count(),
+                            live.collision_boxes(i, false).count(),
+                            u8::from(live.attack_overlap(i)),
+                            match actor.combat.attack {
+                                None => "-",
+                                Some(h) if h.consumed => "USED",
+                                Some(_) => "ARM",
+                            },
+                            if cmd.is_empty() { "-" } else { &cmd }
                         ),
                         76,
                     )?;
-                } else {
-                    label(canvas, 12., y, &format!("P{} CMD UNAVAILABLE", i + 1), 76)?;
                 }
             }
-        }
-        if self.debug
-            && let Some(a) = &self.assets
-        {
-            let stats = |i: usize| match (&a.scripts[i], &a.expressions[i]) {
-                (Some(s), Some(c)) => format!(
-                    "P{} {}ST {}/{}TRG",
-                    i + 1,
-                    s.stats.states,
-                    c.stats.compiled,
-                    c.stats.rows
-                ),
-                _ => format!("P{} NO SCRIPTS", i + 1),
-            };
-            canvas.set_draw_color(Color::RGB(17, 23, 32));
-            canvas
-                .fill_rect(FRect::new(0., 374., 640., 19.))
-                .map_err(|e| e.to_string())?;
-            label(
-                canvas,
-                12.,
-                379.,
-                &format!(
-                    "{} | {} | {}",
-                    stats(0),
-                    stats(1),
-                    if self.live.is_some() {
-                        "LIVE"
-                    } else {
-                        "NOT RUN"
-                    }
-                ),
-                76,
-            )?;
-        }
-        if self.debug || self.audio_notice_until.is_some_and(|t| Instant::now() < t) {
-            let state = if let Some(a) = &self.audio {
-                a.status.as_str()
-            } else {
-                "No audio device"
-            };
-            let notice = if self.audio_notice_until.is_some_and(|t| Instant::now() < t)
-                && !self.audio_notice.is_empty()
-            {
-                &self.audio_notice
-            } else {
-                state
-            };
-            // Short debug aid above the existing timing readout.
-            canvas.set_draw_color(Color::RGB(17, 23, 32));
-            canvas
-                .fill_rect(FRect::new(0., 393., 640., 19.))
-                .map_err(|e| e.to_string())?;
-            label(
-                canvas,
-                12.,
-                398.,
-                &format!(
-                    "M{}% S{}% | {}",
-                    self.audio_settings.music, self.audio_settings.effects, notice
-                ),
-                76,
-            )?;
         }
         if let Some(e) = &self.error {
             label(canvas, 20., 200., "Unable to prepare battle scene", 74)?;
@@ -1497,22 +1309,12 @@ impl<'a> Workbench<'a> {
                 74,
             )?;
         }
-        label(
-            canvas,
-            12.,
-            451.,
-            "WASD P1 ARROWS P2 F8 CMD F9 LAB F10 BOX F12 ROUND",
-            66,
-        )?;
+        label(canvas, 12., 451., "P1 WASD + ZXCVBG | P2 ARROWS + 1-6", 66)?;
         label(
             canvas,
             12.,
             466.,
-            if self.debug {
-                "F5/6 SND F7 STOP -/= BGM ,/. SFX F2 INFO F8 CMD"
-            } else {
-                "SPACE PAUSE N STEP R RESET F2 INFO F4 CPU F8 CMD"
-            },
+            "F1 INFO F2 BOX  SPACE PAUSE N STEP R RESET",
             65,
         )?;
         canvas.set_draw_color(Color::RGB(32, 76, 75));
@@ -1547,14 +1349,17 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let root = std::env::temp_dir().join(format!(
-                "ce-battle-{}-{}",
+                "ce-battle-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
+            std::fs::create_dir(&root).unwrap();
             std::fs::create_dir_all(root.join("chars")).unwrap();
             std::fs::create_dir_all(root.join("stages")).unwrap();
             std::fs::create_dir_all(root.join("data")).unwrap();
@@ -1605,7 +1410,7 @@ mod tests {
             std::fs::write(root.join("stages/test.sff"), &b).unwrap();
             std::fs::write(
                 root.join("chars/test.air"),
-                "[Begin Action 0]\nClsn2Default: 1\nClsn2[0]=-3,-15,3,0\n0,0,0,0,1\n0,0,0,1,1\n[Begin Action 200]\nClsn1: 1\nClsn1[0]=0,-10,20,0\n0,0,7,0,3",
+                "[Begin Action 0]\nClsn2Default: 1\nClsn2[0]=-3,-15,3,0\n0,0,0,0,1\n0,0,0,1,1\n[Begin Action 200]\nClsn1: 1\nClsn1[0]=0,-10,180,0\n0,0,7,0,3",
             )
             .unwrap();
             let mut act = vec![0; 768];
@@ -1614,7 +1419,7 @@ mod tests {
             std::fs::write(root.join("chars/test.def"),"[Info]\nname=Original\n[Files]\nsprite=test.sff\nanim=test.air\npal2=alt.act\nst=test.cns\ncmd=test.cmd\n[CustomEngine Preview]\naction=-1").unwrap();
             std::fs::write(
                 root.join("chars/test.cns"),
-                "[Statedef 0]\nanim=0\nctrl=1\n[State 0, fixture]\ntype=Null\ntrigger1=1\n[Statedef 200]\nanim=200\nctrl=0",
+                "[Statedef 0]\nanim=0\nctrl=1\n[State 0, fixture]\ntype=Null\ntrigger1=1\n[Statedef 200]\ntype=S\nmovetype=A\nphysics=N\nanim=200\nctrl=0\n[State 200, strike]\ntype=HitDef\ntrigger1=time=0\nattr=S,NA\ndamage=100\npausetime=2,2\nground.hittime=3\n[Statedef 5000]\ntype=S\nmovetype=H\nphysics=N\nanim=0\nctrl=0",
             )
             .unwrap();
             std::fs::write(
@@ -1830,12 +1635,12 @@ mod tests {
             assets.scripts[0].as_ref().unwrap(),
             assets.scripts[1].as_ref().unwrap()
         ));
-        assert_eq!(assets.scripts[0].as_ref().unwrap().stats.states, 3);
+        assert_eq!(assets.scripts[0].as_ref().unwrap().stats.states, 4);
         assert!(Arc::ptr_eq(
             assets.expressions[0].as_ref().unwrap(),
             assets.expressions[1].as_ref().unwrap()
         ));
-        assert_eq!(assets.expressions[0].as_ref().unwrap().stats.compiled, 3);
+        assert_eq!(assets.expressions[0].as_ref().unwrap().stats.compiled, 4);
         assert!(Arc::ptr_eq(
             assets.commands[0].as_ref().unwrap(),
             assets.commands[1].as_ref().unwrap()
@@ -1890,68 +1695,38 @@ mod tests {
         let uploads = b.renderer.stats().2;
         b.draw(&mut canvas, &mut log).unwrap();
         assert_eq!(b.renderer.stats().2, uploads);
-        b.key(Keycode::F4);
-        b.draw(&mut canvas, &mut log).unwrap();
-        assert!(b.cpu && b.texture.is_some());
-        assert_eq!(b.renderer.stats().1, 0);
-        b.key(Keycode::F4);
-        b.draw(&mut canvas, &mut log).unwrap();
-        assert!(!b.cpu && b.texture.is_none());
-        b.key(Keycode::F3);
-        assert!(b.state.as_ref().unwrap().manual_camera);
-        b.key(Keycode::F3);
+        // Entering the battle already starts the real combat runtime.
+        assert!(b.live.as_ref().unwrap().combat_enabled());
+        assert!(b.live.as_ref().unwrap().round_mode());
+        assert!(!b.debug && !b.collision_debug);
         assert!(!b.state.as_ref().unwrap().manual_camera);
-        b.key(Keycode::Space); // pause and flush the final in-flight frame
+        b.key(Keycode::Space);
         for _ in 0..20 {
             b.draw(&mut canvas, &mut log).unwrap();
             thread::sleep(Duration::from_millis(5));
         }
         let paused = b.tick;
-        for _ in 0..8 {
-            b.draw(&mut canvas, &mut log).unwrap();
-            thread::sleep(Duration::from_millis(5));
-        }
+        b.draw(&mut canvas, &mut log).unwrap();
         assert_eq!(b.tick, paused);
-        b.key(Keycode::F8);
-        b.input(
-            VisualInput::default(),
-            [
-                InputFrame {
-                    buttons: custom_engine::command::button_bit('a'),
-                    ..InputFrame::default()
-                },
-                InputFrame::default(),
-            ],
-            true,
-        );
-        b.key(Keycode::N);
-        while b.tick == paused {
-            assert!(Instant::now() < deadline);
-            b.draw(&mut canvas, &mut log).unwrap();
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(b.tick, paused + 1);
-        assert!(b.command_states[0].as_ref().unwrap().active("tap"));
-        assert!(!b.command_states[1].as_ref().unwrap().active("tap"));
+        // R restarts authored round timing; the test steps through it without
+        // switching modes. The stage camera always follows live axes.
         b.key(Keycode::R);
-        while b.tick != 0 {
-            assert!(Instant::now() < deadline);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert_eq!(b.tick, 0);
+        assert_eq!(b.live.as_ref().unwrap().round_phase().state(), 0);
+        for _ in 0..8 {
+            b.key(Keycode::N);
             b.draw(&mut canvas, &mut log).unwrap();
-            thread::sleep(Duration::from_millis(5));
         }
-        assert!(!b.command_states[0].as_ref().unwrap().active("tap"));
-        b.key(Keycode::F2);
-        b.draw(&mut canvas, &mut log).unwrap();
-        assert!(canvas.present());
-        assert!(b.debug);
-        b.key(Keycode::F9);
-        b.draw(&mut canvas, &mut log).unwrap();
-        assert!(b.live.is_some());
-        b.input(VisualInput::default(), [InputFrame::default(); 2], true);
+        assert_eq!(
+            b.live.as_ref().unwrap().round_phase(),
+            custom_engine::round_runtime::RoundPhase::Active
+        );
+        b.input([InputFrame::default(); 2], true);
         b.key(Keycode::N);
         b.draw(&mut canvas, &mut log).unwrap(); // neutral rebase
+        let before = b.tick;
         b.input(
-            VisualInput::default(),
             [
                 InputFrame {
                     buttons: custom_engine::command::button_bit('a'),
@@ -1963,43 +1738,45 @@ mod tests {
         );
         b.key(Keycode::N);
         b.draw(&mut canvas, &mut log).unwrap();
-        assert_eq!(b.live.as_ref().unwrap().actors[0].state, 200);
-        assert_eq!(b.live.as_ref().unwrap().actors[0].anim, 200);
-        assert_eq!(b.live.as_ref().unwrap().actors[1].state, 0);
-        assert!(canvas.present());
+        assert_eq!(b.tick, before + 1);
+        assert!(b.command_states[0].as_ref().unwrap().active("tap"));
+        let live = b.live.as_ref().unwrap();
+        assert_eq!(live.actors[0].state, 200);
+        assert_eq!(live.actors[1].state, 5000);
+        assert_eq!(live.actors[1].life, 900);
+        assert_eq!(live.stats[0].hits, 1);
+        // All debugging is view-only: no reload, health or mode change.
+        b.key(Keycode::F1);
+        b.key(Keycode::F2);
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert!(b.debug && b.collision_debug);
+        assert_eq!(b.tick, before + 1);
+        assert_eq!(b.live.as_ref().unwrap().actors[1].life, 900);
+        b.key(Keycode::F1);
+        b.key(Keycode::F2);
+        b.key(Keycode::F9); // removed legacy shortcut must not disable combat
+        b.draw(&mut canvas, &mut log).unwrap();
+        assert!(!b.debug && !b.collision_debug);
+        assert!(b.live.as_ref().unwrap().combat_enabled());
+        assert_eq!(b.live.as_ref().unwrap().actors[1].life, 900);
         b.key(Keycode::R);
         b.draw(&mut canvas, &mut log).unwrap();
-        assert_eq!(b.live.as_ref().unwrap().actors[0].state, 0);
-        b.key(Keycode::F10);
-        b.input(VisualInput::default(), [InputFrame::default(); 2], false);
-        b.key(Keycode::N);
-        b.draw(&mut canvas, &mut log).unwrap();
-        assert!(b.collision_debug);
-        assert_eq!(b.live.as_ref().unwrap().stats[0].errors, 0);
-        assert_eq!(b.live.as_ref().unwrap().actors[0].state, 0);
-        // The paused round mode reads the motif's actual waits, steps
-        // through all phases, resets and returns to the immediate lab.
-        b.key(Keycode::F12);
-        b.draw(&mut canvas, &mut log).unwrap();
-        assert!(b.live.as_ref().unwrap().round_mode());
         assert_eq!(b.live.as_ref().unwrap().round_phase().state(), 0);
-        for _ in 0..8 {
-            b.key(Keycode::N);
-            b.draw(&mut canvas, &mut log).unwrap();
-        }
+        assert_eq!(b.live.as_ref().unwrap().actors[1].life, 1000);
+        assert!(!b.command_states[0].as_ref().unwrap().active("tap"));
+        b.key(Keycode::Return);
+        b.draw(&mut canvas, &mut log).unwrap();
         assert_eq!(
             b.live.as_ref().unwrap().round_phase(),
             custom_engine::round_runtime::RoundPhase::Active
         );
-        b.key(Keycode::R);
+        assert!(b.live.as_ref().unwrap().combat_enabled());
+        b.input([InputFrame::default(); 2], false);
+        b.key(Keycode::N);
         b.draw(&mut canvas, &mut log).unwrap();
-        assert_eq!(b.live.as_ref().unwrap().round_phase().state(), 0);
-        b.key(Keycode::F9);
-        b.draw(&mut canvas, &mut log).unwrap();
-        assert!(!b.live.as_ref().unwrap().round_mode());
-        b.key(Keycode::F9);
-        b.draw(&mut canvas, &mut log).unwrap();
-        assert!(b.live.is_none());
+        assert_eq!(b.live.as_ref().unwrap().stats[0].errors, 0);
+        assert_eq!(b.live.as_ref().unwrap().actors[0].state, 0);
+        assert!(canvas.present());
         drop(b); // cancel worker and release SDL texture before creator
         // Force a bounded geometry failure using a deliberately tiny tile.
         // The same fixture must still draw through the reference path.

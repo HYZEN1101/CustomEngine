@@ -1,6 +1,6 @@
 [package]
 name = "custom-engine"
-version = "0.4.12"
+version = "0.4.16"
 edition = "2024"
 rust-version = "1.93"
 publish = false

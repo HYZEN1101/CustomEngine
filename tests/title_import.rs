@@ -1,27 +1,16 @@
+mod support;
 use custom_engine::{
     catalog::Catalog,
     menu::{Menu, Outcome, Screen},
     scene::{Scene, SpriteId},
     snd::SoundBank,
 };
-use std::{
-    fs,
-    path::PathBuf,
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::PathBuf, process::Command};
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "custom-engine-title-{}-{unique}",
-            std::process::id()
-        ));
+        let root = support::reserve_temp("custom-engine-title");
         fs::create_dir_all(root.join("data")).unwrap();
         fs::create_dir_all(root.join("chars/Hero")).unwrap();
         fs::create_dir_all(root.join("stages")).unwrap();

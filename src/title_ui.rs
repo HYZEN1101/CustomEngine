@@ -1,7 +1,6 @@
 //! Original game frontend. Imported layers are rendered behind our own interface.
 use crate::content_ui;
 use custom_engine::{
-    battle::VisualInput,
     catalog::{Catalog, Def, resolve},
     command::{BUTTONS, InputFrame, button_bit},
     core::{FixedClock, LOGICAL_HEIGHT, LOGICAL_WIDTH, logical_point},
@@ -627,7 +626,6 @@ fn title(
             fullscreen_requested || canvas.window().fullscreen_state() != FullscreenType::Off;
         mouse.show_cursor(!fullscreen);
         if let Some(workbench) = &mut battle {
-            let mut input = VisualInput::default();
             let mut command_frames = [InputFrame::default(); 2];
             if focused {
                 let keys = pump.keyboard_state();
@@ -635,18 +633,16 @@ fn title(
                     i8::from(keys.is_scancode_pressed(right))
                         - i8::from(keys.is_scancode_pressed(left))
                 };
-                input.horizontal = [
+                let horizontal = [
                     axis(Scancode::A, Scancode::D),
                     axis(Scancode::Left, Scancode::Right),
                 ];
-                input.camera_x = axis(Scancode::J, Scancode::L);
-                input.camera_y = axis(Scancode::I, Scancode::K);
                 let vertical = [
                     axis(Scancode::W, Scancode::S),
                     axis(Scancode::Up, Scancode::Down),
                 ];
                 for (i, frame) in command_frames.iter_mut().enumerate() {
-                    frame.x = input.horizontal[i];
+                    frame.x = horizontal[i];
                     frame.y = vertical[i];
                     for (j, &key) in BUTTONS.iter().enumerate() {
                         let pressed = if i == 0 {
@@ -688,10 +684,9 @@ fn title(
                             frame.buttons |= button_bit('w');
                         }
                     }
-                    input.horizontal[i] = frame.x;
                 }
             }
-            workbench.input(input, command_frames, focused);
+            workbench.input(command_frames, focused);
             workbench.draw(&mut canvas, log)?;
             menu.audio = workbench.audio_settings();
         } else {
@@ -733,8 +728,7 @@ fn title(
     Ok(launch)
 }
 
-// These temporary workbench bindings intentionally avoid its camera, audio,
-// pause and reset shortcuts. Configurable bindings arrive with gameplay.
+// Gameplay bindings avoid the small set of pause/reset/debug shortcuts.
 const P1_BUTTON_KEYS: [Scancode; 10] = [
     Scancode::Z,
     Scancode::X,

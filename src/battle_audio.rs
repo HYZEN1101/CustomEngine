@@ -31,11 +31,14 @@ const COMMANDS: usize = 64;
 pub enum Command {
     Pause(bool),
     Reset,
+    #[allow(dead_code)] // audio subsystem tests; settings are selected in the menu
     Settings(AudioSettings),
+    #[allow(dead_code)] // test-only diagnostic audition
     Audition(usize),
     // Future CNS controllers can issue the same typed channel commands.
     #[allow(dead_code)]
     Play(PlaySound),
+    #[allow(dead_code)] // pending scripted StopSnd controller
     Stop {
         owner: usize,
         channel: Option<u8>,

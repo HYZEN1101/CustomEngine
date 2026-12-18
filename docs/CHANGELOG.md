@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.16 — Phase 4F2 state-entry compatibility
+
+- Accept one-component StateDef velset expressions, preserving the unspecified Y velocity.
+- Supply optional legacy movement/friction/bounce/recovery constants at the character local-coordinate scale, without overwriting authored values or accepting unknown keys.
+- Reproduce the user-provided Akuma HY normal attacks, roll, crouching attacks, CD knockdown and sweep recovery through his actual state scripts. Character assets are not included.
+
+## 0.4.15 — Phase 4F2 knockdown and recovery
+
+- Native common-state 5110 countdown and authored 5120 get-up; dead fighters never enter automatic recovery. Use the character's liedown.time, preserving shorter repeated-fall countdowns.
+- Store incoming fall data, CanRecover, fall GetHitVar fields, HitFallSet/Vel/Damage, PosFreeze, and standard trip reaction requests. Landing damage is consumed once.
+- Includes the 0.4.14 startup/control cleanup in a single patch from 0.4.13. Akuma HY behavior still requires his authored character files for reproduction.
+
+## 0.4.14 — Phase 4F2 battle startup and test isolation
+
+- Automatically start authored round timing and direct combat; Enter skips intro into active combat. No visual-motion or combat-off UI mode.
+- F1 compact debug inspector, F2 collision boxes; remove legacy camera, audio audition and mode shortcuts. Keep automatic renderer fallback and menu audio settings.
+- HP/power always visible, hit events logged. A failed character program reports a load error instead of silent placeholder movement.
+- Reserve timestamp-based integration fixtures exclusively with an atomic sequence to avoid Windows parallel test collisions. Exercise concurrent fixtures and a real hit in the SDL dummy workbench.
+
+## 0.4.13 — Phase 4F2 direct combat foundation
+
+- Optional F1 two-root combat workbench with life/power display, authored HitDef and AIR collision checks.
+- Basic hit flags, immunity slots, damage, hitpause, state transitions, hit feedback queries, and simultaneous trade resolution.
+- Synthetic combat regressions and optional local-content smoke test; no asset changes or dependencies. Full combat compatibility remains unfinished.
+
 ## 0.4.12 — Phase 4F1 dodge and short-hop compatibility
 
 - Read first ordinary CNS/CMD key within a script section; retain every repeated trigger row.

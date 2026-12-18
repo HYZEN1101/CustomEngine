@@ -1,24 +1,14 @@
+mod support;
 use custom_engine::{
     preview_data::{self, Kind},
     sprite_file::{Id, ImageData, SpriteFile},
 };
-use std::{
-    fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::PathBuf};
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "custom-engine-sprites-{}-{unique}",
-            std::process::id()
-        ));
+        let path = support::reserve_temp("custom-engine-sprites");
         fs::create_dir_all(path.join("chars/original")).unwrap();
         fs::create_dir_all(path.join("stages")).unwrap();
         Self(path)

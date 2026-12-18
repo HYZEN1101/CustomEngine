@@ -1,7 +1,41 @@
-# Custom Engine — Phase 4F1 dodge and short-hop compatibility
-Version 0.4.12. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4F2 state-entry compatibility hotfix
+Version 0.4.16. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
-The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The opt-in state workbench executes a bounded subset of character scripts. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
+The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The battle workbench automatically executes a bounded subset of character scripts and direct combat. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
+
+## Current battle controls (0.4.16)
+
+Opening a battle now starts authored round initialization and enables direct
+combat automatically. **Enter** skips the unfinished intro sequence and
+starts an immediate active fight; **R** performs a fresh round restart.
+
+- P1: WASD + Z/X/C/V/B/G for movement and six attack buttons.
+- P2: arrow keys + 1–6 (number row or numpad).
+- F1: compact state, input, collision and performance debug panel.
+- F2: visual AIR boxes (red attack, green hurt). Neither debug toggle changes
+  the simulation or resets the fighters.
+- Space: pause/resume. N: single tick while paused. R: reset.
+- Esc: return to the menu. F11: fullscreen.
+
+The old visual movement, script-only mode switches, audio auditions, manual
+camera and manual CPU renderer shortcuts have been retired from the battle
+screen. CPU fallback still works automatically; audio settings remain in the
+menu. The debug panel's DEF field shows whether a direct HitDef is armed,
+consumed (USED), or absent. TOUCH is geometric overlap only. Every actual
+contact is written as a HIT log entry with damage, remaining life and target
+state. This is still experimental combat, not a completed fight engine.
+
+Knockdown recovery now observes the character's declared lie-down time and
+executes its own get-up state and animation. Fall velocity, recovery queries
+and landing damage are supported for direct root hits. Full guard, helpers,
+projectiles, throws and custom hit-state ownership remain deferred.
+
+Scalar StateDef velset parameters now update only X; missing optional common
+state recovery constants use MUGEN-compatible defaults in character-local units.
+Explicit CNS values remain authoritative.
+
+The older phase sections below describe historical controls, which are
+superseded by this table.
 
 ## Prerequisites (Windows)
 
@@ -922,3 +956,30 @@ Normal attack/motion buffering is unchanged. Test with the real directional
 dodge and a one-tick Up tap versus a held Up input; use F2/F8 to inspect state,
 velocity, and held commands. Hit immunity and Explod/AfterImage effects are
 not yet simulated.
+
+## Phase 4F2 — Direct combat foundation (v0.4.13)
+
+Press **F1** in the battle workbench to reset into the opt-in combat test.
+F1 again returns to the script-only lab, F9 cycles the lab/visual mode,
+and F12 continues to test the scripted first-round startup without combat.
+The combat diagnostic shows HP, power, cumulative landed contacts and pause.
+F2 inspects state and animation; F10 overlays AIR collision geometry.
+Space pauses, N advances a tick, and R resets the current mode.
+
+- Direct root attacks execute authored HitDef expressions, use the current
+  Clsn1 versus opponent Clsn2 in stage coordinates, respect basic hit flags
+  and two HitBy/NotHitBy slots, and resolve both candidates before applying
+  damage. Each armed HitDef consumes one successful contact per opponent
+  root, until re-armed or cleared by state entry.
+- Damage, attack/defence constants, kill, power, independent hitpause,
+  MoveHit/MoveContact, state-entry persistence, HitVelSet, basic GetHitVar
+  and authored common reactions 5000/5010/5020 are connected.
+- Root-only experiment: no guard, priority contest, reversal, throw,
+  projectile, helper, hit override, custom state ownership, juggle system,
+  complete falling/KO/round end, sparks, or authored hit sound playback.
+  Unsupported custom-state and non-direct attacks do not simulate hits.
+  Simultaneous supported contacts trade. The reaction state's entry executes
+  on the following tick. Some existing scripts will require additional
+  controllers and fields before their moves can behave correctly.
+- No new dependencies, no writes to character or stage files, and no
+  reference engine source or artwork is included.

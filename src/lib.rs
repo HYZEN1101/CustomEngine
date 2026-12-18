@@ -4,6 +4,7 @@ pub mod battle;
 pub mod catalog;
 pub mod cli;
 pub mod collision;
+pub mod combat;
 pub mod command;
 pub mod content;
 pub mod core;

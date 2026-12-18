@@ -1,23 +1,11 @@
+mod support;
 use custom_engine::content::{ContentReport, EntryStatus};
-use std::{
-    fs,
-    path::PathBuf,
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::PathBuf, process::Command};
 
 struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "custom-engine-test-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
+        let path = support::reserve_temp("custom-engine-test");
         Self(path)
     }
 }

@@ -399,3 +399,34 @@ fn local_character_trigger_compile() {
     eprintln!("Total: {good}/{total} compiled");
     assert!(total > 0 && good * 100 >= total * 98);
 }
+
+#[test]
+fn optional_recovery_defaults_use_localcoord_and_keep_authored_values() {
+    let f = Fixture::new();
+    f.write(
+        "chars/test/test.def",
+        "[Info]\nlocalcoord=640,480\n[Files]\ncns=script.cns\nst=script.cns",
+    );
+    f.write(
+        "chars/test/script.cns",
+        "[Movement]\nstand.friction.threshold=3\ndown.bounce.offset=7,8\n[Statedef 0]\n",
+    );
+    let c = CompiledTriggers::compile(&f.load(), &|| false).unwrap();
+    for (key, expected) in [
+        ("movement.stand.friction.threshold", 3.),
+        ("movement.air.gethit.groundlevel", 20.),
+        ("movement.down.bounce.offset.x", 7.),
+        ("movement.down.bounce.offset.y", 8.),
+        ("movement.down.bounce.groundlevel", 24.),
+        ("movement.down.friction.threshold", 0.1),
+        ("velocity.air.gethit.groundrecover.y", -7.),
+        ("velocity.air.gethit.airrecover.add.y", -9.),
+        ("velocity.air.gethit.airrecover.mul.x", 0.5),
+    ] {
+        assert!(
+            (c.constants.get(key).unwrap().number().unwrap() - expected).abs() < 1e-9,
+            "{key}"
+        );
+    }
+    assert!(c.constants.get("movement.unknown.property").is_none());
+}

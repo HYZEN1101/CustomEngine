@@ -1,7 +1,8 @@
-//! Bounded, opt-in two-root-character runtime. No combat or helper simulation.
+//! Bounded, opt-in two-root-character runtime. Opt-in direct-root combat; no helper simulation.
 use crate::{
     battle::limit_outward_motion,
     collision::WorldBox,
+    combat::{Attr, Combat, FallData, Filter, GetHit, Hit, HitFlags},
     command::CommandState,
     expression::{Context, EvalError, Evaluator, Program, Value, compile},
     expression_import::{CompiledTriggers, Variables},
@@ -103,7 +104,75 @@ struct Entry {
     velocity: [Option<Param>; 2],
     facep2: Option<Param>,
     poweradd: Option<Param>,
+    hit_persist: Option<Param>,
+    contact_persist: Option<Param>,
+    count_persist: Option<Param>,
     types: [Option<char>; 3],
+}
+#[derive(Debug)]
+struct HitPlan {
+    attr: Attr,
+    flags: HitFlags,
+    damage: Option<Param>,
+    pause: [Option<Param>; 2],
+    velocity: [[Option<Param>; 2]; 2],
+    time: [Option<Param>; 2],
+    slide: Option<Param>,
+    anim: [i32; 2],
+    hit_type: [i32; 2],
+    fall: Option<Param>,
+    air_fall: Option<Param>,
+    fall_velocity: [Option<Param>; 2],
+    fall_recover: Option<Param>,
+    fall_recovertime: Option<Param>,
+    fall_damage: Option<Param>,
+    fall_kill: Option<Param>,
+    force_no_fall: Option<Param>,
+    fall_anim: i32,
+    kill: Option<Param>,
+    force_stand: Option<Param>,
+    numhits: Option<Param>,
+    power: [Option<Param>; 2],
+    yaccel: Option<Param>,
+    custom: [Option<Param>; 2],
+    // Throw-style state ownership is deferred.
+}
+fn hit_anim(raw: &str) -> Result<i32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" | "l" => Ok(0),
+        "medium" | "m" => Ok(1),
+        "hard" | "h" => Ok(2),
+        "back" | "b" => Ok(3),
+        "up" | "u" => Ok(4),
+        "diagup" | "d" => Ok(5),
+        _ => Err(err("Invalid HitDef animtype")),
+    }
+}
+fn hit_type(raw: &str) -> Result<i32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "n" => Ok(0),
+        "high" | "h" => Ok(1),
+        "low" | "l" => Ok(2),
+        "trip" | "t" => Ok(3),
+        _ => Err(err("Invalid HitDef hit type")),
+    }
+}
+fn hit_pair(raw: Option<&str>, params: &mut Params) -> Result<[Option<Param>; 2]> {
+    let Some(raw) = raw else {
+        return Ok([None, None]);
+    };
+    if let Some((x, y)) = pair(raw) {
+        Ok([
+            Some(params.add(x)?),
+            if y.trim().is_empty() {
+                None
+            } else {
+                Some(params.add(y)?)
+            },
+        ])
+    } else {
+        Ok([Some(params.add(raw)?), None])
+    }
 }
 #[derive(Debug)]
 enum Op {
@@ -116,6 +185,15 @@ enum Op {
     Types([Option<char>; 3]),
     VelMul([Option<Param>; 2]),
     Gravity,
+    HitDef(Box<HitPlan>),
+    HitFilter(bool, [Option<Attr>; 2], Option<Param>),
+    HitVel([Option<Param>; 2]),
+    HitFallSet(Option<Param>, [Option<Param>; 2]),
+    HitFallVel,
+    HitFallDamage,
+    PosFreeze(Option<Param>),
+    PowerAdd(Param),
+    MoveHitReset,
     Turn,
     PlayerPush(Param),
     ScreenBound(Option<Param>, [Option<Param>; 2]),
@@ -154,6 +232,7 @@ struct Controller {
     line: u32,
     op: Op,
     persistent: u32,
+    ignore_pause: bool,
 }
 #[derive(Debug)]
 struct State {
@@ -346,8 +425,9 @@ impl RuntimeProgram {
                     kind(Some(get("physics").unwrap_or("n")), "scan")?,
                 ];
                 let velocity = if let Some(raw) = get("velset") {
-                    let (x, y) = pair(raw).ok_or_else(|| err("Invalid statedef velset"))?;
-                    [Some(p.params.add(x)?), Some(p.params.add(y)?)]
+                    // The legacy parser accepts one component: set X, retain Y.
+                    // A nested comma is part of the expression, not a new axis.
+                    hit_pair(Some(raw), &mut p.params)?
                 } else {
                     [None, None]
                 };
@@ -356,6 +436,11 @@ impl RuntimeProgram {
                     velocity,
                     facep2: get("facep2").map(|x| p.params.add(x)).transpose()?,
                     poweradd: get("poweradd").map(|x| p.params.add(x)).transpose()?,
+                    hit_persist: get("hitdefpersist").map(|x| p.params.add(x)).transpose()?,
+                    contact_persist: get("movehitpersist").map(|x| p.params.add(x)).transpose()?,
+                    count_persist: get("hitcountpersist")
+                        .map(|x| p.params.add(x))
+                        .transpose()?,
                     anim: get("anim").map(|x| p.params.add(x)).transpose()?,
                     ctrl: get("ctrl").map(|x| p.params.add(x)).transpose()?,
                 })
@@ -445,6 +530,106 @@ impl RuntimeProgram {
                             [optional("x")?, optional("y")?],
                         ),
                         "velmul" => Op::VelMul([optional("x")?, optional("y")?]),
+                        "hitdef" => {
+                            let attr =
+                                Attr::parse(get("attr").ok_or_else(|| err("Missing HitDef attr"))?)
+                                    .ok_or_else(|| err("Invalid HitDef attr"))?;
+                            let flags = HitFlags::parse(get("hitflag").unwrap_or("MAF"))
+                                .ok_or_else(|| err("Invalid HitDef hitflag"))?;
+                            let damage = hit_pair(get("damage"), &mut p.params)?[0];
+                            let pause = hit_pair(get("pausetime"), &mut p.params)?;
+                            let velocity = [
+                                hit_pair(get("ground.velocity"), &mut p.params)?,
+                                hit_pair(get("air.velocity"), &mut p.params)?,
+                            ];
+                            let power = [
+                                hit_pair(get("getpower"), &mut p.params)?[0],
+                                hit_pair(get("givepower"), &mut p.params)?[0],
+                            ];
+                            let mut optional = |key| get(key).map(|x| p.params.add(x)).transpose();
+                            let anim = hit_anim(get("animtype").unwrap_or("light"))?;
+                            let ty = hit_type(get("ground.type").unwrap_or("high"))?;
+                            Op::HitDef(Box::new(HitPlan {
+                                attr,
+                                flags,
+                                damage,
+                                pause,
+                                velocity,
+                                power,
+                                time: [optional("ground.hittime")?, optional("air.hittime")?],
+                                slide: optional("ground.slidetime")?,
+                                anim: [
+                                    anim,
+                                    get("air.animtype")
+                                        .map(hit_anim)
+                                        .transpose()?
+                                        .unwrap_or(anim),
+                                ],
+                                hit_type: [
+                                    ty,
+                                    get("air.type").map(hit_type).transpose()?.unwrap_or(ty),
+                                ],
+                                fall: optional("fall")?,
+                                air_fall: optional("air.fall")?,
+                                fall_velocity: [
+                                    optional("fall.xvelocity")?,
+                                    optional("fall.yvelocity")?,
+                                ],
+                                fall_recover: optional("fall.recover")?,
+                                fall_recovertime: optional("fall.recovertime")?,
+                                fall_damage: optional("fall.damage")?,
+                                fall_kill: optional("fall.kill")?,
+                                force_no_fall: optional("forcenofall")?,
+                                fall_anim: get("fall.animtype")
+                                    .map(hit_anim)
+                                    .transpose()?
+                                    .unwrap_or_else(|| {
+                                        match get("air.animtype")
+                                            .and_then(|v| hit_anim(v).ok())
+                                            .unwrap_or(anim)
+                                        {
+                                            4 => 4,
+                                            5 => 5,
+                                            _ => 3,
+                                        }
+                                    }),
+                                kill: optional("kill")?,
+                                force_stand: optional("forcestand")?,
+                                numhits: optional("numhits")?,
+                                yaccel: optional("yaccel")?,
+                                custom: [optional("p1stateno")?, optional("p2stateno")?],
+                            }))
+                        }
+                        "hitby" | "nothitby" => {
+                            let attrs = [
+                                get("value")
+                                    .map(|x| {
+                                        Attr::parse(x).ok_or_else(|| err("Invalid HitBy value"))
+                                    })
+                                    .transpose()?,
+                                get("value2")
+                                    .map(|x| {
+                                        Attr::parse(x).ok_or_else(|| err("Invalid HitBy value2"))
+                                    })
+                                    .transpose()?,
+                            ];
+                            if attrs.iter().all(Option::is_none) {
+                                return Err(err("Missing HitBy value"));
+                            }
+                            Op::HitFilter(ty == "hitby", attrs, optional("time")?)
+                        }
+                        "hitvelset" => Op::HitVel([optional("x")?, optional("y")?]),
+                        "hitfallset" => Op::HitFallSet(
+                            optional("value")?,
+                            [optional("xvel")?, optional("yvel")?],
+                        ),
+                        "hitfallvel" => Op::HitFallVel,
+                        "hitfalldamage" => Op::HitFallDamage,
+                        "posfreeze" => Op::PosFreeze(optional("value")?),
+                        "poweradd" => Op::PowerAdd(
+                            optional("value")?.ok_or_else(|| err("Missing power value"))?,
+                        ),
+                        "movehitreset" => Op::MoveHitReset,
                         "gravity" => Op::Gravity,
                         "turn" => Op::Turn,
                         "playerpush" => Op::PlayerPush(
@@ -504,6 +689,7 @@ impl RuntimeProgram {
                     line: s.line,
                     op,
                     persistent,
+                    ignore_pause: get("ignorehitpause").is_some_and(|s| s.trim() == "1"),
                 });
             }
             p.states
@@ -601,6 +787,7 @@ pub struct Actor {
     pub push: bool,
     pub screen_bound: bool,
     pub move_camera: [bool; 2],
+    pub combat: Combat,
     idle_action: i32,
     idle_recovery_pending: bool,
     turned: bool,
@@ -609,6 +796,7 @@ pub struct Actor {
     pending_entry: bool,
     movement_flags: u16,
     airjumps: u32,
+    pos_freeze: bool,
 }
 fn int(n: u64) -> Value {
     Value::Int(n.min(i32::MAX as u64) as i32)
@@ -648,6 +836,7 @@ impl Actor {
             push: true,
             screen_bound: true,
             move_camera: [true; 2],
+            combat: Combat::default(),
             idle_action: anim,
             idle_recovery_pending: false,
             turned: false,
@@ -656,6 +845,7 @@ impl Actor {
             pending_entry: false,
             movement_flags: 0,
             airjumps: 0,
+            pos_freeze: false,
         }
     }
     fn face(&mut self, facing: i8) {
@@ -706,10 +896,57 @@ impl Context for LiveContext<'_> {
         let b = &self.actors[1 - i];
         let p = &self.programs[i];
         let action = p.actions.get(&a.anim);
+        if name == "hitdefattr" && a.combat.enabled {
+            let mut text = Vec::new();
+            for arg in args {
+                if let Value::Text(v) = arg {
+                    text.push(v.as_ref())
+                } else {
+                    return Err(err("Invalid hit attribute"));
+                }
+            }
+            let mask = Attr::parse(&text.join(",")).ok_or_else(|| err("Invalid hit attribute"))?;
+            return Ok(Value::Int(i32::from(
+                a.move_type == 'a' && a.combat.attack.is_some_and(|h| mask.matches(h.attr)),
+            )));
+        }
         if args.len() == 1 {
             let arg = &args[0];
             return match name {
                 "var" | "fvar" | "sysvar" | "sysfvar" => a.vars.read(name, arg.integer()?),
+                "gethitvar" if a.combat.enabled => {
+                    let Value::Text(k) = arg else {
+                        return Err(err("Expected GetHitVar field"));
+                    };
+                    let h = a.combat.incoming;
+                    Ok(match k.as_ref() {
+                        "damage" => Value::Int(h.damage),
+                        "xvel" => Value::Float(h.velocity[0]),
+                        "yvel" => Value::Float(h.velocity[1]),
+                        "yaccel" => Value::Float(h.yaccel),
+                        "hitshaketime" => int(h.shake.into()),
+                        "hittime" => Value::Int(h.time),
+                        "slidetime" => int(h.slide.into()),
+                        "ctrltime" => Value::Int(h.time.max(0)),
+                        "animtype" => Value::Int(h.anim),
+                        "groundtype" => Value::Int(h.ground_type),
+                        "airtype" => Value::Int(h.air_type),
+                        "fall" => Value::Int(h.fall as i32),
+                        "fall.xvel" => Value::Float(h.fall_data.x.unwrap_or(-(f32::MAX as f64))),
+                        "fall.yvel" => Value::Float(h.fall_data.y),
+                        "fall.recover" => Value::Int(h.fall_data.recover as i32),
+                        "fall.recovertime" => int(h.fall_data.recovery_ticks.into()),
+                        "fall.time" => int(h.fall_time.into()),
+                        "fall.damage" => Value::Int(h.fall_data.damage),
+                        "fall.kill" => Value::Int(h.fall_data.kill as i32),
+                        "fallcount" => int(h.fall_count.into()),
+                        "recovertime" => int(h.down_remaining.into()),
+                        "hitcount" => Value::Int(h.count),
+                        "hitid" => Value::Int(h.id),
+                        "guarded" => Value::Int(0),
+                        _ => return Err(err(format!("Unavailable GetHitVar: {k}"))),
+                    })
+                }
                 "const" => {
                     if let Value::Text(k) = arg {
                         p.triggers
@@ -825,9 +1062,21 @@ impl Context for LiveContext<'_> {
             "roundsexisted" => Value::Int(0),
             "palno" => Value::Int(i32::from(a.palette)),
             "roundno" | "numenemy" => Value::Int(1),
+            "movehit" | "movecontact" => int(a.combat.contact.into()),
+            "hitcount" if a.combat.enabled => Value::Int(a.combat.count),
+            "hitpausetime" => int(a.combat.pause.into()),
+            "hitshakeover" if a.combat.enabled => Value::Int((a.combat.incoming.shake == 0) as i32),
+            "hitover" if a.combat.enabled => Value::Int((a.combat.incoming.time < 0) as i32),
+            "hitfall" if a.combat.enabled => Value::Int(a.combat.incoming.fall as i32),
+            "canrecover" if a.combat.enabled => Value::Int(
+                (a.combat.incoming.fall_data.recover
+                    && a.combat.incoming.fall_time >= a.combat.incoming.fall_data.recovery_ticks)
+                    as i32,
+            ),
+            "hitvel x" if a.combat.enabled => Value::Float(a.combat.incoming.velocity[0]),
+            "hitvel y" if a.combat.enabled => Value::Float(a.combat.incoming.velocity[1]),
             "ailevel" | "ishelper" | "numhelper" | "numproj" | "numtarget" | "numexplod"
-            | "movehit" | "movecontact" | "moveguarded" | "movereversed" | "hitpausetime"
-            | "inguarddist" => Value::Int(0),
+            | "moveguarded" | "movereversed" | "inguarddist" => Value::Int(0),
             _ => return Err(err(format!("Unavailable live query: {name}"))),
         })
     }
@@ -929,6 +1178,25 @@ fn initialize_state(
             id.map(|id| p.params.eval(id, e, c, i as u32)).transpose()
         };
     e.begin_controller();
+    if c.actors[i].combat.enabled {
+        for (param, what) in [
+            (entry.hit_persist, 0),
+            (entry.contact_persist, 1),
+            (entry.count_persist, 2),
+        ] {
+            if !val(p, e, c, param)?
+                .map(|v| v.truth())
+                .transpose()?
+                .unwrap_or(false)
+            {
+                match what {
+                    0 => c.actors[i].combat.attack = None,
+                    1 => c.actors[i].combat.contact = 0,
+                    _ => c.actors[i].combat.count = 0,
+                }
+            }
+        }
+    }
     if val(p, e, c, entry.facep2)?
         .map(|v| v.truth())
         .transpose()?
@@ -982,7 +1250,7 @@ fn native_action(
     let up = input.y < 0;
     let down = input.y > 0;
     let lateral = input.x != 0;
-    if a.ctrl {
+    if a.ctrl && (!a.combat.enabled || a.life > 0) {
         if a.state_type == 's' && up && flags & NO_JUMP == 0 {
             if a.state != 40 {
                 return Some((40, false));
@@ -1020,6 +1288,7 @@ fn execute(
     c: &mut LiveContext<'_>,
     i: usize,
 ) -> Result<bool> {
+    let combat_enabled = c.actors[i].combat.enabled;
     let mut val = |id| p.params.eval(id, e, c, i as u32);
     match op {
         Op::State(id, ctrl, anim) => {
@@ -1134,6 +1403,203 @@ fn execute(
                 }
             }
         }
+        Op::HitDef(plan) => {
+            if !combat_enabled {
+                return Ok(false);
+            }
+            let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
+                Ok(id
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?
+                    .unwrap_or(default))
+            };
+            let damage = num(plan.damage, 0.)?.clamp(0., 100000.) as i32;
+            let pause = [
+                num(plan.pause[0], 0.)?.clamp(0., 600.) as u32,
+                num(plan.pause[1], 0.)?.clamp(0., 600.) as u32,
+            ];
+            let velocity = [
+                [
+                    bounded(num(plan.velocity[0][0], 0.)?),
+                    bounded(num(plan.velocity[0][1], 0.)?),
+                ],
+                [
+                    bounded(num(plan.velocity[1][0], 0.)?),
+                    bounded(num(plan.velocity[1][1], 0.)?),
+                ],
+            ];
+            let time = [
+                num(plan.time[0], 0.)?.clamp(0., 3600.) as u32,
+                num(plan.time[1], 20.)?.clamp(0., 3600.) as u32,
+            ];
+            let slide = num(plan.slide, 0.)?.clamp(0., 3600.) as u32;
+            let fall = num(plan.fall, 0.)? != 0.;
+            let air_fall = num(plan.air_fall, fall as u8 as f64)? != 0.;
+            let fall_data = FallData {
+                x: if plan.fall_velocity[0].is_some() {
+                    Some(bounded(num(plan.fall_velocity[0], 0.)?))
+                } else {
+                    None
+                },
+                y: bounded(num(plan.fall_velocity[1], -4.5)?),
+                recover: num(plan.fall_recover, 1.)? != 0.,
+                recovery_ticks: num(plan.fall_recovertime, 4.)?.clamp(0., 3600.) as u32,
+                damage: num(plan.fall_damage, 0.)?.clamp(0., 100000.) as i32,
+                kill: num(plan.fall_kill, 1.)? != 0.,
+            };
+            let force_no_fall = num(plan.force_no_fall, 0.)? != 0.;
+            let kill = num(plan.kill, 1.)? != 0.;
+            let force_stand = num(plan.force_stand, 0.)? != 0.;
+            let numhits = num(plan.numhits, 1.)?.clamp(0., 1000.) as i32;
+            let power = [
+                num(plan.power[0], f64::from(damage))?.clamp(-100000., 100000.) as i32,
+                num(plan.power[1], f64::from(damage) / 2.)?.clamp(-100000., 100000.) as i32,
+            ];
+            let yaccel = num(plan.yaccel, 0.35)?.clamp(-1000., 1000.);
+            // Do not pretend custom state ownership or throw/projectile logic works.
+            if !plan.attr.direct()
+                || num(plan.custom[0], -1.)? >= 0.
+                || num(plan.custom[1], -1.)? >= 0.
+            {
+                c.actors[i].combat.attack = None;
+                return Err(err(
+                    "HitDef needs deferred throw/projectile/custom-state runtime",
+                ));
+            }
+            c.actors[i].combat.attack = Some(Hit {
+                attr: plan.attr,
+                flags: plan.flags,
+                damage,
+                pause,
+                velocity,
+                time,
+                slide,
+                anim: plan.anim,
+                hit_type: plan.hit_type,
+                fall,
+                air_fall,
+                fall_data,
+                force_no_fall,
+                fall_anim: plan.fall_anim,
+                kill,
+                force_stand,
+                numhits,
+                power,
+                yaccel,
+                consumed: false,
+            });
+        }
+        Op::HitFilter(allow, attrs, time) => {
+            if combat_enabled {
+                let time = time
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.integer())
+                    .transpose()?
+                    .unwrap_or(1)
+                    .clamp(0, 3600) as u32;
+                for (j, attr) in attrs.iter().enumerate() {
+                    if let Some(attr) = attr {
+                        c.actors[i].combat.filters[j] = Some(Filter {
+                            attr: *attr,
+                            allow: *allow,
+                            remaining: time,
+                        });
+                    }
+                }
+            }
+        }
+        Op::HitVel(ids) => {
+            if combat_enabled {
+                let flags = [
+                    ids[0]
+                        .map(&mut val)
+                        .transpose()?
+                        .map(|v| v.truth())
+                        .transpose()?
+                        .unwrap_or(false),
+                    ids[1]
+                        .map(&mut val)
+                        .transpose()?
+                        .map(|v| v.truth())
+                        .transpose()?
+                        .unwrap_or(false),
+                ];
+                for axis in 0..2 {
+                    if flags[axis] {
+                        c.actors[i].velocity[axis] = c.actors[i].combat.incoming.velocity[axis];
+                    }
+                }
+            }
+        }
+        Op::HitFallSet(value, ids) => {
+            if combat_enabled {
+                let flag = value
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.integer())
+                    .transpose()?;
+                let x = ids[0]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?;
+                let y = ids[1]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?;
+                let h = &mut c.actors[i].combat.incoming;
+                if let Some(flag) = flag.filter(|f| *f >= 0) {
+                    h.fall = flag != 0;
+                }
+                if let Some(x) = x {
+                    h.fall_data.x = Some(bounded(x));
+                }
+                if let Some(y) = y {
+                    h.fall_data.y = bounded(y);
+                }
+            }
+        }
+        Op::HitFallVel => {
+            if combat_enabled && c.actors[i].move_type == 'h' {
+                let a = &mut c.actors[i];
+                if let Some(x) = a.combat.incoming.fall_data.x {
+                    a.velocity[0] = x;
+                }
+                a.velocity[1] = a.combat.incoming.fall_data.y;
+            }
+        }
+        Op::HitFallDamage => {
+            if combat_enabled && c.actors[i].move_type == 'h' {
+                let a = &mut c.actors[i];
+                let h = &mut a.combat.incoming.fall_data;
+                let damage =
+                    std::mem::take(&mut h.damage).min((a.life - i32::from(!h.kill)).max(0));
+                a.life -= damage;
+                a.combat.damage_taken = a.combat.damage_taken.saturating_add(damage as u64);
+            }
+        }
+        Op::PosFreeze(value) => {
+            c.actors[i].pos_freeze = value
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.truth())
+                .transpose()?
+                .unwrap_or(true);
+        }
+        Op::PowerAdd(id) => {
+            if combat_enabled {
+                let v = val(*id)?.integer()?;
+                let a = &mut c.actors[i];
+                a.power = a.power.saturating_add(v).clamp(0, a.power_max);
+            }
+        }
+        Op::MoveHitReset => {
+            c.actors[i].combat.contact = 0;
+        }
         Op::Gravity => {
             c.actors[i].velocity[1] = bounded(c.actors[i].velocity[1] + p.physics.gravity)
         }
@@ -1178,6 +1644,7 @@ pub struct Stats {
     pub native_transitions: u64,
     pub state_loop_limits: u64,
     pub idle_recoveries: u64,
+    pub hits: u64,
 }
 #[derive(Clone, Copy, Default)]
 struct Persistence {
@@ -1226,6 +1693,9 @@ impl StateScheduler<'_> {
             self.visits += 1;
             self.stats.visited = self.stats.visited.saturating_add(1);
             let plan = &p.controllers[id];
+            if c.actors[self.i].combat.pause > 0 && !plan.ignore_pause {
+                continue;
+            }
             if matches!(plan.op, Op::Unsupported) {
                 self.stats.skipped = self.stats.skipped.saturating_add(1);
                 continue;
@@ -1522,6 +1992,19 @@ impl LiveMatch {
         }
         m
     }
+    pub fn set_combat(&mut self, enabled: bool) {
+        for (i, a) in self.actors.iter_mut().enumerate() {
+            a.combat = Combat {
+                enabled,
+                ..Default::default()
+            };
+            a.combat.incoming.down_remaining =
+                constant(&self.programs[i], "data.liedown.time", 60).max(0) as u32;
+        }
+    }
+    pub fn combat_enabled(&self) -> bool {
+        self.actors[0].combat.enabled
+    }
     pub fn round_phase(&self) -> RoundPhase {
         self.round.phase
     }
@@ -1569,7 +2052,7 @@ impl LiveMatch {
             && self.round.elapsed == 3600
             && self.diagnostics.len() < 32
         {
-            self.diagnostics.push("Intro has held for 3600 ticks; inspect authored AssertSpecial intro and unfinished controllers. Use F9 for the immediate lab.".into());
+            self.diagnostics.push("Intro has held for 3600 ticks; inspect authored AssertSpecial intro and unfinished controllers. Press Enter to skip the intro in the battle screen.".into());
         }
     }
     pub fn stage_position(&self, i: usize) -> (f32, f32) {
@@ -1691,8 +2174,151 @@ impl LiveMatch {
         self.collision_boxes(i, true)
             .any(|a| self.collision_boxes(1 - i, false).any(|b| a.overlaps(b)))
     }
+    fn contact(&self, i: usize, paused: bool) -> Option<(Hit, i32, bool)> {
+        let a = &self.actors[i];
+        let b = &self.actors[1 - i];
+        let h = a.combat.attack?;
+        if a.move_type != 'a'
+            || a.life <= 0
+            || b.life <= 0
+            || paused
+            || a.combat.pause > 0
+            || h.consumed
+            || !h
+                .flags
+                .permits(b.state_type, b.move_type == 'h', b.combat.incoming.fall)
+            || !b.combat.filters_allow(h.attr)
+            || !self.attack_overlap(i)
+        {
+            return None;
+        }
+        let air = b.state_type == 'a';
+        let k = usize::from(air);
+        if h.hit_type[k] == 0 || b.state_type == 'l' {
+            return None;
+        }
+        // The standard trip reaction is authored in state 5070.
+        let id = if h.hit_type[k] == 3 {
+            5070
+        } else if air {
+            5020
+        } else if b.state_type == 'c' && !h.force_stand {
+            5010
+        } else {
+            5000
+        };
+        if self.programs[1 - i]
+            .states
+            .get(&id)
+            .is_none_or(|s| s.entry.is_err())
+        {
+            return None;
+        }
+        Some((h, id, air))
+    }
+    fn resolve_hits(&mut self, commands: [Option<&CommandState>; 2], paused: [bool; 2]) {
+        if !self.combat_enabled() || self.round.phase != RoundPhase::Active {
+            return;
+        }
+        let candidates = [self.contact(0, paused[0]), self.contact(1, paused[1])];
+        let facing = [self.actors[0].facing, self.actors[1].facing];
+        // Snapshot both contacts and credit both attackers before applying reactions.
+        for (i, candidate) in candidates.iter().enumerate() {
+            let Some((h, _, _)) = candidate else { continue };
+            let att = &mut self.actors[i];
+            att.combat.hits = att.combat.hits.saturating_add(1);
+            att.combat.count = att.combat.count.saturating_add(h.numhits);
+            att.combat.contact = 1;
+            if let Some(hit) = &mut att.combat.attack {
+                hit.consumed = true;
+            }
+            att.combat.pause = h.pause[0];
+            att.power = att.power.saturating_add(h.power[0]).clamp(0, att.power_max);
+        }
+        for (i, candidate) in candidates.into_iter().enumerate() {
+            let Some((h, id, air)) = candidate else {
+                continue;
+            };
+            let j = 1 - i;
+            let k = usize::from(air);
+            let mut ctx = LiveContext {
+                actors: &mut self.actors,
+                programs: &self.programs,
+                commands,
+                scales: self.scales,
+                tick: self.tick,
+                initializing: false,
+                round_state: self.round.phase.state(),
+            };
+            if request_state(&self.programs[j], &mut ctx, j, id, Some(0), None).is_err() {
+                continue;
+            }
+            let def = &mut ctx.actors[j];
+            let attack = f64::from(constant(&self.programs[i], "data.attack", 100).max(0));
+            let defence = f64::from(constant(&self.programs[j], "data.defence", 100).max(1));
+            let scaled = f64::from(h.damage) * attack / defence;
+            let damage = if scaled > 0. {
+                scaled.round().clamp(1., 100000.) as i32
+            } else {
+                0
+            };
+            let damage = damage.min((def.life - if h.kill { 0 } else { 1 }).max(0));
+            def.life -= damage;
+            def.combat.damage_taken = def.combat.damage_taken.saturating_add(damage as u64);
+            def.power = def.power.saturating_add(h.power[1]).clamp(0, def.power_max);
+            let ratio = self.scales[i] / self.scales[j];
+            def.face(-facing[i]);
+            def.ctrl = false;
+            def.move_type = 'h';
+            def.velocity = [0.; 2];
+            def.combat.attack = None;
+            def.combat.pause = 0;
+            let previous_hit = def.combat.incoming;
+            let fall = (if air { h.air_fall } else { h.fall })
+                || def.life == 0
+                || h.hit_type[k] == 3
+                || (previous_hit.fall && !h.force_no_fall);
+            let mut velocity = [
+                bounded(h.velocity[k][0] * ratio),
+                bounded(h.velocity[k][1] * ratio),
+            ];
+            if fall && !air && velocity[1] == 0. {
+                velocity[1] = -0.001;
+            }
+            let fall_data = FallData {
+                x: h.fall_data.x.map(|v| bounded(v * ratio)),
+                y: bounded(h.fall_data.y * ratio),
+                ..h.fall_data
+            };
+            let hit_time = if velocity[1] != 0. {
+                h.time[1]
+            } else {
+                h.time[k]
+            };
+            def.combat.incoming = GetHit {
+                damage,
+                velocity,
+                shake: h.pause[1],
+                time: hit_time as i32,
+                slide: h.slide,
+                anim: if fall { h.fall_anim } else { h.anim[k] },
+                ground_type: h.hit_type[0],
+                air_type: h.hit_type[1],
+                fall,
+                fall_data,
+                fall_time: 0,
+                fall_count: previous_hit.fall_count,
+                down_remaining: previous_hit.down_remaining,
+                yaccel: h.yaccel * ratio,
+                count: h.numhits,
+                id: -1,
+            };
+            self.stats[i].hits = self.stats[i].hits.saturating_add(1);
+        }
+    }
     pub fn advance(&mut self, commands: [Option<&CommandState>; 2]) {
         self.begin_round_tick();
+        let paused = std::array::from_fn(|i| self.actors[i].combat.pause > 0);
         let previous = [self.x_world(0), self.x_world(1)];
         let was_grounded = self
             .actors
@@ -1703,11 +2329,15 @@ impl LiveMatch {
         } else {
             [1, 0]
         };
-        for a in &mut self.actors {
+        for (i, a) in self.actors.iter_mut().enumerate() {
+            if paused[i] {
+                continue;
+            }
             a.push = true;
             a.screen_bound = true;
             a.move_camera = [true; 2];
             a.turned = false;
+            a.pos_freeze = false;
         }
         for i in 0..2 {
             let p = Arc::clone(&self.programs[i]);
@@ -1735,7 +2365,9 @@ impl LiveMatch {
             };
             // Native input is processed before the special state passes, as
             // in both reference engines. It changes only the state request.
-            if self.round.phase == RoundPhase::Active
+            let paused = ctx.actors[i].combat.pause > 0;
+            if !paused
+                && self.round.phase == RoundPhase::Active
                 && let Some((id, brake)) = native_action(&p, &ctx.actors[i], commands[i])
             {
                 match request_state(&p, &mut ctx, i, id, None, None) {
@@ -1760,10 +2392,56 @@ impl LiveMatch {
                 sched.run_pass(&p, e, &mut ctx, state);
             }
             sched.run_current(&p, e, &mut ctx);
+            if paused {
+                ctx.actors[i].combat.pause = ctx.actors[i].combat.pause.saturating_sub(1);
+                e.end_tick();
+                continue;
+            }
+            // Common-state housekeeping is engine-owned in the legacy runtime.
+            // The common CNS defines the get-up animation and its exit, but
+            // need not explicitly change 5110 to 5120. Run authored controllers
+            // first, so a custom transition or death has precedence.
+            if ctx.actors[i].combat.enabled {
+                let a = &mut ctx.actors[i];
+                let delay = constant(&p, "data.liedown.time", 60).max(0) as u32;
+                if a.move_type != 'h' {
+                    a.combat.incoming.fall = false;
+                    a.combat.incoming.fall_count = 0;
+                    a.combat.incoming.down_remaining = delay;
+                    a.combat.incoming.shake = 0;
+                } else {
+                    if matches!(a.state, 5070 | 5100) && a.time == 0 {
+                        let h = &mut a.combat.incoming;
+                        if a.state == 5100 && h.fall_count > 0 {
+                            h.down_remaining /= 2;
+                        }
+                        h.fall_count = h.fall_count.saturating_add(1);
+                    }
+                    if a.state == 5110 {
+                        if a.combat.incoming.down_remaining > 0 {
+                            a.combat.incoming.down_remaining -= 1;
+                        } else if a.life > 0 && a.time > 0 {
+                            match request_state(&p, &mut ctx, i, 5120, None, None) {
+                                Ok(()) => {
+                                    ctx.actors[i].combat.incoming.down_remaining = delay;
+                                    sched.stats.transitions += 1;
+                                    sched.run_current(&p, e, &mut ctx);
+                                }
+                                Err(error) => sched.warn(
+                                    usize::MAX - 4,
+                                    format!("native get-up StateDef 5120: {error}"),
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
             // Integrate once per tick. State 105 owns its scripted landing.
             let a = &mut ctx.actors[i];
-            a.position[0] = bounded(a.position[0] + a.velocity[0] * f64::from(a.facing));
-            a.position[1] = bounded(a.position[1] + a.velocity[1]);
+            if !a.pos_freeze {
+                a.position[0] = bounded(a.position[0] + a.velocity[0] * f64::from(a.facing));
+                a.position[1] = bounded(a.position[1] + a.velocity[1]);
+            }
             match a.physics {
                 's' | 'c' => {
                     let j = usize::from(a.physics == 'c');
@@ -1775,8 +2453,11 @@ impl LiveMatch {
                 'a' => a.velocity[1] = bounded(a.velocity[1] + p.physics.gravity),
                 _ => {}
             }
-            let landed =
-                a.physics == 'a' && a.state != 105 && a.position[1] >= 0. && a.velocity[1] > 0.;
+            let landed = a.physics == 'a'
+                && a.state != 105
+                && (!a.combat.enabled || a.move_type != 'h')
+                && a.position[1] >= 0.
+                && a.velocity[1] > 0.;
             if landed {
                 sched.stats.landings = sched.stats.landings.saturating_add(1);
                 match request_state(&p, &mut ctx, i, 52, None, None) {
@@ -1806,6 +2487,21 @@ impl LiveMatch {
             // next tick's trigger clock advances exactly once.
             a.display_elapsed = a.anim_elapsed;
             a.anim_elapsed = a.anim_elapsed.saturating_add(1);
+            if a.combat.enabled {
+                if a.combat.contact != 0 {
+                    a.combat.contact = a.combat.contact.saturating_add(1);
+                }
+                if a.move_type == 'h' && a.combat.incoming.fall {
+                    a.combat.incoming.fall_time = a.combat.incoming.fall_time.saturating_add(1);
+                }
+                if a.combat.incoming.shake > 0 {
+                    a.combat.incoming.shake -= 1;
+                } else {
+                    if a.combat.incoming.time >= 0 {
+                        a.combat.incoming.time -= 1;
+                    }
+                }
+            }
             e.end_tick();
         }
         self.clamp_axes();
@@ -1828,7 +2524,9 @@ impl LiveMatch {
         } else {
             [1, 0]
         };
-        self.push_grounded(order);
+        if !paused.iter().any(|p| *p) {
+            self.push_grounded(order);
+        }
         for i in 0..2 {
             let dx = self.x_world(1 - i) - self.x_world(i);
             let a = &mut self.actors[i];
@@ -1841,6 +2539,12 @@ impl LiveMatch {
                 && dx != 0.
             {
                 a.face(if dx > 0. { 1 } else { -1 });
+            }
+        }
+        self.resolve_hits(commands, paused);
+        for a in &mut self.actors {
+            for f in a.combat.filters.iter_mut().flatten() {
+                f.remaining = f.remaining.saturating_sub(1);
             }
         }
         self.tick = self.tick.saturating_add(1);
