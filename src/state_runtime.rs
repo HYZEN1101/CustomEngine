@@ -1,5 +1,6 @@
 //! Bounded, opt-in two-root-character runtime. No combat or helper simulation.
 use crate::{
+    battle::limit_outward_motion,
     collision::WorldBox,
     command::CommandState,
     expression::{Context, EvalError, Evaluator, Program, Value, compile},
@@ -20,6 +21,33 @@ const MAX_PARAMS: usize = 8 * 1024 * 1024;
 const MAX_ACTION_FRAMES: usize = 100_000;
 type Result<T> = std::result::Result<T, EvalError>;
 type Param = u32;
+// Split the two optional camera flags without splitting function arguments.
+fn camera_pair(raw: &str) -> Result<[Option<&str>; 2]> {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut split = None;
+    for (i, ch) in raw.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '(' | '[' if !quoted => depth += 1,
+            ')' | ']' if !quoted => depth = depth.saturating_sub(1),
+            ',' if !quoted && depth == 0 => {
+                if split.replace(i).is_some() {
+                    return Err(err("Too many movecamera values"));
+                }
+            }
+            _ => {}
+        }
+    }
+    fn optional(v: &str) -> Option<&str> {
+        if v.trim().is_empty() { None } else { Some(v) }
+    }
+    Ok(if let Some(i) = split {
+        [optional(&raw[..i]), optional(&raw[i + 1..])]
+    } else {
+        [optional(raw), None]
+    })
+}
 fn err(s: impl Into<String>) -> EvalError {
     EvalError::new(s)
 }
@@ -90,6 +118,7 @@ enum Op {
     Gravity,
     Turn,
     PlayerPush(Param),
+    ScreenBound(Option<Param>, [Option<Param>; 2]),
     Assert(u16),
     Null,
     Unsupported,
@@ -249,7 +278,6 @@ pub struct RuntimeProgram {
     pub invalid: usize,
     pub excluded_duplicates: usize,
     pub action_frames: usize,
-    priority: Vec<i32>,
     sources: Vec<std::path::PathBuf>,
 }
 impl RuntimeProgram {
@@ -273,7 +301,6 @@ impl RuntimeProgram {
             invalid: 0,
             excluded_duplicates: 0,
             action_frames: 0,
-            priority: vec![],
             sources: scripts.files.iter().map(|f| f.path.clone()).collect(),
         };
         for (id, timeline) in actions {
@@ -312,9 +339,6 @@ impl RuntimeProgram {
                 continue;
             };
             let get = |k| file.get(section, k);
-            if let Some(a) = get("anim").and_then(|s| s.trim().parse::<i32>().ok()) {
-                p.priority.push(a);
-            }
             let entry = (|| -> Result<Entry> {
                 let types = [
                     kind(Some(get("type").unwrap_or("s")), "sacl")?,
@@ -426,6 +450,20 @@ impl RuntimeProgram {
                         "playerpush" => Op::PlayerPush(
                             optional("value")?.ok_or_else(|| err("Missing push value"))?,
                         ),
+                        "screenbound" => {
+                            let value = optional("value")?;
+                            let pair = get("movecamera")
+                                .map(camera_pair)
+                                .transpose()?
+                                .unwrap_or_default();
+                            Op::ScreenBound(
+                                value,
+                                [
+                                    pair[0].map(|x| p.params.add(x)).transpose()?,
+                                    pair[1].map(|x| p.params.add(x)).transpose()?,
+                                ],
+                            )
+                        }
                         "assertspecial" => {
                             let flags = ["flag", "flag2", "flag3"]
                                 .into_iter()
@@ -482,17 +520,62 @@ impl RuntimeProgram {
     pub fn action(&self, id: i32) -> Option<&Animation> {
         self.actions.get(&id).map(|a| &a.timeline)
     }
+    // Prioritize the actual animation parameters of authored states, not
+    // just their conventional state numbers. Runtime still decides branches.
+    fn action_references(&self, state_id: i32, out: &mut Vec<i32>, seen: &mut BTreeSet<i32>) {
+        let Some(state) = self.states.get(&state_id) else {
+            return;
+        };
+        let mut add = |param: Param| {
+            for id in self.params.programs[param as usize].static_integer_choices() {
+                if self.actions.contains_key(&id) && seen.insert(id) {
+                    out.push(id);
+                }
+            }
+        };
+        if let Ok(entry) = &state.entry
+            && let Some(param) = entry.anim
+        {
+            add(param);
+        }
+        for &id in &state.controllers {
+            match self.controllers[id].op {
+                Op::Anim(param, _) | Op::State(_, _, Some(param)) => add(param),
+                _ => {}
+            }
+        }
+    }
     pub fn action_ids(&self) -> impl Iterator<Item = i32> + '_ {
-        let mut seen = BTreeSet::new();
-        [
+        const COMMON: &[i32] = &[
             0, 5, 6, 10, 11, 12, 20, 21, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 51, 52, 53, 100,
-            105, 120, 130, 200, 210, 220, 230, 240, 250, 400, 410, 420, 430, 190, 191, 192, 193,
-            194, 195,
-        ]
-        .into_iter()
-        .chain(self.priority.iter().copied())
-        .chain(self.actions.keys().copied())
-        .filter(move |id| seen.insert(*id))
+            105, 120, 130, 200, 210, 220, 230, 240, 250, 400, 410, 420, 430, 440, 450, 600, 610,
+            620, 630, 640, 650, 190, 191, 192, 193, 194, 195,
+        ];
+        let mut priority = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &id in COMMON {
+            if self.actions.contains_key(&id) && seen.insert(id) {
+                priority.push(id);
+            }
+            self.action_references(id, &mut priority, &mut seen);
+        }
+        for &id in self.states.keys().filter(|id| (0..1000).contains(*id)) {
+            if !COMMON.contains(&id) {
+                self.action_references(id, &mut priority, &mut seen);
+            }
+        }
+        for id in [-3, -2, -1] {
+            self.action_references(id, &mut priority, &mut seen);
+        }
+        for &id in self.states.keys().filter(|id| **id >= 1000) {
+            self.action_references(id, &mut priority, &mut seen);
+        }
+        priority.into_iter().chain(
+            self.actions
+                .keys()
+                .copied()
+                .filter(move |id| seen.insert(*id)),
+        )
     }
 }
 #[derive(Debug)]
@@ -516,6 +599,10 @@ pub struct Actor {
     pub power_max: i32,
     pub palette: u16,
     pub push: bool,
+    pub screen_bound: bool,
+    pub move_camera: [bool; 2],
+    idle_action: i32,
+    idle_recovery_pending: bool,
     turned: bool,
     state_epoch: u64,
     display_elapsed: u64,
@@ -559,6 +646,10 @@ impl Actor {
             power_max: constant(p, "data.power", 3000).max(0),
             palette: 1,
             push: true,
+            screen_bound: true,
+            move_camera: [true; 2],
+            idle_action: anim,
+            idle_recovery_pending: false,
             turned: false,
             state_epoch: 1,
             display_elapsed: 0,
@@ -589,6 +680,8 @@ impl Actor {
         self.display_elapsed
     }
     fn animation(&mut self, id: i32, elapsed: u64) {
+        // Any authored animation selection wins over compatibility recovery.
+        self.idle_recovery_pending = false;
         self.anim = id;
         self.anim_elapsed = elapsed;
         self.display_elapsed = elapsed;
@@ -780,7 +873,8 @@ fn request_state(
     ctrl: Option<i32>,
     anim: Option<i32>,
 ) -> Result<()> {
-    p.states
+    let entry = p
+        .states
         .get(&id)
         .filter(|_| id >= 0)
         .ok_or_else(|| err(format!("Unknown state {id}")))?
@@ -791,6 +885,10 @@ fn request_state(
         animation_offset(p, anim, 1)?;
     }
     let a = &mut c.actors[i];
+    // A legacy root can deliberately omit StateDef anim and use ChangeAnim
+    // guards depending on a helper. Only the first pass after entering 0
+    // is eligible; never replace explicitly selected or retained animation.
+    a.idle_recovery_pending = id == 0 && a.state != 0 && entry.anim.is_none() && anim.is_none();
     if let Some(v) = ctrl.filter(|v| *v != -1) {
         a.ctrl = v != 0;
     }
@@ -1048,6 +1146,19 @@ fn execute(
             let push = val(*id)?.truth()?;
             c.actors[i].push = push;
         }
+        Op::ScreenBound(value, pair) => {
+            let mut flag = |id: Option<Param>| -> Result<bool> {
+                id.map(&mut val)
+                    .transpose()?
+                    .map(|v| v.truth())
+                    .transpose()
+                    .map(|v| v.unwrap_or(false))
+            };
+            let bound = flag(*value)?;
+            let camera = [flag(pair[0])?, flag(pair[1])?];
+            c.actors[i].screen_bound = bound;
+            c.actors[i].move_camera = camera;
+        }
         Op::Assert(flags) => c.actors[i].movement_flags |= *flags,
         Op::Types(types) => c.actors[i].types(*types),
         Op::Null | Op::Unsupported => {}
@@ -1066,6 +1177,7 @@ pub struct Stats {
     pub push_ticks: u64,
     pub native_transitions: u64,
     pub state_loop_limits: u64,
+    pub idle_recoveries: u64,
 }
 #[derive(Clone, Copy, Default)]
 struct Persistence {
@@ -1105,6 +1217,7 @@ impl StateScheduler<'_> {
         let Some(state) = p.states.get(&n) else {
             return false;
         };
+        let mut blocked_idle_anim = false;
         for &id in &state.controllers {
             if self.visits >= MAX_VISITS || e.tick_exhausted() {
                 self.exhausted = true;
@@ -1153,15 +1266,35 @@ impl StateScheduler<'_> {
                     }
                 }
                 Ok(None) => {}
-                Err(error) => self.warn(
-                    id,
-                    format!(
-                        "state {n}, {}:{}: {error}",
-                        p.sources[plan.at.file].display(),
-                        plan.line
-                    ),
-                ),
+                Err(error) => {
+                    if n == 0
+                        && matches!(plan.op, Op::Anim(..))
+                        && error.0 == "Unavailable live redirection: helper"
+                    {
+                        blocked_idle_anim = true;
+                    }
+                    self.warn(
+                        id,
+                        format!(
+                            "state {n}, {}:{}: {error}",
+                            p.sources[plan.at.file].display(),
+                            plan.line
+                        ),
+                    );
+                }
             }
+        }
+        let actor = &mut c.actors[self.i];
+        if n == 0
+            && std::mem::take(&mut actor.idle_recovery_pending)
+            && blocked_idle_anim
+            && actor.anim != actor.idle_action
+            && p.action(actor.idle_action).is_some()
+        {
+            // Workbench fallback only: a missing helper is still unavailable
+            // and logged. Do not fabricate helper values or alter state logic.
+            actor.animation(actor.idle_action, 0);
+            self.stats.idle_recoveries = self.stats.idle_recoveries.saturating_add(1);
         }
         false
     }
@@ -1203,6 +1336,7 @@ pub struct LiveMatch {
     logged: BTreeSet<(usize, usize)>,
     scales: [f64; 2],
     bounds: (f64, f64),
+    screen_limits: Option<((f64, f64), f64)>,
     eval: [Evaluator; 2],
     persistence: [Vec<Persistence>; 2],
     round: RoundClock,
@@ -1297,6 +1431,7 @@ impl LiveMatch {
             logged: BTreeSet::new(),
             scales,
             bounds: (-100_000., 100_000.),
+            screen_limits: None,
             eval: [Evaluator::new(0xCE01), Evaluator::new(0xCE02)],
             persistence,
             round: RoundClock::new(timing),
@@ -1371,6 +1506,8 @@ impl LiveMatch {
                 actor.ctrl = true;
                 actor.movement_flags = 0;
                 actor.push = true;
+                actor.screen_bound = true;
+                actor.move_camera = [true; 2];
                 actor.turned = false;
                 actor.airjumps = 0;
                 ctx.initializing = false;
@@ -1442,22 +1579,47 @@ impl LiveMatch {
             (p[1] * self.scales[i]) as f32,
         )
     }
-    pub fn sync_x(&mut self, i: usize, x: f32) {
-        self.actors[i].position[0] = x as f64 / self.scales[i];
-    }
     pub fn set_stage_bounds(&mut self, bounds: (f32, f32)) {
         if bounds.0.is_finite() && bounds.1.is_finite() && bounds.0 <= bounds.1 {
             self.bounds = (f64::from(bounds.0), f64::from(bounds.1));
             self.clamp_axes();
         }
     }
+    /// Configure once from stage metadata. No camera pose or manual/debug
+    /// rendering flags enter the live simulation.
+    pub fn set_screen_limits(&mut self, bounds: (f32, f32), max_gap: f32) {
+        if bounds.0.is_finite()
+            && bounds.1.is_finite()
+            && bounds.0 <= bounds.1
+            && max_gap.is_finite()
+            && max_gap >= 0.
+        {
+            self.screen_limits = Some((
+                (f64::from(bounds.0), f64::from(bounds.1)),
+                f64::from(max_gap),
+            ));
+            self.clamp_axes();
+        }
+    }
+    fn axis_bounds(&self, i: usize) -> (f64, f64) {
+        if self.actors[i].screen_bound
+            && let Some((screen, _)) = self.screen_limits
+        {
+            let lo = self.bounds.0.max(screen.0);
+            let hi = self.bounds.1.min(screen.1);
+            if lo <= hi {
+                return (lo, hi);
+            }
+        }
+        self.bounds
+    }
     fn x_world(&self, i: usize) -> f64 {
         self.actors[i].position[0] * self.scales[i]
     }
     fn clamp_axes(&mut self) {
         for i in 0..2 {
-            self.actors[i].position[0] =
-                self.x_world(i).clamp(self.bounds.0, self.bounds.1) / self.scales[i];
+            let (lo, hi) = self.axis_bounds(i);
+            self.actors[i].position[0] = self.x_world(i).clamp(lo, hi) / self.scales[i];
         }
     }
     fn push_grounded(&mut self, order: [usize; 2]) {
@@ -1471,12 +1633,23 @@ impl LiveMatch {
         let [l, r] = order;
         let width =
             |i: usize, dir| self.programs[i].physics.width(&self.actors[i], dir) * self.scales[i];
-        let required = (width(l, 1) + width(r, -1)).min(self.bounds.1 - self.bounds.0);
+        let (ll, lh) = self.axis_bounds(l);
+        let (rl, rh) = self.axis_bounds(r);
+        let mut required = (width(l, 1) + width(r, -1)).min((rh - ll).max(0.));
+        if self.actors.iter().all(|a| a.screen_bound)
+            && let Some((_, gap)) = self.screen_limits
+        {
+            required = required.min(gap);
+        }
         let (left, right) = (self.x_world(l), self.x_world(r));
         if right - left < required {
             // Symmetric separation, redistributing displacement against walls.
-            let x = ((left + right - required) * 0.5)
-                .clamp(self.bounds.0, (self.bounds.1 - required).max(self.bounds.0));
+            let low = ll.max(rl - required);
+            let high = lh.min(rh - required);
+            if low > high {
+                return;
+            }
+            let x = ((left + right - required) * 0.5).clamp(low, high);
             self.actors[l].position[0] = x / self.scales[l];
             self.actors[r].position[0] = (x + required) / self.scales[r];
             for stats in &mut self.stats {
@@ -1520,6 +1693,7 @@ impl LiveMatch {
     }
     pub fn advance(&mut self, commands: [Option<&CommandState>; 2]) {
         self.begin_round_tick();
+        let previous = [self.x_world(0), self.x_world(1)];
         let was_grounded = self
             .actors
             .iter()
@@ -1531,6 +1705,8 @@ impl LiveMatch {
         };
         for a in &mut self.actors {
             a.push = true;
+            a.screen_bound = true;
+            a.move_camera = [true; 2];
             a.turned = false;
         }
         for i in 0..2 {
@@ -1633,6 +1809,16 @@ impl LiveMatch {
             e.end_tick();
         }
         self.clamp_axes();
+        if self.actors.iter().all(|a| a.screen_bound)
+            && let Some((_, gap)) = self.screen_limits
+        {
+            let mut next = [self.x_world(0), self.x_world(1)];
+            limit_outward_motion(previous, &mut next, gap);
+            for i in 0..2 {
+                self.actors[i].position[0] = next[i] / self.scales[i];
+            }
+            self.clamp_axes();
+        }
         // Airborne crossovers may swap sides before landing. Only prevent
         // tunneling when both actors started the tick on the ground.
         let order = if was_grounded {

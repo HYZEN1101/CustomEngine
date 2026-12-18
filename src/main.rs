@@ -17,6 +17,8 @@ mod battle_audio;
 #[cfg(feature = "desktop")]
 mod battle_gpu;
 #[cfg(feature = "desktop")]
+mod battle_stream;
+#[cfg(feature = "desktop")]
 mod battle_ui;
 #[cfg(feature = "desktop")]
 mod content_ui;

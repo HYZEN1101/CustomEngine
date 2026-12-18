@@ -276,11 +276,18 @@ impl CommandBank {
         };
         let offset = self.stats.steps;
         self.stats.steps += steps.len();
+        // A single held chord is a current-input predicate, not a
+        // buffered tap. Do not prolong it after the physical release.
+        let buffer = if steps.len() == 1 && steps[0].hold_only() {
+            1
+        } else {
+            buffer.max(1)
+        };
         self.patterns.push(Pattern {
             name: id,
             steps,
             time,
-            buffer: buffer.max(1),
+            buffer,
             offset,
         });
         self.stats.ready += 1;

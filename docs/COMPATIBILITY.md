@@ -124,3 +124,59 @@ with real state 191, return to control, previous movement/backdash and
 attack regressions. The SDL dummy test covers F12, pause-step, R and F9
 plus motif timing resolution. This proves internal regression behavior,
 not tick-by-tick execution against an original executable.
+
+
+### Camera and helper-dependent root idle (0.4.10)
+
+Cross-checked stage camera behavior and screen-bound responsibilities
+against the local MUGEN Unleashed camera.c, matchload.c and playerstate.c
+behavioral reference, and Ikemen GO camera.go and bytecode.go. No
+decompiled code is included. Root physics owns stage axes; the view
+consumes those axes, never feeds camera positions back into simulation.
+Tension, floortension, verticalfollow, stage bounds and zoom ranges guide
+framing. ScreenBound is per-tick, with separate movecamera X/Y flags;
+the current two-root approximation uses a static maximum viewport
+separation and stage-axis bounds, not exact legacy Width edge,
+version-specific off-stage, advanced vertical tension or helper rules.
+
+Infernox's StateDef 0 has no explicit anim and its idle ChangeAnim
+requires Helper(824). With helper execution pending, the controller
+fails rather than selecting its stance; the root may otherwise retain
+its intro or movement animation. A one-shot fallback to the selected
+stance only on entry to idle, after this exact unavailable-helper error
+and only in the absence of an authored animation choice, restores
+display/runtime animation consistency. It does not fabricate helper
+queries or permit other helper-dependent controllers. Full helper
+execution will supersede this workaround.
+
+
+### Animation artwork (0.4.11)
+
+Infernox state 200 selects AIR 200 or 201 according to opponent distance. The original startup art planner omitted ChangeAnim-only variants when its 96-action cap was reached, despite correct runtime state transitions. Preload compiled result branches and stream true current-frame sprites when a dynamic action is cold. No animation IDs are overridden or guessed. Missing source sprites remain diagnostic; first-use cold art can arrive after its first frame. Native textures use unique bitmap identity to avoid stale textures after LRU eviction.
+
+### Duplicate scalar parameters and held predicates (0.4.12)
+
+MUGEN Unleashed's local ini.c / statedef.c reference and Ikemen GO's
+IniSection parser both select the first ordinary parameter occurrence.
+The CNS/CMD importer previously returned the last value. Authored
+duplicate velocity initialization must therefore retain the first value,
+while repeated trigger rows remain conjunctive within their group.
+This change applies to script scalar lookup and indexed command defaults,
+not generic motif DEF lookup or an overhaul of constants import.
+
+MUGEN's cmdinput.c renews a single held input predicate for one tick;
+Ikemen also forces hold-only buffers to one tick. The independent runtime
+now uses one tick for any single-step hold-only chord, even when the
+CMD defaults declare a longer buffer. Buffered taps, release commands,
+and mixed motion chords retain their existing behavior. This change does
+not implement hit-pause or all multi-step hold semantics.
+
+Local Testament-HY states 700/710 had duplicate velocity assignments
+(positive/negative movement followed by zero). The prior build advanced
+the animation but had zero displacement; the corrected build moves in
+the authored direction on the first tick, applying its friction afterward.
+State 720 stays stationary. Momoko's Ptan common state 40 chooses a short
+hop on early Up release. Her gravity remains the authored .44. The patch
+restores the distinction between tap and held jumps. The authored -2
+variable writes still follow -3, so no fabricated extra acceleration is
+applied. Actual hit immunity and visual effects are outside this phase.

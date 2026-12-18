@@ -372,9 +372,9 @@ impl ScriptFile {
                     continue;
                 };
                 if key.eq_ignore_ascii_case("command.time") {
-                    command_default_time = Some(row.value);
+                    command_default_time.get_or_insert(row.value);
                 } else if key.eq_ignore_ascii_case("command.buffer.time") {
-                    command_default_buffer_time = Some(row.value);
+                    command_default_buffer_time.get_or_insert(row.value);
                 }
             }
         }
@@ -406,10 +406,11 @@ impl ScriptFile {
     pub fn value(&self, row: &Row) -> &str {
         row.value.get(&self.text)
     }
+    /// Ordinary CNS/CMD keys use the first occurrence. Repeated trigger
+    /// rows are deliberately collected separately, in authored order.
     pub fn get(&self, section: &Section, key: &str) -> Option<&str> {
         self.rows(section)
             .iter()
-            .rev()
             .find(|r| self.key(r).is_some_and(|k| k.eq_ignore_ascii_case(key)))
             .map(|r| self.value(r))
     }

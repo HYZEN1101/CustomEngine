@@ -3,6 +3,7 @@
 use crate::{
     battle_audio::{BattleAudio, Command as AudioCommand},
     battle_gpu::NativeRenderer,
+    battle_stream::SpriteStream,
     preview_ui::sprite_bitmap,
 };
 use custom_engine::{
@@ -84,6 +85,7 @@ struct Assets {
     script_errors: [Option<String>; 2],
     runtime: [Option<Arc<RuntimeProgram>>; 2],
     action_visuals: [Option<Arc<ActionVisuals>>; 2],
+    action_archives: [Option<PathBuf>; 2],
     round_timing: RoundTiming,
     round_source: String,
 }
@@ -196,6 +198,7 @@ fn load(
     let mut script_errors = [None, None];
     let mut runtime = [None, None];
     let mut action_visuals = [None, None];
+    let mut action_archives = [None, None];
     for i in 0..2 {
         if cancel() {
             return Err("Cancelled".into());
@@ -207,6 +210,7 @@ fn load(
             script_errors[1] = script_errors[0].clone();
             runtime[1] = runtime[0].clone();
             action_visuals[1] = action_visuals[0].clone();
+            action_archives[1] = action_archives[0].clone();
             continue;
         }
         match CharacterScripts::load(&request.root, &request.fighters[i], cancel) {
@@ -235,12 +239,13 @@ fn load(
                         },
                         cancel,
                     );
-                    Ok((program, Arc::new(visuals)))
+                    Ok((program, Arc::new(visuals), prepared.archive))
                 };
                 match build_runtime() {
-                    Ok((program, visuals)) => {
+                    Ok((program, visuals, archive)) => {
                         runtime[i] = Some(program);
                         action_visuals[i] = Some(visuals);
+                        action_archives[i] = Some(archive);
                     }
                     Err(e) => {
                         if cancel() {
@@ -303,6 +308,7 @@ fn load(
         script_errors,
         runtime,
         action_visuals,
+        action_archives,
         round_timing,
         round_source,
     })
@@ -374,6 +380,8 @@ pub struct Workbench<'a> {
     cancelled: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     assets: Option<Assets>,
+    stream_archives: Arc<ArchiveCache>,
+    streams: [Option<SpriteStream>; 2],
     state: Option<BattleState>,
     renderer: NativeRenderer<'a>,
     cpu: bool,
@@ -440,6 +448,7 @@ impl<'a> Workbench<'a> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let token = Arc::clone(&cancelled);
         let (send, receive) = mpsc::sync_channel(1);
+        let stream_archives = archives.clone();
         let worker = thread::spawn(move || run_worker(request, archives, cached, token, send));
         Ok(Self {
             creator,
@@ -447,6 +456,8 @@ impl<'a> Workbench<'a> {
             cancelled,
             worker: Some(worker),
             assets: None,
+            stream_archives,
+            streams: [None, None],
             state: None,
             renderer: NativeRenderer::new(creator),
             cpu: false,
@@ -587,7 +598,7 @@ impl<'a> Workbench<'a> {
                 if let (Some(a), Some(s)) = (&self.assets, &mut self.state) {
                     s.manual_camera = !s.manual_camera;
                     if !s.manual_camera {
-                        s.constrain_and_follow(a.layout);
+                        s.follow(a.layout);
                     }
                     self.dirty = true;
                 }
@@ -708,6 +719,18 @@ impl<'a> Workbench<'a> {
                     log.info("Battle audio subsystem unavailable");
                 }
                 self.state = Some(BattleState::new(&assets.stage, assets.layout));
+                self.streams = std::array::from_fn(|i| {
+                    if i == 1 && Arc::ptr_eq(&assets.fighters[0], &assets.fighters[1]) {
+                        return None;
+                    }
+                    assets.action_archives[i].as_ref().map(|path| {
+                        SpriteStream::start(
+                            path.clone(),
+                            self.stream_archives.clone(),
+                            !assets.fighters[i].palette.info.slots.is_empty(),
+                        )
+                    })
+                });
                 self.assets = Some(assets);
                 self.info = Some(info);
                 self.last_frame = Instant::now();
@@ -773,7 +796,11 @@ impl<'a> Workbench<'a> {
                                 palettes,
                             )
                         };
-                        live.set_stage_bounds(a.layout.reachable_bounds());
+                        live.set_stage_bounds(a.layout.movement_bounds);
+                        live.set_screen_limits(
+                            a.layout.reachable_bounds(),
+                            a.layout.maximum_screen_gap(),
+                        );
                         Some(live)
                     }
                     _ => {
@@ -838,11 +865,6 @@ impl<'a> Workbench<'a> {
                         // Focus loss already rebases both buffers; keep the
                         // inactive banks available to negative command triggers.
                         let frames = std::array::from_fn(|i| self.command_states[i].as_ref());
-                        live.set_stage_bounds(if s.manual_camera {
-                            a.layout.movement_bounds
-                        } else {
-                            a.layout.reachable_bounds()
-                        });
                         let old_phase = live.round_phase();
                         live.advance(frames);
                         if live.round_mode() && old_phase != live.round_phase() {
@@ -857,9 +879,6 @@ impl<'a> Workbench<'a> {
                         for i in 0..2 {
                             let actor = &live.actors[i];
                             s.positions[i] = live.stage_position(i);
-                            s.positions[i].0 = s.positions[i]
-                                .0
-                                .clamp(a.layout.movement_bounds.0, a.layout.movement_bounds.1);
                             s.facing[i] = actor.facing;
                             if actor.state != self.last_states[i] {
                                 if self.debug || self.command_debug {
@@ -875,35 +894,17 @@ impl<'a> Workbench<'a> {
                                 }
                                 self.last_states[i] = actor.state;
                             }
-                            if !a.action_visuals[i]
-                                .as_ref()
-                                .is_some_and(|v| v.has(actor.anim))
-                                && self.live_logged_actions.len() < 32
-                                && self.live_logged_actions.insert((i, actor.anim))
-                            {
-                                log.info(format!(
-                                    "STATE P{} action {} artwork not cached; drawing idle fallback",
-                                    i + 1,
-                                    actor.anim
-                                ));
-                            }
                         }
                         for d in &live.diagnostics[self.live_diagnostics..] {
                             log.info(format!("STATE warning: {d}"));
                         }
                         self.live_diagnostics = live.diagnostics.len();
-                        s.advance(
+                        s.advance_view(
                             &a.stage,
                             a.layout,
-                            VisualInput {
-                                horizontal: [0, 0],
-                                ..self.input
-                            },
-                            1,
+                            self.input,
+                            live.actors.each_ref().map(|actor| actor.move_camera),
                         );
-                        for i in 0..2 {
-                            live.sync_x(i, s.positions[i].0);
-                        }
                         if live.tick % 120 == 0 {
                             log.info(format!(
                                 "STATE tick {} P1 {:?} P2 {:?}",
@@ -919,6 +920,100 @@ impl<'a> Workbench<'a> {
         }
         self.tick = s.tick;
         self.dropped = self.clock.dropped_ticks;
+    }
+    fn stream_slot(a: &Assets, i: usize) -> usize {
+        if i == 1 && Arc::ptr_eq(&a.fighters[0], &a.fighters[1]) {
+            0
+        } else {
+            i
+        }
+    }
+    fn stream_artwork(&mut self, log: &mut Logger) {
+        for stream in self.streams.iter_mut().flatten() {
+            if stream.poll(|message| log.info(message)) {
+                self.dirty = true;
+            }
+        }
+        let mut wanted: [Vec<Id>; 2] = [Vec::new(), Vec::new()];
+        if let (Some(a), Some(live)) = (&self.assets, &self.live) {
+            // Current frames first, then up to 12 upcoming tick samples.
+            for offset in 0..=12 {
+                for i in 0..2 {
+                    let actor = &live.actors[i];
+                    let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i])
+                    else {
+                        continue;
+                    };
+                    if visuals.has(actor.anim) {
+                        continue;
+                    }
+                    let Some(animation) = program.action(actor.anim) else {
+                        continue;
+                    };
+                    let frame = animation.frame_at(actor.render_elapsed().saturating_add(offset));
+                    if frame.duration == 0 {
+                        continue;
+                    }
+                    let Some(sprite) = frame.sprite else {
+                        continue;
+                    };
+                    let id = Id(sprite.0, sprite.1);
+                    if a.fighters[i].has_action_sprite(visuals, id) {
+                        continue;
+                    }
+                    let slot = Self::stream_slot(a, i);
+                    if let Some(stream) = &self.streams[slot] {
+                        if !stream.visuals.has(id)
+                            && !stream.missing(id)
+                            && self.live_logged_actions.len() < 32
+                            && self.live_logged_actions.insert((i, actor.anim))
+                        {
+                            log.info(format!(
+                                "STATE P{} action {} artwork requested from stream",
+                                i + 1,
+                                actor.anim
+                            ));
+                        }
+                        if !wanted[slot].contains(&id) {
+                            wanted[slot].push(id);
+                        }
+                    }
+                }
+            }
+        }
+        for (stream, ids) in self.streams.iter_mut().zip(wanted) {
+            if let Some(stream) = stream {
+                stream.request(&ids);
+            }
+        }
+    }
+    fn artwork_status(&self, i: usize) -> &'static str {
+        let (Some(a), Some(live)) = (&self.assets, &self.live) else {
+            return "";
+        };
+        let actor = &live.actors[i];
+        let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i]) else {
+            return "ART MISSING";
+        };
+        let Some(animation) = program.action(actor.anim) else {
+            return "AIR MISSING";
+        };
+        let frame = animation.frame_at(actor.render_elapsed());
+        if frame.duration == 0 {
+            return "";
+        }
+        let Some(sprite) = frame.sprite else {
+            return "";
+        };
+        let id = Id(sprite.0, sprite.1);
+        if a.fighters[i].has_action_sprite(visuals, id) {
+            return "";
+        }
+        match &self.streams[Self::stream_slot(a, i)] {
+            Some(stream) if stream.visuals.has(id) => "",
+            Some(stream) if !stream.missing(id) => "ART LOADING",
+            _ => "ART MISSING",
+        }
     }
     fn scene(&mut self, canvas: &mut WindowCanvas, log: &mut Logger) -> Result<(), String> {
         let (Some(a), Some(s)) = (&self.assets, &self.state) else {
@@ -941,17 +1036,27 @@ impl<'a> Workbench<'a> {
                     (&self.live, &a.action_visuals[i], &a.runtime[i])
                 {
                     let actor = &live.actors[i];
-                    if visuals.has(actor.anim) {
-                        return f.action_pose(
-                            visuals,
-                            program,
-                            actor.anim,
-                            actor.render_elapsed(),
-                            local.0,
-                            s.positions[i],
-                            s.facing[i],
-                            a.palettes[i],
-                        );
+                    if let Some(animation) = program.action(actor.anim) {
+                        let frame = animation.frame_at(actor.render_elapsed());
+                        if frame.duration == 0 || frame.sprite.is_none() {
+                            return None;
+                        }
+                    }
+                    let stream = self.streams[Self::stream_slot(a, i)]
+                        .as_ref()
+                        .map(|s| &s.visuals);
+                    if let Some(pose) = f.action_pose_streamed(
+                        visuals,
+                        stream,
+                        program,
+                        actor.anim,
+                        actor.render_elapsed(),
+                        local.0,
+                        s.positions[i],
+                        s.facing[i],
+                        a.palettes[i],
+                    ) {
+                        return Some(pose);
                     }
                 }
                 f.pose(s.tick, local.0, s.positions[i], s.facing[i], a.palettes[i])
@@ -1089,6 +1194,7 @@ impl<'a> Workbench<'a> {
             }
         }
         self.advance(log);
+        self.stream_artwork(log);
         canvas.set_draw_color(Color::RGB(5, 8, 12));
         canvas.clear();
         if self.error.is_none() {
@@ -1202,11 +1308,6 @@ impl<'a> Workbench<'a> {
                 76,
             )?;
             for (i, actor) in live.actors.iter().enumerate() {
-                let ready = self
-                    .assets
-                    .as_ref()
-                    .and_then(|a| a.action_visuals[i].as_ref())
-                    .is_some_and(|v| v.has(actor.anim));
                 label(
                     canvas,
                     12.,
@@ -1222,7 +1323,7 @@ impl<'a> Workbench<'a> {
                         actor.position[1],
                         actor.velocity[0],
                         actor.velocity[1],
-                        if ready { "" } else { "IDLE FALLBACK" },
+                        self.artwork_status(i),
                     ),
                     76,
                 )?;
@@ -1546,6 +1647,158 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local authorized Infernox files"]
+    fn infernox_near_and_far_x_artwork() {
+        let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+        let path = root.join("chars/Infernox-CKOFM/Infernox-CKOFM.def");
+        let archives = ArchiveCache::default();
+        let fighter = load_fighter(&root, &path, &archives, &|| false).unwrap();
+        let prepared = preview_data::prepare(&root, &path, Kind::Large).1.unwrap();
+        let scripts = CharacterScripts::load(&root, &path, &|| false).unwrap();
+        let commands = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+        let expressions = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+        let program = Arc::new(
+            RuntimeProgram::build(
+                &scripts,
+                expressions,
+                custom_engine::scene::animations(
+                    &Def::load(prepared.air.as_ref().unwrap()).unwrap(),
+                ),
+                &|| false,
+            )
+            .unwrap(),
+        );
+        let (mut sprites, _) = prepared.open(Some(&archives)).unwrap();
+        let visuals = ActionVisuals::load(
+            &fighter.stance,
+            &program,
+            |id| {
+                let idx = sprites.find(id).ok_or("sprite missing")?;
+                let recolor =
+                    sprites.uses_character_palette(idx) && !fighter.palette.info.slots.is_empty();
+                sprite_bitmap(&mut sprites, idx).map(|b| (b, recolor))
+            },
+            &|| false,
+        );
+        println!(
+            "prepared {} actions, {:.2} MiB; 200={}, 201={}",
+            visuals.count(),
+            visuals.bytes() as f64 / 1048576.,
+            visuals.has(200),
+            visuals.has(201)
+        );
+        let cold = ActionVisuals::load(
+            &fighter.stance,
+            &program,
+            |_| Err("preload deliberately omitted".into()),
+            &|| false,
+        );
+        let mut stream = SpriteStream::start(
+            prepared.archive.clone(),
+            Arc::new(ArchiveCache::default()),
+            !fighter.palette.info.slots.is_empty(),
+        );
+        let action = program.action(201).unwrap();
+        let (frame_tick, sprite) = (0..13)
+            .find_map(|t| {
+                let sprite = action.frame_at(t).sprite?;
+                let id = Id(sprite.0, sprite.1);
+                (!fighter.has_action_sprite(&cold, id)).then_some((t, id))
+            })
+            .expect("expected some cold X art");
+        assert!(
+            fighter
+                .action_pose(&cold, &program, 201, frame_tick, 320., (0., 0.), 1, Some(1))
+                .is_none()
+        );
+        stream.request(&[sprite]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !stream.visuals.has(sprite) {
+            stream.poll(|message| panic!("{message}"));
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let streamed = fighter
+            .action_pose_streamed(
+                &cold,
+                Some(&stream.visuals),
+                &program,
+                201,
+                frame_tick,
+                320.,
+                (0., 0.),
+                1,
+                Some(1),
+            )
+            .unwrap();
+        let warm = fighter
+            .action_pose(
+                &visuals,
+                &program,
+                201,
+                frame_tick,
+                320.,
+                (0., 0.),
+                1,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(
+            streamed.bitmap.native_rgba(true, streamed.palette),
+            warm.bitmap.native_rgba(true, warm.palette)
+        );
+        for (distance, action) in [(30., 200), (140., 201)] {
+            let mut m = LiveMatch::new_with_palettes(
+                [program.clone(), program.clone()],
+                [(-distance / 2., 0.), (distance / 2., 0.)],
+                [1, -1],
+                [1., 1.],
+                [fighter.stance.action; 2],
+                [1, 1],
+            );
+            let mut c = CommandState::new(commands.clone());
+            c.advance(
+                InputFrame {
+                    buttons: custom_engine::command::button_bit('x'),
+                    ..Default::default()
+                },
+                1,
+            );
+            m.advance([Some(&c), None]);
+            println!(
+                "distance {distance}: state {}, anim {}, cached {}",
+                m.actors[0].state,
+                m.actors[0].anim,
+                visuals.has(action)
+            );
+            assert_eq!((m.actors[0].state, m.actors[0].anim), (200, action));
+            assert!(visuals.has(action));
+            for _ in 0..13 {
+                let a = &m.actors[0];
+                if a.state == 200 {
+                    assert!(
+                        fighter
+                            .action_pose(
+                                &visuals,
+                                &program,
+                                a.anim,
+                                a.render_elapsed(),
+                                320.,
+                                m.stage_position(0),
+                                a.facing,
+                                Some(1)
+                            )
+                            .is_some()
+                    );
+                }
+                c.advance(InputFrame::default(), 1);
+                m.advance([Some(&c), None]);
+            }
+            assert_eq!((m.actors[0].state, m.actors[0].anim), (0, 0));
         }
     }
 

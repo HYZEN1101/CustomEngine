@@ -329,6 +329,28 @@ impl Program {
     pub fn estimated_bytes(&self) -> usize {
         self.bytes
     }
+    /// Static result branches only, never constants in predicates or indices.
+    pub(crate) fn static_integer_choices(&self) -> Vec<i32> {
+        let mut work = vec![self.root];
+        let mut result = Vec::new();
+        while let Some(id) = work.pop() {
+            match &self.nodes[id as usize] {
+                Node::Literal(value) => {
+                    if let Ok(v) = value.integer() {
+                        result.push(v);
+                    }
+                }
+                Node::Query { name, args }
+                    if matches!(name.as_ref(), "ifelse" | "cond") && args.len() == 3 =>
+                {
+                    work.push(args[2]);
+                    work.push(args[1]);
+                }
+                _ => {}
+            }
+        }
+        result
+    }
     pub fn queries(&self) -> impl Iterator<Item = &str> {
         self.nodes.iter().filter_map(|node| match node {
             Node::Query { name, .. } => Some(name.as_ref()),

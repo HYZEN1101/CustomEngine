@@ -1,6 +1,6 @@
 //! Native SDL renderer: texture allocation/upload occurs only on the UI thread.
-//! Cache keys are identities of immutable scene bitmaps and palettes, valid for
-//! the lifetime of one workbench. No pointers are ever dereferenced via keys.
+//! Cache keys use stable bitmap identities and immutable palette addresses
+//! for one workbench. No pointers are dereferenced via keys.
 use custom_engine::{
     scene::StageBlend,
     stage_scene::{NativeDraw, NativeQuad},
@@ -19,7 +19,7 @@ const TEXTURE_BYTES: usize = 96 * 1024 * 1024;
 const TEXTURE_ENTRIES: usize = 1024;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
-    bitmap: usize,
+    bitmap: u64,
     palette: usize,
     mask: bool,
     blend: u32,
@@ -32,7 +32,7 @@ impl Key {
             StageBlend::Add(s, d) => 2 + (u32::from(s) << 10) + u32::from(d),
         };
         Self {
-            bitmap: draw.bitmap as *const _ as usize,
+            bitmap: draw.bitmap.cache_id(),
             palette: draw.palette.map_or(0, |p| p.as_ptr() as usize),
             mask: draw.mask,
             blend,

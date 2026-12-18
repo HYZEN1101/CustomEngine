@@ -9,7 +9,10 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub const SCENE_BYTES: usize = 16 * 1024 * 1024;
@@ -382,7 +385,9 @@ enum BitmapData {
     Indexed(Vec<u8>, Vec<[u8; 4]>),
     Rgba(Vec<u8>),
 }
+static NEXT_BITMAP_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Bitmap {
+    identity: u64,
     w: u32,
     h: u32,
     axis: (i16, i16),
@@ -400,6 +405,7 @@ impl Bitmap {
             return Err("Invalid indexed stage bitmap".into());
         }
         Ok(Self {
+            identity: NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed),
             w,
             h,
             axis,
@@ -411,17 +417,22 @@ impl Bitmap {
             return Err("Invalid RGBA stage bitmap".into());
         }
         Ok(Self {
+            identity: NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed),
             w,
             h,
             axis,
             data: BitmapData::Rgba(rgba),
         })
     }
-    pub(crate) fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         match &self.data {
             BitmapData::Indexed(p, c) => p.capacity() + c.capacity() * 4,
             BitmapData::Rgba(p) => p.capacity(),
         }
+    }
+    /// Unique identity even after an evicted allocation address is reused.
+    pub fn cache_id(&self) -> u64 {
+        self.identity
     }
     pub fn size(&self) -> (u32, u32) {
         (self.w, self.h)

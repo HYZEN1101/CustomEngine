@@ -111,7 +111,7 @@ impl Stance {
     }
 }
 /// Extra action artwork, prepared off the render thread. Shared sprite ids
-/// cost memory only once; an incomplete action never appears as a valid pose.
+/// cost memory only once. Ready actions need no background decoding.
 pub struct ActionVisuals {
     sprites: BTreeMap<Id, RawSprite>,
     ready: BTreeSet<i32>,
@@ -189,6 +189,59 @@ impl ActionVisuals {
         self.bytes
     }
 }
+/// Supplemental LRU for artwork not covered by the startup cache.
+pub const STREAM_SPRITE_BYTES: usize = 8 * 1024 * 1024;
+pub const STREAM_SPRITE_COUNT: usize = 256;
+#[derive(Default)]
+pub struct StreamedVisuals {
+    sprites: BTreeMap<Id, (RawSprite, u64)>,
+    bytes: usize,
+    clock: u64,
+}
+impl StreamedVisuals {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn count(&self) -> usize {
+        self.sprites.len()
+    }
+    pub fn has(&self, id: Id) -> bool {
+        self.sprites.contains_key(&id)
+    }
+    pub fn touch(&mut self, id: Id) -> bool {
+        if let Some((_, used)) = self.sprites.get_mut(&id) {
+            self.clock = self.clock.saturating_add(1);
+            *used = self.clock;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn insert(&mut self, id: Id, bitmap: Bitmap, recolor: bool) -> Result<(), String> {
+        let bytes = bitmap.bytes();
+        if bytes > STREAM_SPRITE_BYTES {
+            return Err("Streamed sprite exceeds byte budget".into());
+        }
+        if self.touch(id) {
+            return Ok(());
+        }
+        while self.bytes + bytes > STREAM_SPRITE_BYTES || self.sprites.len() >= STREAM_SPRITE_COUNT
+        {
+            let victim = self
+                .sprites
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(id, _)| *id)
+                .ok_or("No evictable artwork")?;
+            self.bytes -= self.sprites.remove(&victim).unwrap().0.bitmap.bytes();
+        }
+        self.clock = self.clock.saturating_add(1);
+        self.sprites
+            .insert(id, (RawSprite { bitmap, recolor }, self.clock));
+        self.bytes += bytes;
+        Ok(())
+    }
+}
 pub struct FighterAsset {
     pub name: String,
     pub geometry: FighterGeometry,
@@ -199,9 +252,36 @@ impl FighterAsset {
     pub fn bytes(&self) -> usize {
         self.stance.bytes() + self.palette.bytes()
     }
+    pub fn has_action_sprite(&self, visuals: &ActionVisuals, id: Id) -> bool {
+        self.stance.sprites.contains_key(&id) || visuals.sprites.contains_key(&id)
+    }
     pub fn action_pose<'a>(
         &'a self,
         visuals: &'a ActionVisuals,
+        program: &crate::state_runtime::RuntimeProgram,
+        action: i32,
+        tick: u64,
+        stage_width: f32,
+        position: (f32, f32),
+        facing: i8,
+        palette: Option<u16>,
+    ) -> Option<WorldSprite<'a>> {
+        self.action_pose_streamed(
+            visuals,
+            None,
+            program,
+            action,
+            tick,
+            stage_width,
+            position,
+            facing,
+            palette,
+        )
+    }
+    pub fn action_pose_streamed<'a>(
+        &'a self,
+        visuals: &'a ActionVisuals,
+        stream: Option<&'a StreamedVisuals>,
         program: &crate::state_runtime::RuntimeProgram,
         action: i32,
         tick: u64,
@@ -219,7 +299,8 @@ impl FighterAsset {
             .stance
             .sprites
             .get(&id)
-            .or_else(|| visuals.sprites.get(&id))?;
+            .or_else(|| visuals.sprites.get(&id))
+            .or_else(|| stream?.sprites.get(&id).map(|(sprite, _)| sprite))?;
         Some(WorldSprite {
             bitmap: &raw.bitmap,
             frame,
@@ -266,12 +347,14 @@ pub struct BattleLayout {
     pub camera: Camera,
     pub zoom_bounds: (f32, f32),
     pub screen_margins: (f32, f32),
+    pub tension: f32,
+    pub floor_tension: f32,
+    pub vertical_follow: f32,
     width: f32,
     step: f32,
 }
 impl BattleLayout {
-    /// Reachable axis interval in automatic-camera mode. Shared with live
-    /// physics so camera clipping does not undo grounded push at a wall.
+    /// Static physical screen reach, independent of the current camera pose.
     pub fn reachable_bounds(self) -> (f32, f32) {
         let half = self.width * 0.5;
         let (ml, mr) = self.screen_margins;
@@ -288,6 +371,10 @@ impl BattleLayout {
         } else {
             self.movement_bounds
         }
+    }
+
+    pub fn maximum_screen_gap(self) -> f32 {
+        (self.width - self.screen_margins.0 - self.screen_margins.1) / self.zoom_bounds.0
     }
 
     pub fn parse(def: &Def, stage: &StageScene) -> Self {
@@ -323,6 +410,9 @@ impl BattleLayout {
                 zoom_out.max(zoom_in).max(camera.zoom),
             ),
             screen_margins: (margin("screenleft"), margin("screenright")),
+            tension: bound("tension", 50. * unit).max(0.),
+            floor_tension: bound("floortension", 0.).max(0.),
+            vertical_follow: bound("verticalfollow", 0.2).clamp(0., 1.),
             width,
             camera,
             step: 2. * unit,
@@ -343,6 +433,7 @@ pub struct BattleState {
     pub stage: StageInstance,
     pub manual_camera: bool,
     pub requested_zoom: f32,
+    tracking: [[bool; 2]; 2],
 }
 impl BattleState {
     pub fn new(scene: &StageScene, layout: BattleLayout) -> Self {
@@ -354,8 +445,12 @@ impl BattleState {
             stage: StageInstance::new(scene),
             manual_camera: false,
             requested_zoom: layout.camera.zoom,
+            tracking: [[true; 2]; 2],
         };
-        state.constrain_and_follow(layout);
+        // Keep authored spawn and camera initialization separate.
+        state.limit_visual_motion(layout, state.positions);
+        state.follow(layout);
+        state.camera.y = layout.camera.y;
         state
     }
     /// The requested zoom is clamped to the stage's authored range. Automatic
@@ -366,63 +461,112 @@ impl BattleState {
         if self.manual_camera {
             self.camera.zoom = self.requested_zoom;
         } else {
-            self.constrain_and_follow(layout);
+            self.follow(layout);
         }
     }
-    pub fn constrain_and_follow(&mut self, layout: BattleLayout) {
+    /// Observe world-space axes; never write to the fighters. The camera
+    /// holds its center inside the authored horizontal tension region.
+    pub fn follow(&mut self, layout: BattleLayout) {
         let half = layout.width * 0.5;
         let (ml, mr) = layout.screen_margins;
-        let min_zoom = layout.zoom_bounds.0;
-        let reach_left = (half - ml) / min_zoom;
-        let reach_right = (half - mr) / min_zoom;
+        let tracked = self
+            .positions
+            .iter()
+            .zip(self.tracking)
+            .filter(|(_, flags)| flags[0]);
+        let (a, b) = tracked.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (p, _)| {
+            (lo.min(p.0), hi.max(p.0))
+        });
+        if a <= b {
+            let gap = (b - a).max(0.001);
+            let fit = ((layout.width - ml - mr) / gap)
+                .min(if a < layout.camera_bounds.0 {
+                    (half - ml) / (layout.camera_bounds.0 - a)
+                } else {
+                    f32::INFINITY
+                })
+                .min(if b > layout.camera_bounds.1 {
+                    (half - mr) / (b - layout.camera_bounds.1)
+                } else {
+                    f32::INFINITY
+                });
+            let target = self
+                .requested_zoom
+                .min(fit)
+                .clamp(layout.zoom_bounds.0, layout.zoom_bounds.1);
+            // Open as required to keep tracked roots visible; ease closing.
+            let zoom = target.min(self.camera.zoom + 0.015);
+            let lower = (b - (half - mr) / zoom).max(layout.camera_bounds.0);
+            let upper = (a + (half - ml) / zoom).min(layout.camera_bounds.1);
+            let left_reach = ((half - ml) / zoom).min((half / zoom - layout.tension).max(0.));
+            let right_reach = ((half - mr) / zoom).min((half / zoom - layout.tension).max(0.));
+            let tension_low = b - right_reach;
+            let tension_high = a + left_reach;
+            let desired = if tension_low <= tension_high {
+                self.camera.x.clamp(tension_low, tension_high)
+            } else {
+                (tension_low + tension_high) * 0.5
+            };
+            // Ease ordinary scrolling, but never let easing clip a root
+            // which can be framed within the actual screen margins.
+            let eased = self.camera.x + (desired - self.camera.x) * 0.25;
+            self.camera.x = if lower <= upper {
+                eased.clamp(lower, upper)
+            } else {
+                ((lower + upper) * 0.5).clamp(layout.camera_bounds.0, layout.camera_bounds.1)
+            };
+            self.camera.zoom = zoom;
+        }
+        let highest = self
+            .positions
+            .iter()
+            .zip(self.tracking)
+            .filter(|(_, flags)| flags[1])
+            .map(|(p, _)| p.1)
+            .reduce(f32::min);
+        if let Some(y) = highest {
+            let lift = (-y - layout.floor_tension).max(0.) * layout.vertical_follow;
+            let target =
+                (layout.camera.y - lift).clamp(layout.camera_y_bounds.0, layout.camera_y_bounds.1);
+            let diff = target - self.camera.y;
+            self.camera.y = if diff.abs() < 0.01 {
+                target
+            } else {
+                self.camera.y + diff * 0.25
+            };
+        }
+    }
+    fn limit_visual_motion(&mut self, layout: BattleLayout, previous: [(f32, f32); 2]) {
         let (lo, hi) = layout.reachable_bounds();
-        if lo <= hi {
-            for pos in &mut self.positions {
-                pos.0 = pos.0.clamp(lo, hi);
-            }
+        let mut x = self.positions.map(|p| f64::from(p.0.clamp(lo, hi)));
+        limit_outward_motion(
+            previous.map(|p| f64::from(p.0)),
+            &mut x,
+            f64::from(layout.maximum_screen_gap()),
+        );
+        for i in 0..2 {
+            self.positions[i].0 = x[i] as f32;
         }
-        // Keep both fighters inside one reachable viewport, even if both
-        // inputs move away from one another on the same simulation tick.
-        let max_gap = reach_left + reach_right;
-        let (left, right) = if self.positions[0].0 <= self.positions[1].0 {
-            (0, 1)
+    }
+    /// Advance only the view of an authoritative live simulation.
+    pub fn advance_view(
+        &mut self,
+        scene: &StageScene,
+        layout: BattleLayout,
+        input: VisualInput,
+        tracking: [[bool; 2]; 2],
+    ) {
+        self.tracking = tracking;
+        if self.manual_camera {
+            self.camera.x = (self.camera.x + f32::from(input.camera_x.clamp(-1, 1)) * layout.step)
+                .clamp(layout.camera_bounds.0, layout.camera_bounds.1);
+            self.camera.y = (self.camera.y + f32::from(input.camera_y.clamp(-1, 1)) * layout.step)
+                .clamp(layout.camera_y_bounds.0, layout.camera_y_bounds.1);
         } else {
-            (1, 0)
-        };
-        let gap = self.positions[right].0 - self.positions[left].0;
-        if gap > max_gap {
-            let middle = (self.positions[right].0 + self.positions[left].0) * 0.5;
-            self.positions[left].0 = middle - max_gap * 0.5;
-            self.positions[right].0 = middle + max_gap * 0.5;
+            self.follow(layout);
         }
-        let a = self.positions[left].0;
-        let b = self.positions[right].0;
-        let gap = (b - a).max(0.001);
-        let fit = ((layout.width - ml - mr) / gap)
-            .min(if a < layout.camera_bounds.0 {
-                (half - ml) / (layout.camera_bounds.0 - a)
-            } else {
-                f32::INFINITY
-            })
-            .min(if b > layout.camera_bounds.1 {
-                (half - mr) / (b - layout.camera_bounds.1)
-            } else {
-                f32::INFINITY
-            });
-        let zoom = self
-            .requested_zoom
-            .min(fit)
-            .clamp(layout.zoom_bounds.0, layout.zoom_bounds.1);
-        let lower = (b - (half - mr) / zoom).max(layout.camera_bounds.0);
-        let upper = (a + (half - ml) / zoom).min(layout.camera_bounds.1);
-        let desired = (a + b) * 0.5 + (mr - ml) / (2. * zoom);
-        self.camera.x = if lower <= upper {
-            desired.clamp(lower, upper)
-        } else {
-            desired.clamp(layout.camera_bounds.0, layout.camera_bounds.1)
-        };
-        self.camera.y = layout.camera.y;
-        self.camera.zoom = zoom;
+        self.tick = self.tick.saturating_add(1);
+        self.stage.advance(scene, 1);
     }
     /// Only visual diagnostic movement. No collisions, physics, attack input
     /// or character state controllers are executed until future phases.
@@ -435,6 +579,7 @@ impl BattleState {
     ) {
         let ticks = ticks.min(crate::core::MAX_CATCH_UP);
         for _ in 0..ticks {
+            let previous = self.positions;
             let moving = input.horizontal.iter().any(|&v| v != 0);
             for p in 0..2 {
                 if input.horizontal[p] != 0 {
@@ -450,30 +595,27 @@ impl BattleState {
                     [-1, 1]
                 };
             }
-            if !self.manual_camera {
-                if (input.horizontal[0] == 0) != (input.horizontal[1] == 0) {
-                    let p = usize::from(input.horizontal[0] == 0);
-                    let other = self.positions[1 - p].0;
-                    let max_gap =
-                        (layout.width - layout.screen_margins.0 - layout.screen_margins.1)
-                            / layout.zoom_bounds.0;
-                    self.positions[p].0 =
-                        self.positions[p].0.clamp(other - max_gap, other + max_gap);
-                }
-                self.constrain_and_follow(layout);
-            }
-            if self.manual_camera && input.camera_x != 0 {
-                self.camera.x = (self.camera.x
-                    + f32::from(input.camera_x.clamp(-1, 1)) * layout.step)
-                    .clamp(layout.camera_bounds.0, layout.camera_bounds.1);
-            }
-            if self.manual_camera && input.camera_y != 0 {
-                self.camera.y = (self.camera.y
-                    + f32::from(input.camera_y.clamp(-1, 1)) * layout.step)
-                    .clamp(layout.camera_y_bounds.0, layout.camera_y_bounds.1);
-            }
-            self.tick = self.tick.saturating_add(1);
+            self.limit_visual_motion(layout, previous);
+            self.advance_view(scene, layout, input, [[true; 2]; 2]);
         }
-        self.stage.advance(scene, ticks);
+    }
+}
+
+/// A screen-separation constraint is physics, not camera feedback. Trim
+/// only the proposed outward displacement, proportionally when both roots
+/// move apart. An already-invalid separation may shrink without teleporting
+/// either stationary root (e.g. after ScreenBound was disabled).
+pub(crate) fn limit_outward_motion(previous: [f64; 2], next: &mut [f64; 2], max_gap: f64) {
+    let (l, r) = if next[0] <= next[1] { (0, 1) } else { (1, 0) };
+    let gap = next[r] - next[l];
+    let allowed = max_gap.max(previous[r] - previous[l]);
+    let excess = (gap - allowed).max(0.);
+    let left = (previous[l] - next[l]).max(0.);
+    let right = (next[r] - previous[r]).max(0.);
+    let total = left + right;
+    if excess > 0. && total > 0. {
+        let fraction = (excess / total).min(1.);
+        next[l] += left * fraction;
+        next[r] -= right * fraction;
     }
 }

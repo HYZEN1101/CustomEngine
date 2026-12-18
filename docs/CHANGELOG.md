@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.12 — Phase 4F1 dodge and short-hop compatibility
+
+- Read first ordinary CNS/CMD key within a script section; retain every repeated trigger row.
+- Single-step held-only command predicates expire on physical release, independent of the default command buffer; taps and mixed motion inputs keep their buffers.
+- Testament's authored forward/backward dodge velocities now execute; Momoko's quick Up release selects her short-hop animation and launch speed without changing gravity.
+- Synthetic and optional real-character regressions; no dependencies or character-file modifications.
+
+## 0.4.11 — Phase 4F1 animation artwork hotfix
+
+- Prioritize compiled animation references and alternate normal attacks, including Infernox action 201.
+- Bounded per-fighter asynchronous runtime sprite streaming with stable GPU bitmap identities; keep original animation timing.
+- Distinguish absent artwork from deliberately blank frames and render valid partially prepared actions.
+- No edits to character files or new dependencies.
+
+## 0.4.10 — Phase 4F1 camera and idle hotfix
+
+- Decouple camera framing from live actor positions; authored tension, upward follow and bounded zoom.
+- Static world-space screen separation constraints trim outward movement, not the idle opponent. Root ScreenBound/movecamera support and manual-view independence.
+- Recover a verified stance only on state-0 entry when helper-dependent ChangeAnim cannot execute and no authored animation selection supersedes it.
+- Synthetic regressions and optional mixed Infernox/Orochi first-round and movement test. No new dependencies or content changes.
+
 ## 0.4.9 — Phase 4F1: scripted first-round initialization
 
 - F12 first-round lab, distinct from the immediate F9 workbench; fixed-tick pre-intro, intro, fight call and active phases.

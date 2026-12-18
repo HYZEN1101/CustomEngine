@@ -1,5 +1,5 @@
-# Custom Engine — Phase 4F1
-Version 0.4.9. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4F1 dodge and short-hop compatibility
+Version 0.4.12. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The opt-in state workbench executes a bounded subset of character scripts. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
@@ -883,3 +883,42 @@ waits for ACTIVE; authored scripts still have their own Ctrl/command
 semantics. If an intro depends on helpers or other unsupported
 controllers it may remain in INTRO. A long hold is diagnosed rather than
 silently skipping it. Use F9 for movement testing in that case.
+
+
+## Phase 4F1 hotfix — Camera and helper-dependent idle (v0.4.10)
+
+- Camera follows projected world axes, never writes into live positions.
+  Authored horizontal tension creates a dead zone; floor tension and
+  vertical follow control upward framing. The live physics stage reach
+  and maximum screen gap are independent of F3 manual camera and zoom.
+  At maximum separation, only outward displacement is trimmed.
+- Root ScreenBound and independent movecamera X/Y are evaluated each tick
+  (omitted values default false inside the controller). Screen-bound
+  constraints use stage axes and static screen reach at maximum zoom-out;
+  per-character Width edge extents and version-specific offstage rules
+  remain pending. Advanced vertical tension, zoom delay and helper-driven
+  camera targets remain unimplemented.
+- When a root returns to state 0 without an explicit animation, and its
+  idle ChangeAnim fails specifically because a helper is unavailable,
+  recover the already selected stance once. Explicit ChangeAnim and
+  StateDef anim (including -1) retain priority. This is a workbench
+  compatibility fallback, not execution of helper state or variables;
+  unresolved helper diagnostics remain visible.
+- Test F9 and F12 with Infernox and Orochi-HY. Walk apart, stop, jump,
+  backdash, toggle F3 and return to automatic view. The idle opponent's
+  world axis should stay fixed unless a legitimate push/script moves it;
+  Infernox should restore its idle animation after intro and locomotion.
+
+
+## Phase 4F1 artwork hotfix (v0.4.11)
+
+Preload authored StateDef anim, ChangeAnim and ChangeState anim alternatives from compiled value expressions, including conditional result branches. Common attacks and their variants receive priority without increasing the startup budget. For actions not preloaded, request current AIR sprites and up to 12 upcoming ticks from a cancellable background worker, with replaceable eight-ID queue, 8 MiB/256-sprite LRU per unique fighter, and stable bitmap texture identities. Mirror matches share the raw artwork. The current frame can render independently of whether every frame was preloaded; authored blanks remain blank. F2 reports ART LOADING or ART MISSING if artwork is unavailable. Initial frames of cold, dynamically resolved actions may still be missed while decoding; the simulation never waits for art.
+
+## Phase 4F1 dodge and short-hop compatibility (v0.4.12)
+
+First-occurrence CNS/CMD scalar parameters and immediate held-command release
+restore directional dodges and short hops without altering character scripts.
+Normal attack/motion buffering is unchanged. Test with the real directional
+dodge and a one-tick Up tap versus a held Up input; use F2/F8 to inspect state,
+velocity, and held commands. Hit immunity and Explod/AfterImage effects are
+not yet simulated.

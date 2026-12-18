@@ -477,3 +477,22 @@ fn remap_last_assignment_wins_and_recovery_does_not_rewrite_source() {
     assert!(c.active("a"));
     assert!(!c.active("b"));
 }
+
+#[test]
+fn held_predicates_expire_on_release_even_with_large_default_buffer() {
+    let mut c = CommandState::new(bank(&[
+        ("held_up", "/$U", 1, 5),
+        ("held_back", "/$B", 1, 5),
+        ("held_buttons", "/a+/b", 1, 5),
+        ("tap", "a", 1, 5),
+        ("motion", "/F,b", 5, 5),
+    ]));
+    run(&mut c, "UB+a+b");
+    assert!(c.active("held_up") && c.active("held_back"));
+    assert!(c.active("held_buttons") && c.active("tap"));
+    run(&mut c, "N");
+    assert!(!c.active("held_up") && !c.active("held_back") && !c.active("held_buttons"));
+    assert!(c.active("tap"));
+    run(&mut c, "F+b,N");
+    assert!(c.active("motion"));
+}

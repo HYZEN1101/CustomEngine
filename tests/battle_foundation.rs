@@ -394,3 +394,105 @@ fn pathological_tiling_is_bounded_and_cpu_reference_still_works() {
         .unwrap();
     assert_eq!(pixel(&p, 319, 239), [5, 6, 7, 255]);
 }
+
+#[test]
+fn camera_tension_and_vertical_follow_never_rewrite_world_axes() {
+    let d = Def::parse(
+        "[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[PlayerInfo]\np1startx=-60\np2startx=60\nleftbound=-500\nrightbound=500\n[Camera]\nboundleft=-200\nboundright=200\nboundhigh=-90\ntension=50\nfloortension=10\nverticalfollow=0.5\n[BG back]\nspriteno=0,0",
+    );
+    let scene = scene(&d, |_| Ok(solid(1, 1, (0, 0), [0, 0, 0, 255])));
+    let layout = BattleLayout::parse(&d, &scene);
+    let mut s = BattleState::new(&scene, layout);
+    s.positions = [(-20., 0.), (60., 0.)];
+    s.advance_view(&scene, layout, VisualInput::default(), [[true; 2]; 2]);
+    assert_eq!(s.camera.x, 0., "no center tracking within tension");
+    s.positions = [(-20., -70.), (140., 0.)];
+    let positions = s.positions;
+    for _ in 0..30 {
+        s.advance_view(&scene, layout, VisualInput::default(), [[true; 2]; 2]);
+    }
+    assert!((s.camera.x - 30.).abs() < 0.01);
+    assert!((s.camera.y + 30.).abs() < 0.01);
+    let camera = s.camera;
+    s.positions[1].0 = 400.;
+    s.positions[0].1 = -180.;
+    s.advance_view(
+        &scene,
+        layout,
+        VisualInput::default(),
+        [[true, false], [false, true]],
+    );
+    assert_eq!(s.positions, [(-20., -180.), (400., 0.)]);
+    assert!(
+        s.camera.y > camera.y,
+        "untracked jumper must not drive vertical follow"
+    );
+    let before = s.positions;
+    s.manual_camera = true;
+    s.advance_view(
+        &scene,
+        layout,
+        VisualInput {
+            camera_x: -1,
+            camera_y: -1,
+            ..Default::default()
+        },
+        [[true; 2]; 2],
+    );
+    s.manual_camera = false;
+    s.follow(layout);
+    s.zoom_by(layout, 0.5);
+    assert_eq!(s.positions, before);
+    assert_ne!(s.positions, positions);
+}
+
+#[test]
+fn visual_world_limits_do_not_drag_idle_opponent_or_change_in_manual_view() {
+    let d = Def::parse(
+        "[StageInfo]\nlocalcoord=320,240\n[PlayerInfo]\np1startx=-70\np2startx=70\nleftbound=-1000\nrightbound=1000\n[Camera]\nboundleft=-200\nboundright=200\n[BG back]\nspriteno=0,0",
+    );
+    let scene = scene(&d, |_| Ok(solid(1, 1, (0, 0), [0, 0, 0, 255])));
+    let layout = BattleLayout::parse(&d, &scene);
+    let mut auto = BattleState::new(&scene, layout);
+    let mut manual = BattleState::new(&scene, layout);
+    manual.manual_camera = true;
+    for _ in 0..200 {
+        let input = VisualInput {
+            horizontal: [-1, 0],
+            camera_x: 1,
+            ..Default::default()
+        };
+        auto.advance(&scene, layout, input, 1);
+        manual.advance(&scene, layout, input, 1);
+        assert_eq!(auto.positions, manual.positions);
+        assert_eq!(auto.positions[1], layout.spawn[1]);
+    }
+    assert!((auto.positions[1].0 - auto.positions[0].0 - layout.maximum_screen_gap()).abs() < 0.01);
+}
+
+#[test]
+fn streamed_sprite_lru_is_bounded_and_texture_identity_survives_reuse() {
+    use custom_engine::battle::{STREAM_SPRITE_BYTES, STREAM_SPRITE_COUNT, StreamedVisuals};
+    let mut cache = StreamedVisuals::default();
+    let first = solid(2, 2, (0, 0), [0, 1, 2, 255]);
+    let first_id = first.cache_id();
+    cache.insert(Id(1, 0), first, false).unwrap();
+    for n in 1..STREAM_SPRITE_COUNT {
+        cache
+            .insert(Id(1, n as u16), solid(2, 2, (0, 0), [3, 4, 5, 255]), false)
+            .unwrap();
+    }
+    assert!(cache.touch(Id(1, 0)));
+    let replacement = solid(2, 2, (0, 0), [30, 40, 50, 255]);
+    assert_ne!(replacement.cache_id(), first_id);
+    cache.insert(Id(2, 0), replacement, false).unwrap();
+    assert!(cache.has(Id(1, 0)));
+    assert!(!cache.has(Id(1, 1)));
+    assert_eq!(cache.count(), STREAM_SPRITE_COUNT);
+    for n in 0..5 {
+        cache
+            .insert(Id(3, n), solid(1024, 512, (0, 0), [0, 0, 0, 255]), false)
+            .unwrap();
+        assert!(cache.bytes() <= STREAM_SPRITE_BYTES);
+    }
+}

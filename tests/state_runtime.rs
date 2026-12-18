@@ -1310,3 +1310,473 @@ fn orochi_palette_idle_and_attack_return() {
         }
     }
 }
+
+#[test]
+fn live_screen_limits_trim_only_outward_movement_in_stage_units() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+physics=N
+anim=0
+ctrl=0
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build_with("[Begin Action 0]\n0,0,0,0,-1", [2., 0.5]);
+    m.set_stage_bounds((-500., 500.));
+    m.set_screen_limits((-420., 420.), 100.);
+    m.actors[0].velocity[0] = -4.;
+    for _ in 0..30 {
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(m.stage_position(1).0, 20.);
+    }
+    assert_eq!(m.stage_position(0).0, -80.);
+    m.actors[0].velocity[0] = 1.;
+    m.actors[1].velocity[0] = 4.;
+    for _ in 0..10 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.stage_position(0).0, -60.);
+    assert_eq!(m.stage_position(1).0, 0.);
+    m.actors[0].velocity[0] = -4.;
+    m.actors[1].velocity[0] = -8.;
+    for _ in 0..10 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    let a = m.stage_position(0).0;
+    let b = m.stage_position(1).0;
+    assert!((b - a - 100.).abs() < 0.001);
+    assert!((a - -86.666_664).abs() < 0.001);
+    assert!((b - 13.333_333).abs() < 0.001);
+}
+
+#[test]
+fn screenbound_move_camera_flags_are_independent_and_reset_each_tick() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+physics=N
+anim=0
+ctrl=0
+[State 0, camera]
+type=ScreenBound
+trigger1=Time=0
+value=0
+movecamera=ifelse(1,0,1),1
+[State 0, default flags]
+type=ScreenBound
+trigger1=Time=2
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    m.set_stage_bounds((-500., 500.));
+    m.set_screen_limits((-100., 100.), 100.);
+    m.actors[0].velocity[0] = -100.;
+    tick(&mut m, &mut c, [0, 0]);
+    assert!(!m.actors[0].screen_bound);
+    assert_eq!(m.actors[0].move_camera, [false, true]);
+    assert_eq!(m.stage_position(0).0, -120.);
+    m.actors[0].velocity[0] = 0.;
+    tick(&mut m, &mut c, [0, 0]);
+    assert!(m.actors[0].screen_bound);
+    assert_eq!(m.actors[0].move_camera, [true, true]);
+    assert_eq!(m.stage_position(0).0, -100.);
+    tick(&mut m, &mut c, [0, 0]);
+    assert!(!m.actors[0].screen_bound);
+    assert_eq!(m.actors[0].move_camera, [false, false]);
+    assert_eq!(m.stats[0].errors, 0);
+}
+
+#[test]
+#[ignore = "requires local authorized Infernox and Orochi files"]
+fn local_mixed_round_camera_regression() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let load = |relative: &str| {
+        let def = root.join(relative);
+        let manifest = Def::load(&def).unwrap();
+        let air = custom_engine::catalog::resolve(
+            &root,
+            def.parent().unwrap(),
+            manifest.get("files", "anim").unwrap(),
+        )
+        .unwrap();
+        let scripts = CharacterScripts::load(&root, &def, &|| false).unwrap();
+        let commands = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+        let triggers = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+        let programs = Arc::new(
+            RuntimeProgram::build(
+                &scripts,
+                triggers,
+                animations(&Def::load(&air).unwrap()),
+                &|| false,
+            )
+            .unwrap(),
+        );
+        (programs, CommandState::new(commands))
+    };
+    let (p, c1) = load("chars/Infernox-CKOFM/Infernox-CKOFM.def");
+    let (q, c2) = load("chars/orochi_release-ver/orochi_release-ver.def");
+    let mut m = LiveMatch::new_round(
+        [p, q],
+        [(-70., 0.), (70., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 1],
+        [1, 1],
+        RoundTiming::default(),
+    );
+    let mut c = [c1, c2];
+    m.set_stage_bounds((-500., 500.));
+    m.set_screen_limits((-300., 300.), 280.);
+    let mut previous = (
+        m.round_phase(),
+        [m.actors[0].state, m.actors[1].state],
+        [m.actors[0].anim, m.actors[1].anim],
+    );
+    for _ in 0..1800 {
+        tick(&mut m, &mut c, [0, 0]);
+        let now = (
+            m.round_phase(),
+            [m.actors[0].state, m.actors[1].state],
+            [m.actors[0].anim, m.actors[1].anim],
+        );
+        if now != previous {
+            println!(
+                "tick {} {:?} positions {:?} ctrl {:?}",
+                m.tick,
+                now,
+                [m.stage_position(0), m.stage_position(1)],
+                [m.actors[0].ctrl, m.actors[1].ctrl]
+            );
+            previous = now;
+        }
+        if m.round_phase() == RoundPhase::Active && m.round_phase_ticks() > 140 {
+            break;
+        }
+    }
+    println!("mixed diagnostics: {:?}", m.diagnostics);
+    assert_eq!(m.round_phase(), RoundPhase::Active);
+    assert_eq!([m.actors[0].state, m.actors[1].state], [0, 0]);
+    assert_eq!([m.actors[0].anim, m.actors[1].anim], [0, 1]);
+    assert!(m.stats[0].idle_recoveries > 0);
+    println!(
+        "idle after round: {:?} {:?}",
+        previous,
+        [m.stage_position(0), m.stage_position(1)]
+    );
+    for (x, y, n) in [
+        (-1, 0, 30),
+        (0, 0, 40),
+        (1, 0, 15),
+        (0, 0, 40),
+        (0, -1, 1),
+        (0, 0, 120),
+        (-1, 0, 1),
+        (0, 0, 1),
+        (-1, 0, 1),
+        (0, 0, 100),
+    ] {
+        for _ in 0..n {
+            direction_tick(&mut m, &mut c, x, y);
+        }
+        if x == 0 && y == 0 && n >= 40 {
+            assert_eq!((m.actors[0].state, m.actors[0].anim), (0, 0));
+        }
+        println!(
+            "direction {x},{y} after {n}: state {} anim {} pos {:?} ctrl {}",
+            m.actors[0].state,
+            m.actors[0].anim,
+            m.stage_position(0),
+            m.actors[0].ctrl
+        );
+    }
+}
+
+#[test]
+fn missing_helper_idle_recovery_does_not_forge_guard_or_override_script_choice() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+physics=N
+ctrl=1
+[State 0, helper-gated idle]
+type=ChangeAnim
+trigger1=Helper(824),var(1)=0
+trigger1=Anim!=0
+value=0
+[State 0, permitted explicit idle choice]
+type=ChangeAnim
+trigger1=var(1)=1
+trigger1=Anim!=201
+value=201
+[State 0, unrelated guard]
+type=VarAdd
+trigger1=Helper(824),var(1)=0
+v=2
+value=1
+[Statedef 200]
+anim=200
+ctrl=0
+[State 200, return]
+type=ChangeState
+trigger1=Time=2
+value=0
+ctrl=1
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    m.actors[1].vars.write("var", 1, Value::Int(1)).unwrap();
+    tick(&mut m, &mut c, [button_bit('a'); 2]);
+    for _ in 0..12 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!([m.actors[0].state, m.actors[1].state], [0, 0]);
+    assert_eq!([m.actors[0].anim, m.actors[1].anim], [0, 201]);
+    assert_eq!(
+        [m.stats[0].idle_recoveries, m.stats[1].idle_recoveries],
+        [1, 0]
+    );
+    assert_eq!(var(&m, 0, 2), 0);
+    assert_eq!(var(&m, 1, 2), 0);
+    assert!(
+        m.diagnostics
+            .iter()
+            .any(|x| x.contains("Unavailable live redirection: helper"))
+    );
+}
+
+#[test]
+fn explicitly_retained_animation_is_not_replaced_by_idle_recovery() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+anim=-1
+ctrl=1
+[State 0, helper-gated idle]
+type=ChangeAnim
+trigger1=Helper(1),var(0)=0
+value=0
+[Statedef 200]
+anim=200
+ctrl=0
+[State 200, return]
+type=ChangeState
+trigger1=Time=2
+value=0
+ctrl=1
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    tick(&mut m, &mut c, [button_bit('a'); 2]);
+    for _ in 0..10 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!((m.actors[0].state, m.actors[0].anim), (0, 200));
+    assert_eq!(m.stats[0].idle_recoveries, 0);
+}
+
+#[test]
+fn action_prefetch_uses_compiled_state_and_controller_result_branches() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+anim=0
+ctrl=1
+[Statedef 200]
+anim=ifelse(P2Dist X>35, 201, 200)
+[State 200, alternative]
+type=ChangeAnim
+trigger1=1
+value=cond(var(1), 9876, ifelse(var(2), 9877, 9878))
+[State 200, next]
+type=ChangeState
+trigger1=0
+value=1000
+anim=9879
+[State 200, dynamic]
+type=ChangeAnim
+trigger1=0
+value=var(12)
+[Statedef 1000]
+anim=1000
+"#,
+        "",
+    );
+    let mut air = String::new();
+    for id in [0, 12, 35, 200, 201, 9876, 9877, 9878, 9879, 1000] {
+        air.push_str(&format!("[Begin Action {id}]\n0,0,0,0,1\n"));
+    }
+    for id in 2000..2120 {
+        air.push_str(&format!("[Begin Action {id}]\n0,0,0,0,1\n"));
+    }
+    let (m, _) = f.build_with(&air, [1., 1.]);
+    let plan = m.programs[0].action_ids().collect::<Vec<_>>();
+    for id in [200, 201, 9876, 9877, 9878, 9879] {
+        assert!(
+            plan.iter().position(|&x| x == id).unwrap()
+                < plan.iter().position(|&x| x == 1000).unwrap()
+        );
+    }
+    assert_eq!(plan.iter().filter(|&&x| x == 201).count(), 1);
+    assert!(
+        plan.iter().position(|&x| x == 35).unwrap() > plan.iter().position(|&x| x == 1000).unwrap()
+    );
+}
+
+fn roster_pair(relative: &str) -> (LiveMatch, [CommandState; 2]) {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let def = root.join(relative);
+    let manifest = Def::load(&def).unwrap();
+    let air = custom_engine::catalog::resolve(
+        &root,
+        def.parent().unwrap(),
+        manifest.get("files", "anim").unwrap(),
+    )
+    .unwrap();
+    let scripts = CharacterScripts::load(&root, &def, &|| false).unwrap();
+    let cmds = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+    let trig = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+    let p = Arc::new(
+        RuntimeProgram::build(
+            &scripts,
+            trig,
+            animations(&Def::load(&air).unwrap()),
+            &|| false,
+        )
+        .unwrap(),
+    );
+    (
+        LiveMatch::new(
+            [p.clone(), p],
+            [(-200., 0.), (200., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        ),
+        [CommandState::new(cmds.clone()), CommandState::new(cmds)],
+    )
+}
+
+fn player_input(m: &mut LiveMatch, c: &mut [CommandState; 2], x: i8, y: i8, buttons: u16) {
+    c[0].advance(InputFrame { x, y, buttons }, m.actors[0].facing);
+    c[1].advance(InputFrame::default(), m.actors[1].facing);
+    m.advance([Some(&c[0]), Some(&c[1])]);
+}
+
+#[test]
+#[ignore = "requires local authorized Testament-HY files"]
+fn testament_directional_dodge_keeps_first_velocity() {
+    for (direction, state) in [(1, 700), (-1, 710), (0, 720)] {
+        let (mut m, mut c) = roster_pair("chars/Testament-HY/kfm.def");
+        for _ in 0..8 {
+            player_input(&mut m, &mut c, 0, 0, 0);
+        }
+        let x = m.actors[0].position[0];
+        player_input(&mut m, &mut c, direction, 0, button_bit('z'));
+        let a = &m.actors[0];
+        println!(
+            "dodge direction={direction}, state={}, velocity={:?}, displacement={}",
+            a.state,
+            a.velocity,
+            a.position[0] - x
+        );
+        assert_eq!(a.state, state);
+        assert_eq!(a.anim, state);
+        assert!((a.position[0] - x - 20. * f64::from(direction)).abs() < 0.001);
+        for _ in 0..100 {
+            player_input(&mut m, &mut c, 0, 0, 0);
+        }
+        assert_eq!(m.actors[0].state, 0);
+        assert!(m.actors[0].ctrl);
+    }
+}
+
+#[test]
+#[ignore = "requires local authorized Momoko_KOF files"]
+fn momoko_short_hop_and_full_jump_keep_authored_trajectories() {
+    for (held, expected_launch, expected_second, expected_anim) in
+        [(1, -7., -6.56, 51), (4, -8.4, -7.96, 41)]
+    {
+        let (mut m, mut c) = roster_pair("chars/Momoko_KOF/Momoko_KOF.def");
+        for _ in 0..8 {
+            player_input(&mut m, &mut c, 0, 0, 0);
+        }
+        let mut samples = Vec::new();
+        let mut min_y = 0f64;
+        for t in 0..100 {
+            player_input(&mut m, &mut c, 0, if t < held { -1 } else { 0 }, 0);
+            let a = &m.actors[0];
+            if t < 9 {
+                println!(
+                    "held={held} t={t} st={} at={} anim={} y={:.3} vy={:.3} hold={} vars=({}, {})",
+                    a.state,
+                    a.time,
+                    a.anim,
+                    a.position[1],
+                    a.velocity[1],
+                    c[0].active("holdup"),
+                    var(&m, 0, 13),
+                    var(&m, 0, 16)
+                );
+            }
+            if a.state == 50 {
+                samples.push((a.position[1], a.velocity[1], a.anim));
+                min_y = min_y.min(a.position[1]);
+            }
+        }
+        println!("held={held} samples={} peak={min_y}", samples.len());
+        assert!(samples.len() >= 2);
+        // This character also writes var(16) in -2, after -3; retain the
+        // authored overwrite instead of adding an extra gravity impulse.
+        assert_eq!(samples[0].2, expected_anim);
+        assert!((samples[0].0 - expected_launch).abs() < 0.001);
+        assert!((samples[1].1 - (expected_second + 0.44)).abs() < 0.001);
+        assert!((min_y - if held == 1 { -59.2 } else { -84.4 }).abs() < 0.001);
+        assert_eq!(samples.len(), if held == 1 { 32 } else { 39 });
+        assert_eq!(m.actors[0].state, 0);
+        assert_eq!(m.actors[0].position[1], 0.);
+    }
+}
+
+#[test]
+fn first_scalar_parameter_wins_without_dropping_repeated_triggers() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+anim=0
+ctrl=1
+physics=N
+[Statedef 200]
+anim=200
+ctrl=0
+physics=N
+velset=4,0
+VeLsEt=0,0
+[State 200, skip if second condition is false]
+type=VelSet
+trigger1=1
+trigger1=0
+x=99
+[State 200, first value]
+type=VarSet
+trigger1=Time=0
+v=0
+value=7
+value=0
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    let x = m.actors[0].position[0];
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[0].state, 200);
+    assert_eq!(m.actors[0].position[0], x + 4.);
+    assert_eq!(var(&m, 0, 0), 7);
+}
