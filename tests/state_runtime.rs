@@ -3368,8 +3368,15 @@ fn local_king_normals_hit_and_hard_kick_stops() {
         let mut overlap = m.attack_overlap(0);
         let mut displacement = (m.actors[0].position[0] - start).abs();
         let mut poses = Vec::new();
+        let mut effects = std::collections::BTreeSet::new();
         for _ in 0..120 {
             tick(&mut m, &mut c, [0, 0]);
+            for effect in m.explods().iter().filter(|e| e.owner == 0) {
+                effects.insert(effect.action);
+                if effect.action == 241 {
+                    assert_eq!(effect.angle, 300.);
+                }
+            }
             entered |= m.actors[0].state == state;
             overlap |= m.attack_overlap(0);
             displacement = displacement.max((m.actors[0].position[0] - start).abs());
@@ -3379,6 +3386,14 @@ fn local_king_normals_hit_and_hard_kick_stops() {
                 poses.push((m.actors[0].render_elapsed(), m.actors[0].velocity[0]));
             }
         }
+        assert!(
+            if state == 210 {
+                effects.contains(&211) && effects.contains(&212)
+            } else {
+                effects.contains(&241)
+            },
+            "King {state} missing effects: {effects:?}"
+        );
         eprintln!(
             "King {state} distance {distance}: entered {entered}, overlap {overlap}, hits {}, P2 life {}, displacement {displacement}, pose/velocity {poses:?}, diagnostics {:?}",
             m.stats[0].hits, m.actors[1].life, m.diagnostics
@@ -3477,4 +3492,184 @@ ctrl=1
     assert_eq!(m.actors[0].velocity[0], 0.);
     assert_eq!(m.actors[0].state, 0);
     assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+}
+
+#[test]
+fn explod_owner_binding_modify_pause_and_remove() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+movetype=I
+physics=N
+anim=0
+ctrl=0
+[State 0, effect]
+type=Explod
+trigger1=time=0
+id=42
+anim=201
+pos=3,-4
+scale=2,0.5
+bindtime=-1
+removetime=-1
+ignorehitpause=0
+ontop=1
+trans=addalpha
+alpha=128,256
+[State 0, count]
+type=VarSet
+trigger1=1
+v=1
+value=NumExplod(42)
+[State 0, total]
+type=VarSet
+trigger1=1
+v=2
+value=NumExplod
+[State 0, modify]
+type=ModifyExplod
+trigger1=time=2
+id=42
+scale=1,3
+sprpriority=5
+[State 0, detach]
+type=ExplodBindTime
+trigger1=time=3
+id=42
+time=0
+[State 0, remove]
+type=RemoveExplod
+trigger1=time=4
+id=42
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build_with(
+        "[Begin Action 0]\n0,0,0,0,2\n[Begin Action 201]\n0,1,0,0,-1",
+        [2., 1.],
+    );
+    m.actors[1].position[0] = 100.; // avoid pushbox overlap at mixed localcoord
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.explods().len(), 2);
+    assert_eq!(m.explods()[0].position, [-14., -8.]);
+    assert_eq!(m.explods()[1].position, [97., -4.]);
+    assert_eq!(m.explods()[0].frame_time, 0);
+    assert_eq!(
+        m.explods()[0].blend,
+        Some(custom_engine::scene::StageBlend::Add(128, 256))
+    );
+    assert_eq!([var(&m, 0, 1), var(&m, 1, 1), var(&m, 0, 2)], [1, 1, 1]);
+    m.actors[0].position[0] -= 5.;
+    m.actors[0].combat.pause = 2;
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.explods()[0].frame_time, 0);
+    assert_eq!(m.explods()[0].position, [-14., -8.]);
+    tick(&mut m, &mut c, [0, 0]);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.explods()[0].position, [-24., -8.]);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.explods()[0].scale, [1., 3.]);
+    assert_eq!(m.explods()[0].priority, 5);
+    assert!(m.explods()[0].ontop);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.explods().len(), 1);
+    let detached = m.explods()[0].position;
+    m.actors[0].position[0] -= 10.;
+    tick(&mut m, &mut c, [0, 0]);
+    assert!(m.explods().is_empty());
+    assert_eq!(detached, [-24., -8.]);
+}
+
+#[test]
+fn explod_finite_cycle_velocity_and_owner_pool_cap() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+movetype=I
+physics=N
+anim=0
+ctrl=0
+sprpriority=3
+[State 0, effect]
+type=Explod
+trigger1=time=0
+id=4
+anim=200
+bindtime=0
+vel=2,-1
+accel=1,1
+[State 0, persistent]
+type=Explod
+trigger1=1
+id=7
+anim=201
+removetime=-1
+[State 0, priority]
+type=SprPriority
+trigger1=time=1
+value=8
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.actors[0].sprpriority, 3);
+    let find = |m: &LiveMatch| {
+        m.explods()
+            .iter()
+            .find(|e| e.owner == 0 && e.id == 4)
+            .map(|e| (e.position, e.frame_time))
+    };
+    assert_eq!(find(&m), Some(([-20., 0.], 0)));
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.actors[0].sprpriority, 8);
+    assert_eq!(find(&m), Some(([-18., -1.], 1)));
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(find(&m), Some(([-15., -1.], 2)));
+    tick(&mut m, &mut c, [0, 0]);
+    assert!(find(&m).is_some());
+    tick(&mut m, &mut c, [0, 0]);
+    assert!(find(&m).is_none());
+    for _ in 0..140 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.explods().len(), 128);
+    assert_eq!(m.explods().iter().filter(|e| e.owner == 0).count(), 64);
+    assert!(m.explods().iter().all(|e| e.id == 7));
+}
+
+#[test]
+fn explod_remove_on_hit_owner_only_and_explicit_lifetimes() {
+    let cns = format!(
+        r#"{COMBAT_CNS}
+[Statedef -2]
+[State -2, hit-sensitive]
+type=Explod
+trigger1=NumExplod(77)=0
+anim=0
+id=77
+removetime=-1
+removeongethit=1
+[State -2, fixed lifetime]
+type=Explod
+trigger1=GameTime=0
+anim=0
+id=78
+removetime=2
+"#
+    );
+    let f = Fixture::new(&cns, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.stats[0].hits, 1);
+    assert!(m.explods().iter().any(|e| e.owner == 0 && e.id == 77));
+    assert!(!m.explods().iter().any(|e| e.owner == 1 && e.id == 77));
+    assert_eq!(m.explods().iter().filter(|e| e.id == 78).count(), 2);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.explods().iter().filter(|e| e.id == 78).count(), 2);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.explods().iter().filter(|e| e.id == 78).count(), 0);
 }

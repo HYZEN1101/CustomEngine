@@ -98,6 +98,11 @@ impl Animation {
         })
     }
 
+    /// Length of the first authored cycle, or None for a held final frame.
+    pub fn finite_duration(&self) -> Option<u64> {
+        (!self.held).then_some(self.duration)
+    }
+
     /// Effective position in the authored timeline, including LoopStart.
     pub fn timeline_tick(&self, tick: u64) -> u64 {
         if self.held || tick < self.duration {

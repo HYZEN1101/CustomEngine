@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.25 — Phase 4H1 character-local visual effects
+
+- Owner-scoped Explod, ModifyExplod, RemoveExplod, ExplodBindTime and NumExplod, with finite/held AIR lifetime, stage movement and P1/P2 binding.
+- Character-local asset streaming, selected palette, facing, scale and 2D angle, normal/additive/subtractive blending, StateDef and controller SprPriority, and ontop ordering above foreground in both renderers.
+- Bounded 64 per root / 128 per match pool, no independent hitboxes; unsupported fightfx, screen-space, 3D rotation, advanced palette effects and Helpers remain deferred.
+
 ## 0.4.24 — Legacy HitDef aliases and animation-element queries
 
 - Recognize CNS HitDef reaction and hit types by their initial letter, including med/heavy and mixed-case abbreviations. This restores King HY states 210 and 240 without changing character assets or damage.

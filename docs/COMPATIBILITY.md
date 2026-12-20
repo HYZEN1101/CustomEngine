@@ -293,3 +293,7 @@ and invalid ChangeAnim elements still fail instead of becoming zero. King HY
 uses an out-of-range element 35 for a velocity stop in action 240 (10 elements).
 The compatibility behavior executes its authored stop; it does not invent
 new movement values, alter the character files, or add generic attack friction.
+
+### 0.4.25: character-local visual effect entities
+
+Separate per-owner Explod collection with explicit lifetime and bind clocks, queried by owner and optional ID. Finite AIR cycles end the default -2 lifetime; held frames persist; -1 lives until removed. The current match supports P1/P2 and unbound world positions, selected character palettes, and basic transparency. The pool is capped at 64 per root and 128 total, with no reliance on fully decoding the archive. Effects remain visual only (no hitboxes). This is an independent implementation of the documented controller interface, not complete compatibility; common fightfx, screen/edge anchors, 3D angle, random offsets, dynamic palette effects, and global Pause/SuperPause interaction are not implemented.

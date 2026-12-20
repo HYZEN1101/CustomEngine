@@ -875,6 +875,8 @@ pub struct WorldSprite<'a> {
     pub scale: (f32, f32),
     pub facing: i8,
     pub palette: Option<&'a [[u8; 4]]>,
+    pub ontop: bool,
+    pub angle: f32, // authored degrees, positive anticlockwise
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -934,6 +936,16 @@ impl WorldSprite<'_> {
     }
 }
 
+fn rotation(actor: &WorldSprite<'_>, p: SpriteProjection) -> Option<[f32; 3]> {
+    let angle = -actor.angle * f32::from(actor.facing);
+    (angle != 0. && angle.is_finite()).then_some([p.origin.0, p.origin.1, angle.to_radians()])
+}
+pub fn rotate_point(x: f32, y: f32, rotation: [f32; 3]) -> (f32, f32) {
+    let [ox, oy, radians] = rotation;
+    let (sin, cos) = radians.sin_cos();
+    let (dx, dy) = (x - ox, y - oy);
+    (ox + dx * cos - dy * sin, oy + dx * sin + dy * cos)
+}
 fn draw_world_sprite(
     output: &mut [u8],
     size: (u32, u32),
@@ -950,11 +962,54 @@ fn draw_world_sprite(
     let (w, h) = size;
     let (sx, sy) = (local.0 / w as f32, local.1 / h as f32);
     let (bw, bh) = actor.bitmap.size();
+    let mode = actor.frame.stage_blend.unwrap_or(StageBlend::Normal);
+    if let Some(rot) = rotation(actor, p) {
+        // Clip the rotated bounding box, then inverse-map pixel centers.
+        let corners = [(x, y), (x + dw, y), (x + dw, y + dh), (x, y + dh)]
+            .map(|(x, y)| rotate_point(x, y, rot));
+        let (mut minx, mut miny, mut maxx, mut maxy) = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for (x, y) in corners {
+            minx = minx.min(x);
+            maxx = maxx.max(x);
+            miny = miny.min(y);
+            maxy = maxy.max(y);
+        }
+        let x0 = (minx / sx).floor().clamp(0., w as f32) as usize;
+        let x1 = (maxx / sx).ceil().clamp(0., w as f32) as usize;
+        let y0 = (miny / sy).floor().clamp(0., h as f32) as usize;
+        let y1 = (maxy / sy).ceil().clamp(0., h as f32) as usize;
+        let (sin, cos) = (-rot[2]).sin_cos();
+        for iy in y0..y1 {
+            let dy = (iy as f32 + 0.5) * sy - rot[1];
+            for ix in x0..x1 {
+                let dx = (ix as f32 + 0.5) * sx - rot[0];
+                let u = rot[0] + dx * cos - dy * sin;
+                let v = rot[1] + dx * sin + dy * cos;
+                let Some(src_x) = sample_axis(u, x, dw / bw as f32, bw, 0, 0., p.flip_x) else {
+                    continue;
+                };
+                let Some(src_y) = sample_axis(v, y, dh / bh as f32, bh, 0, 0., p.flip_y) else {
+                    continue;
+                };
+                let at = (iy * w as usize + ix) * 4;
+                blend(
+                    &mut output[at..at + 4],
+                    actor.bitmap.actor_pixel(src_x, src_y, actor.palette),
+                    mode,
+                );
+            }
+        }
+        return;
+    }
     let x0 = (x / sx).floor().clamp(0., w as f32) as usize;
     let x1 = ((x + dw) / sx).ceil().clamp(0., w as f32) as usize;
     let y0 = (y / sy).floor().clamp(0., h as f32) as usize;
     let y1 = ((y + dh) / sy).ceil().clamp(0., h as f32) as usize;
-    let mode = actor.frame.stage_blend.unwrap_or(StageBlend::Normal);
     let mut xs = [None; BATTLE_SIZE.0 as usize];
     for (ix, sample) in xs.iter_mut().enumerate().take(x1).skip(x0) {
         *sample = sample_axis(
@@ -1017,8 +1072,9 @@ struct ProjectedLayer<'a> {
 pub const MAX_NATIVE_QUADS: usize = 16_384;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeQuad {
-    pub rect: [f32; 4], // left, top, right, bottom
-    pub uv: [f32; 4],   // corresponding texture coordinates (may be reversed)
+    pub rect: [f32; 4],             // left, top, right, bottom
+    pub uv: [f32; 4],               // corresponding texture coordinates (may be reversed)
+    pub rotation: Option<[f32; 3]>, // pivot and radians; renderer clips viewport
 }
 pub struct NativeDraw<'a> {
     pub bitmap: &'a Bitmap,
@@ -1117,6 +1173,7 @@ fn append_quads(
     for y in ys {
         for x in xs {
             quads.push(NativeQuad {
+                rotation: None,
                 rect: [x.a, y.a, x.b, y.b],
                 uv: [x.u, y.u, x.v, y.v],
             });
@@ -1216,12 +1273,35 @@ impl StageScene {
         let local = self.localcoord();
         let mut remaining = MAX_NATIVE_QUADS;
         let mut out = Vec::new();
-        for front in [false, true] {
-            if front {
-                for actor in actors {
+        for pass in 0..3 {
+            let front = pass == 1;
+            if pass != 0 {
+                for actor in actors.iter().filter(|actor| actor.ontop == (pass == 2)) {
                     let p = actor.project(local, self.ground(), camera);
                     let (x, y, w, h) = p.rect;
                     let (bw, bh) = actor.bitmap.size();
+                    if let Some(rotation) = rotation(actor, p) {
+                        if remaining == 0 {
+                            return Err("Native quad budget exceeded".into());
+                        }
+                        if w > 0. && h > 0. {
+                            let [u0, u1] = if p.flip_x { [1., 0.] } else { [0., 1.] };
+                            let [v0, v1] = if p.flip_y { [1., 0.] } else { [0., 1.] };
+                            out.push(NativeDraw {
+                                bitmap: actor.bitmap,
+                                palette: actor.palette,
+                                mask: true,
+                                mode: actor.frame.stage_blend.unwrap_or(StageBlend::Normal),
+                                quads: vec![NativeQuad {
+                                    rect: [x, y, x + w, y + h],
+                                    uv: [u0, v0, u1, v1],
+                                    rotation: Some(rotation),
+                                }],
+                            });
+                            remaining -= 1;
+                        }
+                        continue;
+                    }
                     let xs = axis_spans(
                         x,
                         w / bw as f32,
@@ -1258,7 +1338,7 @@ impl StageScene {
                     }
                 }
             }
-            for layer in projected.iter().filter(|l| l.front == front) {
+            for layer in projected.iter().filter(|l| pass != 2 && l.front == front) {
                 let quads = layer.native_quads(local, remaining)?;
                 remaining -= quads.len();
                 if !quads.is_empty() {
@@ -1502,10 +1582,11 @@ impl StageScene {
         let (lw, lh) = d.localcoord;
         let (sx, sy) = (lw / w as f32, lh / h as f32);
         let projected = self.project_layers(state, camera)?;
-        for front in [false, true] {
-            if front {
+        for pass in 0..3 {
+            let front = pass == 1;
+            if pass != 0 {
                 if let Some(actors) = actors {
-                    for actor in actors {
+                    for actor in actors.iter().filter(|actor| actor.ontop == (pass == 2)) {
                         draw_world_sprite(
                             &mut rgba,
                             (w, h),
@@ -1519,7 +1600,7 @@ impl StageScene {
             }
             for layer in projected
                 .iter()
-                .filter(|l| l.front == front && range.contains(&l.order))
+                .filter(|l| pass != 2 && l.front == front && range.contains(&l.order))
             {
                 let ProjectedLayer {
                     bitmap: b,

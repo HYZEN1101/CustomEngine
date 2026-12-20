@@ -8,7 +8,7 @@ use crate::{
     expression::{Context, EvalError, Evaluator, Program, Value, compile},
     expression_import::{CompiledTriggers, Variables},
     round_runtime::{RoundClock, RoundPhase, RoundTiming},
-    scene::Animation,
+    scene::{Animation, StageBlend},
     script::{CharacterScripts, SectionRef},
 };
 use std::{
@@ -105,6 +105,7 @@ struct Entry {
     velocity: [Option<Param>; 2],
     facep2: Option<Param>,
     poweradd: Option<Param>,
+    sprpriority: Option<Param>,
     hit_persist: Option<Param>,
     contact_persist: Option<Param>,
     count_persist: Option<Param>,
@@ -237,6 +238,363 @@ fn hit_pair(raw: Option<&str>, params: &mut Params) -> Result<[Option<Param>; 2]
         Ok([Some(params.add(raw)?), None])
     }
 }
+// Independent, owner-scoped visual entities. No hitboxes or state execution.
+// A compact pool is deliberately bounded separately from sprite memory.
+const EXPLOD_LIMIT: usize = 128;
+const EXPLOD_OWNER_LIMIT: usize = 64;
+#[derive(Debug, Clone, Copy)]
+enum ExplodAnchor {
+    Owner,
+    Enemy,
+    World,
+}
+#[derive(Debug)]
+struct ExplodPlan {
+    id: Option<Param>,
+    action: Option<Param>,
+    anchor: Option<ExplodAnchor>,
+    pos: [Option<Param>; 2],
+    vel: [Option<Param>; 2],
+    accel: [Option<Param>; 2],
+    scale: [Option<Param>; 2],
+    angle: Option<Param>,
+    facing: Option<Param>,
+    vfacing: Option<Param>,
+    bindtime: Option<Param>,
+    removetime: Option<Param>,
+    priority: Option<Param>,
+    ontop: Option<Param>,
+    ignore_pause: Option<Param>,
+    remove_on_hit: Option<Param>,
+    blend: Option<StageBlend>,
+    alpha: [Option<Param>; 2],
+}
+impl ExplodPlan {
+    fn parse<'a>(
+        get: impl Fn(&'static str) -> Option<&'a str>,
+        params: &mut Params,
+        modify: bool,
+    ) -> Result<Self> {
+        let anchor = match get("postype")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None => None,
+            Some("p1") => Some(ExplodAnchor::Owner),
+            Some("p2") => Some(ExplodAnchor::Enemy),
+            Some("none") => Some(ExplodAnchor::World),
+            _ => return Err(err("Explod screen/edge postype is not implemented")),
+        };
+        if get("space").is_some_and(|v| v.trim().eq_ignore_ascii_case("screen")) {
+            return Err(err("Explod screen space is not implemented"));
+        }
+        let action = get("anim")
+            .map(|raw| {
+                // Common fight-effect archives have their own AIR and palette namespace.
+                let raw = raw.trim();
+                let prefixed = raw.as_bytes().get(1).is_some_and(|b| {
+                    b.is_ascii_digit() || b.is_ascii_whitespace() || matches!(b, b'(' | b'-' | b'+')
+                });
+                if prefixed && raw.starts_with(['F', 'f']) {
+                    return Err(err("Common fightfx Explod not implemented"));
+                }
+                params.add(if prefixed {
+                    raw.strip_prefix(['S', 's']).unwrap_or(raw)
+                } else {
+                    raw
+                })
+            })
+            .transpose()?;
+        if !modify && action.is_none() {
+            return Err(err("Missing Explod anim"));
+        }
+        let pos = hit_pair(get("pos"), params)?;
+        let vel = hit_pair(get("vel").or_else(|| get("velocity")), params)?;
+        let accel = hit_pair(get("accel"), params)?;
+        let scale = hit_pair(get("scale"), params)?;
+        let alpha = hit_pair(get("alpha"), params)?;
+        let blend = match get("trans")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("default") => None,
+            Some("none") => Some(StageBlend::Normal),
+            Some("add" | "addalpha") => Some(StageBlend::Add(256, 256)),
+            Some("add1") => Some(StageBlend::Add(256, 128)),
+            Some("sub") => Some(StageBlend::Sub),
+            _ => return Err(err("Invalid Explod transparency")),
+        };
+        let mut opt = |key| get(key).map(|v| params.add(v)).transpose();
+        Ok(Self {
+            id: opt("id")?,
+            action,
+            anchor,
+            pos,
+            vel,
+            accel,
+            scale,
+            angle: opt("angle")?,
+            facing: opt("facing")?,
+            vfacing: opt("vfacing")?,
+            bindtime: opt("bindtime")?,
+            removetime: opt("removetime")?,
+            priority: opt("sprpriority")?,
+            ontop: opt("ontop")?,
+            ignore_pause: opt("ignorehitpause")?,
+            remove_on_hit: opt("removeongethit")?,
+            blend,
+            alpha,
+        })
+    }
+}
+#[derive(Debug)]
+pub struct Explod {
+    pub owner: usize,
+    pub id: i32,
+    pub action: i32,
+    pub age: u64,
+    pub frame_time: u64,
+    pub position: [f64; 2], // stage coordinates, not character-local
+    pub scale: [f64; 2],
+    pub angle: f64,
+    pub facing: i8,
+    pub vfacing: i8,
+    pub priority: i32,
+    pub ontop: bool,
+    pub blend: Option<StageBlend>,
+    pub palette: u16,
+    velocity: [f64; 2],
+    acceleration: [f64; 2],
+    anchor: ExplodAnchor,
+    offset: [f64; 2],
+    direction: i8,
+    bindtime: i32,
+    removetime: i32,
+    ignore_pause: bool,
+    remove_on_hit: bool,
+}
+impl Explod {
+    fn new(owner: usize, palette: u16) -> Self {
+        Self {
+            owner,
+            id: -1,
+            action: -1,
+            age: 0,
+            frame_time: 0,
+            position: [0.; 2],
+            scale: [1.; 2],
+            angle: 0.,
+            facing: 1,
+            vfacing: 1,
+            priority: 0,
+            ontop: false,
+            blend: None,
+            palette,
+            velocity: [0.; 2],
+            acceleration: [0.; 2],
+            anchor: ExplodAnchor::Owner,
+            offset: [0.; 2],
+            direction: 1,
+            bindtime: 1,
+            removetime: -2,
+            ignore_pause: true,
+            remove_on_hit: false,
+        }
+    }
+    fn target(&self) -> Option<usize> {
+        match self.anchor {
+            ExplodAnchor::Owner => Some(self.owner),
+            ExplodAnchor::Enemy => Some(1 - self.owner),
+            ExplodAnchor::World => None,
+        }
+    }
+    fn relocate(&mut self, positions: [[f64; 2]; 2]) {
+        let origin = self.target().map(|i| positions[i]).unwrap_or([0.; 2]);
+        self.position = std::array::from_fn(|axis| bounded(origin[axis] + self.offset[axis]));
+    }
+    fn matching(&self, owner: usize, id: i32) -> bool {
+        self.owner == owner && (id == -1 || self.id == id)
+    }
+}
+fn world_positions(actors: &[Actor; 2], scales: [f64; 2]) -> [[f64; 2]; 2] {
+    std::array::from_fn(|i| actors[i].position.map(|v| v * scales[i]))
+}
+fn advance_explods(
+    effects: &mut Vec<Explod>,
+    programs: &[Arc<RuntimeProgram>; 2],
+    paused: [bool; 2],
+) {
+    effects.retain_mut(|effect| {
+        if paused[effect.owner] && !effect.ignore_pause {
+            return true;
+        }
+        effect.age = effect.age.saturating_add(1);
+        effect.frame_time = effect.frame_time.saturating_add(1);
+        let expired = match effect.removetime {
+            -1 => false,
+            n if n >= 0 => effect.age >= n.max(1) as u64,
+            _ => programs[effect.owner]
+                .action(effect.action)
+                .is_none_or(|a| {
+                    a.finite_duration()
+                        .is_some_and(|duration| effect.frame_time >= duration.max(1))
+                }),
+        };
+        if expired {
+            return false;
+        }
+        if effect.bindtime == 0 || effect.target().is_none() {
+            for axis in 0..2 {
+                effect.position[axis] = bounded(effect.position[axis] + effect.velocity[axis]);
+                effect.velocity[axis] = bounded(effect.velocity[axis] + effect.acceleration[axis]);
+            }
+        }
+        true
+    });
+}
+fn execute_explod(
+    plan: &ExplodPlan,
+    modify: bool,
+    p: &RuntimeProgram,
+    e: &mut Evaluator,
+    c: &mut LiveContext<'_>,
+    owner: usize,
+) -> Result<()> {
+    if c.initializing {
+        return Ok(());
+    }
+    // Evaluate every authored parameter once before mutating the pool.
+    let mut num = |param: Option<Param>| -> Result<Option<f64>> {
+        param
+            .map(|id| {
+                p.params
+                    .eval(id, e, c, owner as u32)
+                    .and_then(|v| v.number())
+            })
+            .transpose()
+    };
+    let id = num(plan.id)?.unwrap_or(-1.) as i32;
+    let action = num(plan.action)?.map(|v| v as i32);
+    let angle = num(plan.angle)?;
+    let facing = num(plan.facing)?.map(|v| if v < 0. { -1 } else { 1 });
+    let vfacing = num(plan.vfacing)?.map(|v| if v < 0. { -1 } else { 1 });
+    let bind = num(plan.bindtime)?.map(|v| (v as i32).max(-1));
+    let remove = num(plan.removetime)?.map(|v| (v as i32).max(-2));
+    let priority = num(plan.priority)?.map(|v| v as i32);
+    let top = num(plan.ontop)?.map(|v| v != 0.);
+    let ignore = num(plan.ignore_pause)?.map(|v| v != 0.);
+    let onhit = num(plan.remove_on_hit)?.map(|v| v != 0.);
+    let mut vec = |pair: [Option<Param>; 2]| -> Result<[Option<f64>; 2]> {
+        Ok([num(pair[0])?, num(pair[1])?])
+    };
+    let pos = vec(plan.pos)?;
+    let vel = vec(plan.vel)?;
+    let accel = vec(plan.accel)?;
+    let scale = vec(plan.scale)?;
+    let alpha = vec(plan.alpha)?;
+    let blend = if let Some(StageBlend::Add(src, dst)) = plan.blend {
+        Some(StageBlend::Add(
+            alpha[0].map_or(src, |v| v.clamp(0., 256.) as u16),
+            alpha[1].map_or(dst, |v| v.clamp(0., 256.) as u16),
+        ))
+    } else {
+        plan.blend
+    };
+    if let Some(action) = action {
+        animation_offset(&c.programs[owner], action, 1)?;
+    }
+    let positions = world_positions(c.actors, c.scales);
+    let update = |effect: &mut Explod| {
+        if let Some(action) = action {
+            if !modify || effect.action != action {
+                effect.action = action;
+                effect.frame_time = 0;
+            }
+        }
+        let reposition = !modify || plan.anchor.is_some() || pos.iter().any(Option::is_some);
+        if let Some(anchor) = plan.anchor {
+            effect.anchor = anchor;
+        }
+        if reposition || facing.is_some() {
+            effect.direction = effect.target().map_or(1, |i| c.actors[i].facing);
+            effect.facing = effect.direction * facing.unwrap_or(1);
+        }
+        if let Some(v) = angle {
+            effect.angle = v.rem_euclid(360.);
+        }
+        if let Some(v) = vfacing {
+            effect.vfacing = v;
+        }
+        for axis in 0..2 {
+            let factor = c.scales[owner]
+                * if axis == 0 {
+                    f64::from(effect.direction)
+                } else {
+                    1.
+                };
+            if let Some(v) = pos[axis] {
+                effect.offset[axis] = bounded(v * factor);
+            }
+            if let Some(v) = vel[axis] {
+                effect.velocity[axis] = bounded(v * factor);
+            }
+            if let Some(v) = accel[axis] {
+                effect.acceleration[axis] = bounded(v * factor);
+            }
+            if let Some(v) = scale[axis] {
+                effect.scale[axis] = v.clamp(-32., 32.);
+            }
+        }
+        if reposition {
+            effect.relocate(positions);
+            if modify && effect.bindtime == 0 {
+                effect.bindtime = 1;
+            }
+        }
+        if let Some(v) = bind {
+            effect.bindtime = v;
+        }
+        if let Some(v) = remove {
+            effect.removetime = v;
+        }
+        if let Some(v) = priority {
+            effect.priority = v;
+        }
+        if let Some(v) = top {
+            effect.ontop = v;
+        }
+        if let Some(v) = ignore {
+            effect.ignore_pause = v;
+        }
+        if let Some(v) = onhit {
+            effect.remove_on_hit = v;
+        }
+        if blend.is_some() {
+            effect.blend = blend;
+        }
+    };
+    if modify {
+        for effect in c
+            .explods
+            .iter_mut()
+            .filter(|effect| effect.matching(owner, id))
+        {
+            update(effect);
+        }
+    } else if c.explods.len() < EXPLOD_LIMIT
+        && c.explods
+            .iter()
+            .filter(|effect| effect.owner == owner)
+            .count()
+            < EXPLOD_OWNER_LIMIT
+    {
+        let mut effect = Explod::new(owner, c.actors[owner].palette);
+        effect.id = id;
+        update(&mut effect);
+        c.explods.push(effect);
+    }
+    Ok(())
+}
 #[derive(Debug)]
 enum Op {
     State(Param, Option<Param>, Option<Param>),
@@ -252,6 +610,10 @@ enum Op {
     VelMul([Option<Param>; 2]),
     Gravity,
     HitDef(Box<HitPlan>),
+    Explod(Box<ExplodPlan>, bool),
+    RemoveExplod(Option<Param>),
+    ExplodBindTime(Option<Param>, Param),
+    SprPriority(Param),
     PlaySnd(Box<SoundPlan>),
     StopSnd(Param),
     HitFilter(bool, [Option<Attr>; 2], Option<Param>),
@@ -517,6 +879,7 @@ impl RuntimeProgram {
                     velocity,
                     facep2: get("facep2").map(|x| p.params.add(x)).transpose()?,
                     poweradd: get("poweradd").map(|x| p.params.add(x)).transpose()?,
+                    sprpriority: get("sprpriority").map(|x| p.params.add(x)).transpose()?,
                     hit_persist: get("hitdefpersist").map(|x| p.params.add(x)).transpose()?,
                     contact_persist: get("movehitpersist").map(|x| p.params.add(x)).transpose()?,
                     count_persist: get("hitcountpersist")
@@ -650,6 +1013,18 @@ impl RuntimeProgram {
                         }
                         "stopsnd" => Op::StopSnd(
                             optional("channel")?.ok_or_else(|| err("Missing StopSnd channel"))?,
+                        ),
+                        "explod" | "modifyexplod" => Op::Explod(
+                            Box::new(ExplodPlan::parse(get, &mut p.params, ty == "modifyexplod")?),
+                            ty == "modifyexplod",
+                        ),
+                        "removeexplod" => Op::RemoveExplod(optional("id")?),
+                        "explodbindtime" => Op::ExplodBindTime(
+                            optional("id")?,
+                            optional("time")?.ok_or_else(|| err("Missing ExplodBindTime time"))?,
+                        ),
+                        "sprpriority" => Op::SprPriority(
+                            optional("value")?.ok_or_else(|| err("Missing SprPriority value"))?,
                         ),
                         "hitdef" => {
                             let attr =
@@ -927,6 +1302,20 @@ impl RuntimeProgram {
                 priority.push(id);
             }
             self.action_references(id, &mut priority, &mut seen);
+            if let Some(state) = self.states.get(&id) {
+                for &controller in &state.controllers {
+                    if let Op::Explod(plan, _) = &self.controllers[controller].op
+                        && let Some(param) = plan.action
+                    {
+                        for action in self.params.programs[param as usize].static_integer_choices()
+                        {
+                            if self.actions.contains_key(&action) && seen.insert(action) {
+                                priority.push(action);
+                            }
+                        }
+                    }
+                }
+            }
         }
         for &id in self.states.keys().filter(|id| (0..1000).contains(*id)) {
             if !COMMON.contains(&id) {
@@ -938,6 +1327,17 @@ impl RuntimeProgram {
         }
         for &id in self.states.keys().filter(|id| **id >= 1000) {
             self.action_references(id, &mut priority, &mut seen);
+        }
+        for controller in &self.controllers {
+            if let Op::Explod(plan, _) = &controller.op
+                && let Some(param) = plan.action
+            {
+                for id in self.params.programs[param as usize].static_integer_choices() {
+                    if self.actions.contains_key(&id) && seen.insert(id) {
+                        priority.push(id);
+                    }
+                }
+            }
         }
         priority.into_iter().chain(
             self.actions
@@ -971,6 +1371,7 @@ pub struct Actor {
     pub life_max: i32,
     pub power_max: i32,
     pub palette: u16,
+    pub sprpriority: i32,
     pub push: bool,
     pub screen_bound: bool,
     pub move_camera: [bool; 2],
@@ -1022,6 +1423,7 @@ impl Actor {
             life_max,
             power_max: constant(p, "data.power", 3000).max(0),
             palette: 1,
+            sprpriority: 0,
             push: true,
             screen_bound: true,
             move_camera: [true; 2],
@@ -1074,6 +1476,7 @@ struct LiveContext<'a> {
     scales: [f64; 2],
     audio_view: (f64, f64),
     sound_events: &'a mut Vec<SoundEvent>,
+    explods: &'a mut Vec<Explod>,
     tick: u64,
     initializing: bool,
     round_state: i32,
@@ -1226,7 +1629,16 @@ impl Context for LiveContext<'_> {
                     ))
                 }
                 "playeridexist" => Ok(Value::Int(matches!(arg.integer()?, 1 | 2) as i32)),
-                "numhelper" | "numprojid" | "numexplod" | "numtarget" => Ok(Value::Int(0)),
+                "numexplod" => {
+                    let id = arg.integer()?;
+                    Ok(Value::Int(
+                        self.explods
+                            .iter()
+                            .filter(|effect| effect.matching(i, id))
+                            .count() as i32,
+                    ))
+                }
+                "numhelper" | "numprojid" | "numtarget" => Ok(Value::Int(0)),
                 _ => Err(err(format!("Unavailable live query: {name}"))),
             };
         }
@@ -1326,8 +1738,14 @@ impl Context for LiveContext<'_> {
             ),
             "hitvel x" if a.combat.enabled => Value::Float(a.combat.incoming.velocity[0]),
             "hitvel y" if a.combat.enabled => Value::Float(a.combat.incoming.velocity[1]),
-            "ailevel" | "ishelper" | "numhelper" | "numproj" | "numtarget" | "numexplod"
-            | "movereversed" | "inguarddist" => Value::Int(0),
+            "numexplod" => Value::Int(
+                self.explods
+                    .iter()
+                    .filter(|effect| effect.owner == i)
+                    .count() as i32,
+            ),
+            "ailevel" | "ishelper" | "numhelper" | "numproj" | "numtarget" | "movereversed"
+            | "inguarddist" => Value::Int(0),
             _ => return Err(err(format!("Unavailable live query: {name}"))),
         })
     }
@@ -1463,6 +1881,9 @@ fn initialize_state(
         }
     }
     c.actors[i].types(entry.types);
+    if let Some(v) = val(p, e, c, entry.sprpriority)? {
+        c.actors[i].sprpriority = v.integer()?;
+    }
     if id == 40 {
         c.actors[i].airjumps = 0;
     }
@@ -2131,6 +2552,29 @@ fn execute(
         }
         Op::Assert(flags) => c.actors[i].movement_flags |= *flags,
         Op::Types(types) => c.actors[i].types(*types),
+        Op::Explod(plan, modify) => execute_explod(plan, *modify, p, e, c, i)?,
+        Op::RemoveExplod(id) => {
+            let id = id
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(-1);
+            c.explods.retain(|effect| !effect.matching(i, id));
+        }
+        Op::ExplodBindTime(id, time) => {
+            let id = id
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(-1);
+            let time = val(*time)?.integer()?.max(-1);
+            for effect in c.explods.iter_mut().filter(|effect| effect.matching(i, id)) {
+                effect.bindtime = time;
+            }
+        }
+        Op::SprPriority(value) => c.actors[i].sprpriority = val(*value)?.integer()?,
         Op::Null | Op::Unsupported => {}
     }
     Ok(false)
@@ -2328,6 +2772,7 @@ pub struct LiveMatch {
     screen_limits: Option<((f64, f64), f64)>,
     audio_view: (f64, f64),
     sound_events: Vec<SoundEvent>,
+    explods: Vec<Explod>,
     eval: [Evaluator; 2],
     persistence: [[Vec<Persistence>; 2]; 2],
     round: RoundClock,
@@ -2429,6 +2874,7 @@ impl LiveMatch {
             screen_limits: None,
             audio_view: (0., 160.),
             sound_events: Vec::new(),
+            explods: Vec::new(),
             eval: [Evaluator::new(0xCE01), Evaluator::new(0xCE02)],
             persistence,
             round: RoundClock::new(timing),
@@ -2446,6 +2892,7 @@ impl LiveMatch {
                 scales,
                 audio_view: m.audio_view,
                 sound_events: &mut m.sound_events,
+                explods: &mut m.explods,
                 tick: 0,
                 initializing: false,
                 round_state: m.round.phase.state(),
@@ -2563,6 +3010,7 @@ impl LiveMatch {
                     scales: self.scales,
                     audio_view: self.audio_view,
                     sound_events: &mut self.sound_events,
+                    explods: &mut self.explods,
                     tick: self.tick,
                     initializing: false,
                     round_state: self.round.phase.state(),
@@ -2852,6 +3300,10 @@ impl LiveMatch {
                 continue;
             };
             let j = 1 - i;
+            if !guarding {
+                self.explods
+                    .retain(|effect| effect.owner != j || !effect.remove_on_hit);
+            }
             let k = usize::from(air);
             let mut ctx = LiveContext {
                 actors: &mut self.actors,
@@ -2860,6 +3312,7 @@ impl LiveMatch {
                 scales: self.scales,
                 audio_view: self.audio_view,
                 sound_events: &mut self.sound_events,
+                explods: &mut self.explods,
                 tick: self.tick,
                 initializing: false,
                 round_state: self.round.phase.state(),
@@ -2968,9 +3421,13 @@ impl LiveMatch {
             }
         }
     }
+    pub fn explods(&self) -> &[Explod] {
+        &self.explods
+    }
     pub fn advance(&mut self, commands: [Option<&CommandState>; 2]) {
         self.begin_round_tick();
         let paused = std::array::from_fn(|i| self.actors[i].combat.pause > 0);
+        advance_explods(&mut self.explods, &self.programs, paused);
         let previous = [self.x_world(0), self.x_world(1)];
         let was_grounded = self
             .actors
@@ -3000,6 +3457,7 @@ impl LiveMatch {
                 scales: self.scales,
                 audio_view: self.audio_view,
                 sound_events: &mut self.sound_events,
+                explods: &mut self.explods,
                 tick: self.tick,
                 initializing: false,
                 round_state: self.round.phase.state(),
@@ -3230,6 +3688,18 @@ impl LiveMatch {
             }
         }
         self.resolve_hits(commands, paused);
+        let positions = world_positions(&self.actors, self.scales);
+        for effect in &mut self.explods {
+            if effect.bindtime != 0
+                && effect.target().is_some()
+                && (!paused[effect.owner] || effect.ignore_pause)
+            {
+                effect.relocate(positions);
+                if effect.bindtime > 0 {
+                    effect.bindtime -= 1;
+                }
+            }
+        }
         for (i, a) in self.actors.iter_mut().enumerate() {
             if paused[i] {
                 continue;

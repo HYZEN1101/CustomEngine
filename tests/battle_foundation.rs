@@ -45,6 +45,8 @@ fn foreground_stays_above_native_sprite_even_when_stage_is_static() {
     });
     let b = solid(4, 4, (2, 4), [20, 200, 50, 255]);
     let a = WorldSprite {
+        ontop: false,
+        angle: 0.,
         bitmap: &b,
         frame: frame(),
         position: (0., 0.),
@@ -59,6 +61,11 @@ fn foreground_stays_above_native_sprite_even_when_stage_is_static() {
     assert_eq!(pixel(&image, 158, 196), [20, 200, 50, 255]);
     assert_eq!(pixel(&image, 159, 198), [230, 40, 20, 255]);
     assert_eq!(pixel(&image, 158, 200), [20, 30, 40, 255]);
+    let top = WorldSprite { ontop: true, ..a };
+    let top_image = surface.render(&state, s.camera(), &[top]).unwrap();
+    assert_eq!(pixel(&top_image, 159, 198), [20, 200, 50, 255]);
+    let draws = s.native_draws(&state, s.camera(), &[top]).unwrap();
+    assert!(std::ptr::eq(draws.last().unwrap().bitmap, &b));
     let second = surface.render(&state, s.camera(), &[]).unwrap();
     assert_eq!(pixel(&second, 158, 196), [20, 30, 40, 255]); // no stale actor
     assert_eq!(pixel(&second, 159, 198), [230, 40, 20, 255]);
@@ -75,6 +82,8 @@ fn projection_preserves_axes_facing_local_scale_and_camera() {
         zoom: 2.,
     };
     let a = WorldSprite {
+        ontop: false,
+        angle: 0.,
         bitmap: &b,
         frame: f,
         position: (20., 0.),
@@ -112,6 +121,8 @@ fn indexed_actor_palette_and_exact_blend_are_per_instance() {
     let mut f = frame();
     f.stage_blend = Some(StageBlend::Add(256, 128));
     let a = WorldSprite {
+        ontop: false,
+        angle: 0.,
         bitmap: &b,
         frame: f,
         position: (-10., 0.),
@@ -120,6 +131,8 @@ fn indexed_actor_palette_and_exact_blend_are_per_instance() {
         palette: Some(&alt),
     };
     let b = WorldSprite {
+        ontop: false,
+        angle: 0.,
         position: (10., 0.),
         palette: None,
         ..a
@@ -321,6 +334,8 @@ fn native_plan_preserves_cpu_order_clip_tiles_parallax_and_flips() {
     });
     let actor_bitmap = solid(8, 8, (4, 8), [255, 0, 25, 255]);
     let actor = WorldSprite {
+        ontop: false,
+        angle: 0.,
         bitmap: &actor_bitmap,
         frame: frame(),
         position: (0., 0.),
@@ -549,4 +564,31 @@ fn streamed_sprite_lru_is_bounded_and_texture_identity_survives_reuse() {
             .unwrap();
         assert!(cache.bytes() <= STREAM_SPRITE_BYTES);
     }
+}
+
+#[test]
+fn rotated_effect_uses_axis_and_native_rotation_matches_cpu() {
+    let d = Def::parse("[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[BG base]\nspriteno=0,0");
+    let s = scene(&d, |_| Ok(solid(320, 240, (160, 0), [0, 0, 0, 255])));
+    let bitmap = solid(2, 1, (0, 0), [255, 0, 0, 255]);
+    let effect = WorldSprite {
+        bitmap: &bitmap,
+        frame: frame(),
+        position: (0., 0.),
+        scale: (1., 1.),
+        facing: 1,
+        palette: None,
+        ontop: true,
+        angle: 90.,
+    };
+    let state = StageInstance::new(&s);
+    let image = BattleSurface::new(&s)
+        .render(&state, s.camera(), &[effect])
+        .unwrap();
+    assert_eq!(pixel(&image, 160, 198), [255, 0, 0, 255]);
+    assert_eq!(pixel(&image, 161, 200), [0, 0, 0, 255]);
+    let draws = s.native_draws(&state, s.camera(), &[effect]).unwrap();
+    let q = draws.last().unwrap().quads[0];
+    let p = custom_engine::stage_scene::rotate_point(q.rect[2], q.rect[1], q.rotation.unwrap());
+    assert!((p.0 - 160.).abs() < 0.001 && (p.1 - 198.).abs() < 0.001);
 }

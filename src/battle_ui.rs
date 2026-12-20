@@ -957,6 +957,32 @@ impl<'a> Workbench<'a> {
                         }
                     }
                 }
+                for effect in live.explods() {
+                    let i = effect.owner;
+                    let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i])
+                    else {
+                        continue;
+                    };
+                    let Some(animation) = program.action(effect.action) else {
+                        continue;
+                    };
+                    let frame = animation.frame_at(effect.frame_time.saturating_add(offset));
+                    let Some(sprite) = frame.sprite.filter(|_| frame.duration != 0) else {
+                        continue;
+                    };
+                    let id = Id(sprite.0, sprite.1);
+                    if a.fighters[i].has_action_sprite(visuals, id) {
+                        continue;
+                    }
+                    let slot = Self::stream_slot(a, i);
+                    if let Some(stream) = &self.streams[slot]
+                        && !stream.missing(id)
+                        && wanted[slot].len() < 32
+                        && !wanted[slot].contains(&id)
+                    {
+                        wanted[slot].push(id);
+                    }
+                }
             }
         }
         for (stream, ids) in self.streams.iter_mut().zip(wanted) {
@@ -1006,7 +1032,7 @@ impl<'a> Workbench<'a> {
         let (w, h) = (local.0 * scale, local.1 * scale);
         let (x, y) = ((640. - w) * 0.5, 67. + (379. - h) * 0.5);
         let viewport = FRect::new(x, y, w, h);
-        let actors: Vec<_> = a
+        let mut ordered: Vec<_> = a
             .fighters
             .iter()
             .enumerate()
@@ -1035,12 +1061,54 @@ impl<'a> Workbench<'a> {
                         s.facing[i],
                         a.palettes[i],
                     ) {
-                        return Some(pose);
+                        return Some((actor.sprpriority, pose));
                     }
                 }
                 f.pose(s.tick, local.0, s.positions[i], s.facing[i], a.palettes[i])
+                    .map(|pose| (0, pose))
             })
             .collect();
+        if let Some(live) = &self.live {
+            for effect in live.explods() {
+                let i = effect.owner;
+                let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i]) else {
+                    continue;
+                };
+                let stream = self.streams[Self::stream_slot(a, i)]
+                    .as_ref()
+                    .map(|s| &s.visuals);
+                if let Some(mut pose) = a.fighters[i].action_pose_streamed(
+                    visuals,
+                    stream,
+                    program,
+                    effect.action,
+                    effect.frame_time,
+                    local.0,
+                    (effect.position[0] as f32, effect.position[1] as f32),
+                    effect.facing,
+                    Some(effect.palette),
+                ) {
+                    let factor = local.0 / a.fighters[i].geometry.local_width;
+                    if effect.scale.iter().any(|v| *v == 0.) {
+                        continue;
+                    }
+                    pose.scale = (
+                        factor * effect.scale[0].abs() as f32,
+                        factor * effect.scale[1].abs() as f32,
+                    );
+                    pose.frame.flip_x ^= effect.scale[0] < 0.;
+                    pose.frame.flip_y ^= (effect.vfacing < 0) ^ (effect.scale[1] < 0.);
+                    if let Some(blend) = effect.blend {
+                        pose.frame.stage_blend = Some(blend);
+                    }
+                    pose.ontop = effect.ontop;
+                    pose.angle = effect.angle as f32;
+                    ordered.push((effect.priority, pose));
+                }
+            }
+        }
+        ordered.sort_by_key(|(priority, _)| *priority);
+        let actors: Vec<_> = ordered.into_iter().map(|(_, pose)| pose).collect();
         if self.backend.is_empty() {
             // SAFETY: Canvas owns a live renderer on this thread. SDL owns
             // the name pointer; copy immediately.
@@ -1104,7 +1172,7 @@ impl<'a> Workbench<'a> {
             self.measured_fps = self.frames as f64 / self.metrics_since.elapsed().as_secs_f64();
             self.measured_ms = self.render_ms / self.frames as f64;
             let (entries, bytes, uploads, evictions) = self.renderer.stats();
-            log.info(format!("Battle workbench: {:.1} draws/s, mean submission {:.2} ms, tick {}, dropped {}, mode {}, {} textures {:.2} MiB, uploads {}, evictions {}",self.measured_fps,self.measured_ms,self.tick,self.dropped,if self.cpu {"CPU"} else {&self.backend},entries,bytes as f64/1048576.,uploads,evictions));
+            log.info(format!("Battle workbench: {:.1} draws/s, mean submission {:.2} ms, tick {}, dropped {}, mode {}, {} textures {:.2} MiB, uploads {}, evictions {}, Explods {}",self.measured_fps,self.measured_ms,self.tick,self.dropped,if self.cpu {"CPU"} else {&self.backend},entries,bytes as f64/1048576.,uploads,evictions,self.live.as_ref().map_or(0, |live| live.explods().len())));
             self.frames = 0;
             self.render_ms = 0.;
             self.metrics_since = Instant::now();

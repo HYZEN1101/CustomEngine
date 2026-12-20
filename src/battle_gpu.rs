@@ -190,26 +190,51 @@ impl<'a> NativeRenderer<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         canvas.set_draw_color(Color::RGB(background[0], background[1], background[2]));
         canvas.fill_rect(viewport).map_err(|e| e.to_string())?;
-        for (draw, key) in draws.iter().zip(keys) {
-            self.vertices.clear();
-            self.indices.clear();
-            // Quads have already been clipped to the stage viewport by the
-            // shared command builder. SDL's logical presentation scales to
-            // the physical window/screen, with no intermediate pixel buffer.
-            for q in &draw.quads {
-                push_quad(&mut self.vertices, &mut self.indices, *q, viewport, local);
+        let clip = sdl3::rect::Rect::new(
+            viewport.x.ceil() as i32,
+            viewport.y.ceil() as i32,
+            (viewport.x + viewport.w).floor().max(viewport.x.ceil()) as u32
+                - viewport.x.ceil().max(0.) as u32,
+            (viewport.y + viewport.h).floor().max(viewport.y.ceil()) as u32
+                - viewport.y.ceil().max(0.) as u32,
+        );
+        let rotated = draws
+            .iter()
+            .any(|d| d.quads.iter().any(|q| q.rotation.is_some()));
+        let old_clip = canvas.clip_rect();
+        let render = (|| -> Result<(), String> {
+            for (draw, key) in draws.iter().zip(keys) {
+                if rotated {
+                    canvas.set_clip_rect(if draw.quads.iter().any(|q| q.rotation.is_some()) {
+                        clip.into()
+                    } else {
+                        old_clip
+                    });
+                }
+                self.vertices.clear();
+                self.indices.clear();
+                // Axis-aligned quads are clipped by the shared command builder;
+                // rotated ones use the renderer's viewport clip.
+                // SDL scales logical geometry without an intermediate framebuffer.
+                for q in &draw.quads {
+                    push_quad(&mut self.vertices, &mut self.indices, *q, viewport, local);
+                }
+                if !self.indices.is_empty() {
+                    canvas
+                        .render_geometry(
+                            &self.vertices,
+                            Some(&self.entries[&key].texture),
+                            VertexIndices::U32(&self.indices),
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
             }
-            if !self.indices.is_empty() {
-                canvas
-                    .render_geometry(
-                        &self.vertices,
-                        Some(&self.entries[&key].texture),
-                        VertexIndices::U32(&self.indices),
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
+            Ok(())
+        })();
+        if rotated {
+            canvas.set_clip_rect(old_clip);
         }
-        Ok(())
+        render
     }
 }
 fn push_quad(
@@ -228,6 +253,9 @@ fn push_quad(
         (x1, y1, u1, v1),
         (x0, y1, u0, v1),
     ] {
+        let (x, y) = q.rotation.map_or((x, y), |r| {
+            custom_engine::stage_scene::rotate_point(x, y, r)
+        });
         vertices.push(Vertex {
             position: FPoint::new(v.x + x / local.0 * v.w, v.y + y / local.1 * v.h),
             color: FColor::RGBA(1., 1., 1., 1.),
@@ -254,7 +282,11 @@ mod tests {
             palette,
             mode,
             mask: true,
-            quads: vec![NativeQuad { rect, uv }],
+            quads: vec![NativeQuad {
+                rect,
+                uv,
+                rotation: None,
+            }],
         }
     }
     #[test]

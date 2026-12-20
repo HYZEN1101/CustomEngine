@@ -303,6 +303,8 @@ impl FighterAsset {
             .or_else(|| stream?.sprites.get(&id).map(|(sprite, _)| sprite))?;
         Some(WorldSprite {
             bitmap: &raw.bitmap,
+            ontop: false,
+            angle: 0.,
             frame,
             position,
             scale: self.geometry.stage_scale(stage_width),
@@ -325,6 +327,8 @@ impl FighterAsset {
         let (frame, raw) = self.stance.frame(tick)?;
         Some(WorldSprite {
             bitmap: &raw.bitmap,
+            ontop: false,
+            angle: 0.,
             frame,
             position,
             scale: self.geometry.stage_scale(stage_width),
