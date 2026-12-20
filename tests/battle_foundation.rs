@@ -1,3 +1,4 @@
+mod support;
 use custom_engine::{
     battle::{BattleLayout, BattleState, FighterAsset, FighterGeometry, Stance, VisualInput},
     catalog::Def,
@@ -620,4 +621,125 @@ fn rotated_air_offset_stays_at_translated_axis_for_both_facings() {
         assert!((rot[1] - 185.).abs() < 0.001);
         assert!((rot[2] + 45f32.to_radians() * f32::from(facing)).abs() < 0.001);
     }
+}
+
+#[test]
+fn match_artwork_prefetches_foreign_reaction_and_preserves_transform_without_idle_fallback() {
+    use custom_engine::{
+        battle::ActionVisuals,
+        expression_import::CompiledTriggers,
+        scene::animations,
+        script::CharacterScripts,
+        state_runtime::{LiveMatch, RuntimeProgram},
+    };
+    use std::{fs, sync::Arc};
+    let root = support::reserve_temp("ce-react-art");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    fs::write(
+        root.join("test.def"),
+        "[Info]\nname=Fixture\n[Files]\nst=test.cns",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test.cns"),
+        r#"
+[Statedef 0]
+anim=0
+[Statedef 811]
+type=S
+movetype=H
+physics=N
+[State 811, foreign]
+type=ChangeAnim2
+trigger1=Time=0
+value=ifelse(1,8518,8519)
+"#,
+    )
+    .unwrap();
+    let scripts = CharacterScripts::load(&root, &root.join("test.def"), &|| false).unwrap();
+    let triggers = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+    let own_air = Def::parse("[Begin Action 0]\n0,0,0,0,-1");
+    let foreign_air = Def::parse(
+        "[Begin Action 0]\n0,0,0,0,-1\n[Begin Action 8518]\n5011,0,0,0,3\n5011,10,0,0,3\n[Begin Action 8519]\n5011,20,0,0,-1",
+    );
+    let own = Arc::new(
+        RuntimeProgram::build(&scripts, triggers.clone(), animations(&own_air), &|| false).unwrap(),
+    );
+    let enemy = Arc::new(
+        RuntimeProgram::build(&scripts, triggers, animations(&foreign_air), &|| false).unwrap(),
+    );
+    assert_eq!(enemy.foreign_action_ids(), vec![8518, 8519]);
+    let asset = FighterAsset {
+        name: "receiver".into(),
+        geometry: FighterGeometry {
+            local_width: 320.,
+            scale: (1., 1.),
+        },
+        palette: PaletteBank::default(),
+        stance: Stance::load(
+            0,
+            animation(&own_air, 0).unwrap(),
+            |_| Ok((solid(9, 20, (4, 20), [20, 40, 60, 255]), false)),
+            || false,
+        )
+        .unwrap(),
+    };
+    let cold = ActionVisuals::load(&asset.stance, &own, |_| Err("not resident".into()), &|| {
+        false
+    });
+    let mut reads = Vec::new();
+    let warm = ActionVisuals::load_for_match(
+        &asset.stance,
+        &own,
+        Some(&enemy),
+        |id| {
+            reads.push(id);
+            if id == Id(5011, 0) {
+                return Err("sprite missing".into());
+            }
+            Ok((solid(30, 12, (15, 6), [80, 120, 160, 255]), false))
+        },
+        &|| false,
+    );
+    assert_eq!(reads, vec![Id(5011, 0), Id(5011, 10), Id(5011, 20)]);
+    assert_eq!(warm.bytes(), 2 * 30 * 12 * 4);
+    assert!(
+        !warm.has(8518),
+        "foreign action must not be marked as native"
+    );
+    assert!(asset.has_action_sprite(&warm, Id(5011, 10)));
+    let mut m = LiveMatch::new(
+        [enemy.clone(), own],
+        [(-17., 0.), (17., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+    );
+    let victim = &mut m.actors[1];
+    victim.anim = 8519;
+    victim.anim_owner = 0;
+    victim.draw_angle = 90.;
+    let pose = asset
+        .scripted_pose(&warm, None, &enemy, victim, 320., (17., -10.), -1, None)
+        .unwrap();
+    assert_eq!(pose.angle, 90.);
+    assert_eq!(pose.frame.sprite, Some(SpriteId(5011, 20)));
+    assert_eq!(pose.bitmap.size(), (30, 12));
+    assert!(
+        asset
+            .scripted_pose(&cold, None, &enemy, victim, 320., (17., -10.), -1, None)
+            .is_none()
+    );
+    victim.anim = 8518; // first frame genuinely missing
+    assert!(
+        asset
+            .scripted_pose(&warm, None, &enemy, victim, 320., (17., -10.), -1, None)
+            .is_none()
+    );
 }

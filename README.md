@@ -1,11 +1,11 @@
-# Custom Engine — Phase 4H3 Helper audio and draw ordering
-Version 0.4.29. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4H3 Combat effects
+Version 0.4.31. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The battle workbench automatically executes a bounded subset of character scripts and direct combat. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
 See [the compatibility audit](docs/COMPATIBILITY-AUDIT.md) for verified legacy behavior and remaining gaps.
 
-## Current battle controls (0.4.29)
+## Current battle controls (0.4.31)
 
 Scripted attack, hit and guard sound cues are enabled automatically when audio is available.
 Character-local Explod animations, including effect-specific lifetime, movement,
@@ -19,7 +19,8 @@ Explod random offsets and legacy failed Helper read comparisons are supported.
 Helpers now execute PlaySnd/StopSnd with separate entity channels and shared SND banks.
 Normal sprites at equal priority draw the later submission first; HitDef sprite
 priorities apply on contact, and ontop effects remain above stage foreground.
-Common fightfx, palette effects, helper combat, player-type Helpers,
+Automatic HitDef hit/guard sparks use character-local AIR or shared motif fightfx.
+Shared fightfx Explod controllers, palette effects, helper combat, player-type Helpers,
 projectiles, screen-space effects, 3D rotation, and global pause remain deferred.
 
 Opening a battle now starts authored round initialization and enables direct

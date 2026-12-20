@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.31 — Hit and guard sparks
+
+- Executes HitDef sparkno, guard.sparkno and sparkxy independently of damage and hit sound. Supports character AIR actions (S prefix), shared fightfx AIR, default Data spark IDs and explicit -1 suppression.
+- Spawns only on accepted contact, uses target edge and attacker height, advances through hitpause, and ends after one AIR cycle (600-tick safety limit).
+- Bounded 64-effect queue and 16 MiB shared artwork cache; prioritizes literal local actions and streams missing local frames as needed. Missing fightfx artwork does not prevent combat.
+
+## 0.4.30 — Foreign reaction artwork
+
+- Warm bounded literal ChangeAnim2 reaction sprite references using the opponent's AIR and the receiving fighter's SFF before the match starts. Reuse existing 16 MiB/512-sprite startup limits, with a 2 MiB/96-attempt foreign reservation.
+- Render authored sprite, priority, and AngleDraw transform; no upright stance substitution for a known cold/missing scripted frame. Genuine missing sprites stay invisible and uncached art uses the existing lazy stream.
+- Regression coverage for distinct foreign/native action ownership, missing frames, rotation and authorized Infernox/Akuma mixed grabs.
+
 ## 0.4.29 — Throw contact and alignment
 
 - Accept a throw HitDef with only P2StateNo (Infernox state 800), allowing its separate authored ChangeState to select the follow-up.

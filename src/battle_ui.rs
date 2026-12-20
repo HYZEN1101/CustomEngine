@@ -9,7 +9,7 @@ use crate::{
 use custom_engine::{
     audio::{AudioPlan, AudioSettings, SoundEvent},
     battle::{
-        ActionVisuals, BattleLayout, BattleState, FighterAsset, FighterGeometry, Stance,
+        ActionVisuals, BattleLayout, BattleState, FightFx, FighterAsset, FighterGeometry, Stance,
         VisualInput,
     },
     catalog::{Catalog, Def, resolve},
@@ -88,6 +88,8 @@ struct Assets {
     action_archives: [Option<PathBuf>; 2],
     round_timing: RoundTiming,
     round_source: String,
+    fightfx: Option<FightFx>,
+    fightfx_error: Option<String>,
 }
 fn load_fighter(
     root: &Path,
@@ -142,6 +144,82 @@ fn load_fighter(
         }
     }
     Err(format!("{name}: no battle stance ({})", errors.join("; ")))
+}
+fn load_action_visuals(
+    fighter: &FighterAsset,
+    program: &RuntimeProgram,
+    opponent: Option<&RuntimeProgram>,
+    archive: &Path,
+    archives: &ArchiveCache,
+    cancel: &impl Fn() -> bool,
+) -> Result<ActionVisuals, String> {
+    let (mut sprites, _) = archives.open(archive)?;
+    Ok(ActionVisuals::load_for_match(
+        &fighter.stance,
+        program,
+        opponent,
+        |id| {
+            let index = sprites.find(id).ok_or("Action sprite missing")?;
+            let recolor =
+                sprites.uses_character_palette(index) && !fighter.palette.info.slots.is_empty();
+            sprite_bitmap(&mut sprites, index).map(|b| (b, recolor))
+        },
+        cancel,
+    ))
+}
+fn load_fightfx(
+    root: &Path,
+    fight: &Path,
+    motif: Option<&Path>,
+    runtime: &[Option<Arc<RuntimeProgram>>; 2],
+    archives: &ArchiveCache,
+    cancel: &impl Fn() -> bool,
+) -> Result<FightFx, String> {
+    let def = Def::load(fight)?;
+    let find = |key: &str| -> Result<PathBuf, String> {
+        let name = def
+            .get("files", key)
+            .ok_or_else(|| format!("Missing {key} in fight.def"))?;
+        [
+            fight.parent().ok_or("No fight.def parent")?,
+            root,
+            root.join("data").as_path(),
+        ]
+        .into_iter()
+        .find_map(|base| resolve(root, base, name).ok().filter(|p| p.is_file()))
+        .ok_or_else(|| format!("Missing {key}: {name}"))
+    };
+    let air = find("fightfx.air")?;
+    let sff = find("fightfx.sff")?;
+    let actions = custom_engine::scene::animations(&Def::load(&air)?);
+    let (mut sprites, _) = archives.open(&sff)?;
+    let number = |raw: Option<&str>, default: f32| {
+        raw.and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|n| n.is_finite() && *n > 0.)
+            .unwrap_or(default)
+    };
+    let scale = number(def.get("fightfx", "scale"), 1.).clamp(0.01, 16.);
+    let motif_def = motif.and_then(|p| Def::load(p).ok());
+    let local_width = number(
+        motif_def
+            .as_ref()
+            .and_then(|d| d.get("info", "localcoord"))
+            .and_then(|s| s.split(',').next()),
+        320.,
+    )
+    .clamp(64., 4096.);
+    let preferred = runtime.iter().flatten().flat_map(|p| p.spark_actions(true));
+    Ok(FightFx::load(
+        actions,
+        preferred,
+        scale,
+        local_width,
+        |id| {
+            let index = sprites.find(id).ok_or("Fightfx sprite missing")?;
+            sprite_bitmap(&mut sprites, index)
+        },
+        cancel,
+    ))
 }
 fn load(
     request: Request,
@@ -226,25 +304,13 @@ fn load(
                     let actions = custom_engine::scene::animations(&Def::load(air)?);
                     let program =
                         Arc::new(RuntimeProgram::build(&package, compiled, actions, cancel)?);
-                    let (mut sprites, _) = prepared.open(Some(archives))?;
-                    let fighter = if i == 0 { &first } else { &second };
-                    let visuals = ActionVisuals::load(
-                        &fighter.stance,
-                        &program,
-                        |id| {
-                            let index = sprites.find(id).ok_or("Action sprite missing")?;
-                            let recolor = sprites.uses_character_palette(index)
-                                && !fighter.palette.info.slots.is_empty();
-                            sprite_bitmap(&mut sprites, index).map(|b| (b, recolor))
-                        },
-                        cancel,
-                    );
-                    Ok((program, Arc::new(visuals), prepared.archive))
+                    // Both runtime programs must be known before warming
+                    // artwork: ChangeAnim2 uses the other actor's timeline.
+                    Ok((program, prepared.archive))
                 };
                 match build_runtime() {
-                    Ok((program, visuals, archive)) => {
+                    Ok((program, archive)) => {
                         runtime[i] = Some(program);
-                        action_visuals[i] = Some(visuals);
                         action_archives[i] = Some(archive);
                     }
                     Err(e) => {
@@ -262,6 +328,40 @@ fn load(
                     return Err("Cancelled".into());
                 }
                 script_errors[i] = Some(e);
+            }
+        }
+    }
+    for i in 0..2 {
+        if cancel() {
+            return Err("Cancelled".into());
+        }
+        if i == 1 && request.fighters[0] == request.fighters[1] {
+            action_visuals[1] = action_visuals[0].clone();
+            runtime[1] = runtime[0].clone();
+            action_archives[1] = action_archives[0].clone();
+            script_errors[1] = script_errors[0].clone();
+            continue;
+        }
+        let (Some(program), Some(archive)) = (&runtime[i], &action_archives[i]) else {
+            continue;
+        };
+        let fighter = if i == 0 { &first } else { &second };
+        match load_action_visuals(
+            fighter,
+            program,
+            runtime[1 - i].as_deref(),
+            archive,
+            archives,
+            cancel,
+        ) {
+            Ok(visuals) => action_visuals[i] = Some(Arc::new(visuals)),
+            Err(e) => {
+                if cancel() {
+                    return Err("Cancelled".into());
+                }
+                script_errors[i] = Some(format!("Action artwork: {e}"));
+                runtime[i] = None;
+                action_archives[i] = None;
             }
         }
     }
@@ -298,6 +398,25 @@ fn load(
                 "default lab timing (fight.def unavailable)".into(),
             )
         });
+    let (fightfx, fightfx_error) = match fight_path
+        .as_ref()
+        .ok_or_else(|| "fight.def unavailable".to_owned())
+        .and_then(|path| {
+            load_fightfx(
+                &request.root,
+                path,
+                request.motif.as_deref(),
+                &runtime,
+                archives,
+                cancel,
+            )
+        }) {
+        Ok(fx) => (Some(fx), None),
+        Err(error) => (None, Some(error)),
+    };
+    if cancel() {
+        return Err("Cancelled".into());
+    }
     Ok(Assets {
         fighters: [first, second],
         palettes: request.palettes,
@@ -314,6 +433,8 @@ fn load(
         action_archives,
         round_timing,
         round_source,
+        fightfx,
+        fightfx_error,
     })
 }
 struct Info {
@@ -357,9 +478,15 @@ fn run_worker(
         names: std::array::from_fn(|i| assets.fighters[i].name.clone()),
         palettes: std::array::from_fn(|i| assets.fighters[i].palette.chosen(assets.palettes[i])),
         stage: assets.stage_name.clone(),
-        warnings: stage.warnings().to_vec(),
+        warnings: {
+            let mut warnings = stage.warnings().to_vec();
+            if let Some(error) = &assets.fightfx_error {
+                warnings.push(format!("Common hit sparks unavailable: {error}"));
+            }
+            warnings
+        },
         details: format!(
-            "Battle assets: actions {:?}, {} stage sprites, {} stage layers, {:.2} MiB fighter pixels/colors, {:.2} MiB stage, mirror shared={}, loaded {:.2} ms",
+            "Battle assets: actions {:?}, {} stage sprites, {} stage layers, {:.2} MiB fighter pixels/colors, {:.2} MiB stage, mirror shared={}, fightfx {} actions / {:.2} MiB, loaded {:.2} ms",
             [
                 assets.fighters[0].stance.action,
                 assets.fighters[1].stance.action
@@ -369,6 +496,8 @@ fn run_worker(
             unique_bytes as f64 / 1048576.,
             stage.bytes() as f64 / 1048576.,
             Arc::ptr_eq(&assets.fighters[0], &assets.fighters[1]),
+            assets.fightfx.as_ref().map_or(0, |fx| fx.actions.len()),
+            assets.fightfx.as_ref().map_or(0, |fx| fx.bytes) as f64 / 1048576.,
             start.elapsed().as_secs_f64() * 1000.
         ),
     };
@@ -727,6 +856,9 @@ impl<'a> Workbench<'a> {
                                 palettes,
                             )
                         };
+                        if let Some(fx) = &a.fightfx {
+                            live.set_common_sparks(fx.actions.clone());
+                        }
                         live.set_stage_bounds(a.layout.movement_bounds);
                         live.set_combat(true);
                         live.set_screen_limits(
@@ -999,6 +1131,32 @@ impl<'a> Workbench<'a> {
                         wanted[slot].push(id);
                     }
                 }
+                for spark in live.hit_sparks().iter().filter(|s| !s.reference.common) {
+                    let i = spark.owner;
+                    let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i])
+                    else {
+                        continue;
+                    };
+                    let Some(animation) = program.action(spark.reference.action) else {
+                        continue;
+                    };
+                    let frame = animation.frame_at(spark.elapsed.saturating_add(offset));
+                    let Some(sprite) = frame.sprite.filter(|_| frame.duration != 0) else {
+                        continue;
+                    };
+                    let id = Id(sprite.0, sprite.1);
+                    if a.fighters[i].has_action_sprite(visuals, id) {
+                        continue;
+                    }
+                    let slot = Self::stream_slot(a, i);
+                    if let Some(stream) = &self.streams[slot]
+                        && !stream.missing(id)
+                        && wanted[slot].len() < 32
+                        && !wanted[slot].contains(&id)
+                    {
+                        wanted[slot].push(id);
+                    }
+                }
             }
         }
         for (stream, ids) in self.streams.iter_mut().zip(wanted) {
@@ -1057,45 +1215,21 @@ impl<'a> Workbench<'a> {
                     && let Some(program) = &a.runtime[live.actors[i].anim_owner]
                 {
                     let actor = &live.actors[i];
-                    if !actor.visible() {
-                        return None;
-                    }
-                    if let Some(animation) = program.action(actor.anim) {
-                        let frame = animation.frame_at(actor.render_elapsed());
-                        if frame.duration == 0 || frame.sprite.is_none() {
-                            return None;
-                        }
-                    }
                     let stream = self.streams[Self::stream_slot(a, i)]
                         .as_ref()
                         .map(|s| &s.visuals);
-                    if let Some(mut pose) = f.action_pose_streamed(
-                        visuals,
-                        stream,
-                        program,
-                        actor.anim,
-                        actor.render_elapsed(),
-                        local.0,
-                        s.positions[i],
-                        s.facing[i],
-                        a.palettes[i],
-                    ) {
-                        if actor.draw_scale.contains(&0.) {
-                            return None;
-                        }
-                        pose.scale.0 *= actor.draw_scale[0].abs() as f32;
-                        pose.scale.1 *= actor.draw_scale[1].abs() as f32;
-                        pose.frame.flip_x ^= actor.draw_scale[0] < 0.;
-                        pose.frame.flip_y ^= actor.draw_scale[1] < 0.;
-                        if actor.draw_scale[0] < 0. {
-                            pose.frame.x = pose.frame.x.saturating_neg();
-                        }
-                        if actor.draw_scale[1] < 0. {
-                            pose.frame.y = pose.frame.y.saturating_neg();
-                        }
-                        pose.angle = actor.draw_angle as f32;
-                        return Some((actor.sprpriority, pose));
-                    }
+                    return f
+                        .scripted_pose(
+                            visuals,
+                            stream,
+                            program,
+                            actor,
+                            local.0,
+                            s.positions[i],
+                            s.facing[i],
+                            a.palettes[i],
+                        )
+                        .map(|pose| (actor.sprpriority, pose));
                 }
                 f.pose(s.tick, local.0, s.positions[i], s.facing[i], a.palettes[i])
                     .map(|pose| (0, pose))
@@ -1189,6 +1323,37 @@ impl<'a> Workbench<'a> {
                     pose.ontop = effect.ontop;
                     pose.angle = effect.angle as f32 * f32::from(effect.vfacing);
                     ordered.push((effect.priority, pose));
+                }
+            }
+            for spark in live.hit_sparks() {
+                if spark.reference.common {
+                    if let Some(pose) = a.fightfx.as_ref().and_then(|fx| fx.pose(spark, local.0)) {
+                        ordered.push((0, pose));
+                    }
+                    continue;
+                }
+                let i = spark.owner;
+                let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i]) else {
+                    continue;
+                };
+                let stream = self.streams[Self::stream_slot(a, i)]
+                    .as_ref()
+                    .map(|s| &s.visuals);
+                if let Some(mut pose) = a.fighters[i].action_pose_streamed(
+                    visuals,
+                    stream,
+                    program,
+                    spark.reference.action,
+                    spark.elapsed,
+                    local.0,
+                    (spark.position[0] as f32, spark.position[1] as f32),
+                    spark.facing,
+                    Some(spark.palette),
+                ) {
+                    let scale = local.0 / a.fighters[i].geometry.local_width;
+                    pose.scale = (scale, scale);
+                    pose.ontop = true;
+                    ordered.push((0, pose));
                 }
             }
         }
@@ -1664,6 +1829,165 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn common_fightfx_resolves_motif_files_and_shared_pixels() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let fight = root.join("data/round-fixture.def");
+        std::fs::write(
+            &fight,
+            "[Files]\nfightfx.sff=fx.sff\nfightfx.air=fx.air\n[FightFx]\nscale=2",
+        )
+        .unwrap();
+        std::fs::copy(root.join("chars/test.sff"), root.join("data/fx.sff")).unwrap();
+        std::fs::write(root.join("data/fx.air"), "[Begin Action 2]\n0,0,0,0,3\n[Begin Action 40]\n0,0,0,0,4\n[Begin Action 99]\n0,5,0,0,2").unwrap();
+        let fx = load_fightfx(
+            root,
+            &fight,
+            Some(&root.join("data/system.def")),
+            &[None, None],
+            &ArchiveCache::default(),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(fx.actions.keys().copied().collect::<Vec<_>>(), [2, 40]);
+        assert_eq!(fx.scale, 2.);
+        assert!(fx.bytes > 0 && fx.bytes < 2048);
+    }
+
+    #[test]
+    #[ignore = "requires authorized Infernox and Akuma HY files under CE_COMPAT_ROOT"]
+    fn mixed_grab_reaction_artwork_ready_before_streaming() {
+        use custom_engine::command::button_bit;
+        let base = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+        let archives = ArchiveCache::default();
+        let prepare = |folder: &str, relative: &str| {
+            let root = base.join(folder);
+            let path = root.join(relative);
+            let manifest = Def::load(&path).unwrap();
+            let air = resolve(
+                &root,
+                path.parent().unwrap(),
+                manifest.get("files", "anim").unwrap(),
+            )
+            .unwrap();
+            let scripts = CharacterScripts::load(&root, &path, &|| false).unwrap();
+            let commands = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+            let expressions = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+            let program = Arc::new(
+                RuntimeProgram::build(
+                    &scripts,
+                    expressions,
+                    custom_engine::scene::animations(&Def::load(&air).unwrap()),
+                    &|| false,
+                )
+                .unwrap(),
+            );
+            (program, commands)
+        };
+        let infernox = prepare(
+            "infernox-cd-diagnostic",
+            "chars/Infernox-CKOFM/Infernox-CKOFM.def",
+        );
+        let akuma = prepare("akuma-diagnostic", "chars/AkumaHY/AkumaHY.def");
+        let akuma_root = base.join("akuma-diagnostic");
+        let akuma_def = akuma_root.join("chars/AkumaHY/AkumaHY.def");
+        let fighter = load_fighter(&akuma_root, &akuma_def, &archives, &|| false).unwrap();
+        let prepared = preview_data::prepare(&akuma_root, &akuma_def, Kind::Large)
+            .1
+            .unwrap();
+        assert!(infernox.0.foreign_action_ids().contains(&8518));
+        let warm = load_action_visuals(
+            &fighter,
+            &akuma.0,
+            Some(&infernox.0),
+            &prepared.archive,
+            &archives,
+            &|| false,
+        )
+        .unwrap();
+        let prior = load_action_visuals(
+            &fighter,
+            &akuma.0,
+            None,
+            &prepared.archive,
+            &archives,
+            &|| false,
+        )
+        .unwrap();
+        for frame in &infernox.0.action(8518).unwrap().frames {
+            let sprite = frame.sprite.unwrap();
+            let id = Id(sprite.0, sprite.1);
+            eprintln!(
+                "reaction {id:?}: old={}, new={}",
+                fighter.has_action_sprite(&prior, id),
+                fighter.has_action_sprite(&warm, id)
+            );
+            assert!(fighter.has_action_sprite(&warm, id));
+        }
+        for attacker in 0..2 {
+            let j = 1 - attacker;
+            let slots = if attacker == 0 {
+                [&infernox, &akuma]
+            } else {
+                [&akuma, &infernox]
+            };
+            let mut m = LiveMatch::new(
+                slots.map(|s| s.0.clone()),
+                [(-17., 0.), (17., 0.)],
+                [1, -1],
+                [1., 1.],
+                [0, 0],
+            );
+            m.set_stage_bounds((-300., 300.));
+            m.set_combat(true);
+            let mut c = slots.map(|s| CommandState::new(s.1.clone()));
+            let mut rotated = 0;
+            for tick in 0..180 {
+                for (i, cmd) in c.iter_mut().enumerate() {
+                    let keys = if i == attacker && tick == 15 {
+                        InputFrame {
+                            x: m.actors[i].facing,
+                            buttons: button_bit('y'),
+                            ..Default::default()
+                        }
+                    } else {
+                        InputFrame::default()
+                    };
+                    cmd.advance(keys, m.actors[i].facing);
+                }
+                m.advance([Some(&c[0]), Some(&c[1])]);
+                let a = &m.actors[j];
+                if a.state == 811 {
+                    assert_eq!(a.anim, 8518);
+                    assert_eq!(a.anim_owner, attacker);
+                    assert_eq!(a.draw_angle, 90.);
+                    let p = fighter
+                        .scripted_pose(
+                            &warm,
+                            None,
+                            &infernox.0,
+                            a,
+                            320.,
+                            (a.position[0] as f32, a.position[1] as f32),
+                            a.facing,
+                            Some(1),
+                        )
+                        .expect("cold or invalid grab sprite");
+                    assert_eq!(p.angle, 90.);
+                    let id = p.frame.sprite.unwrap();
+                    assert_eq!(id.0, 5011);
+                    rotated += 1;
+                }
+            }
+            eprintln!(
+                "Infernox P{}: {rotated} correctly rotated grab ticks",
+                attacker + 1
+            );
+            assert!(rotated > 5);
         }
     }
 

@@ -3,7 +3,7 @@ use crate::{
     audio::{CHANNELS_PER_OWNER, PlaySound, SoundEvent, SoundRef},
     battle::limit_outward_motion,
     collision::WorldBox,
-    combat::{Attr, Combat, FallData, Filter, GetHit, GuardData, Hit, HitFlags},
+    combat::{Attr, Combat, FallData, Filter, GetHit, GuardData, Hit, HitFlags, SparkRef},
     command::CommandState,
     expression::{Context, EvalError, Evaluator, Program, Value, compile},
     expression_import::{CompiledTriggers, Variables},
@@ -162,6 +162,8 @@ struct SoundPlan {
 #[derive(Debug)]
 struct HitPlan {
     sounds: [Option<SoundRefPlan>; 2],
+    sparks: [Option<(bool, Param)>; 2],
+    spark_xy: [Option<Param>; 2],
     draw_priority: [Option<Param>; 2],
     attr: Attr,
     id: Option<Param>,
@@ -1193,11 +1195,24 @@ impl RuntimeProgram {
                                     SoundRefPlan::parse(raw, true, &mut p.params).ok()
                                 })
                             });
+                            let sparks = ["sparkno", "guard.sparkno"].map(|key| {
+                                let raw = get(key).unwrap_or("-2").trim();
+                                let (common, expr) = match raw.as_bytes().first() {
+                                    Some(b's' | b'S') => (false, &raw[1..]),
+                                    Some(b'f' | b'F') => (true, &raw[1..]),
+                                    _ => (true, raw),
+                                };
+                                p.params.add(expr).ok().map(|id| (common, id))
+                            });
+                            let spark_xy =
+                                hit_pair(get("sparkxy"), &mut p.params).unwrap_or_default();
                             let mut optional = |key| get(key).map(|x| p.params.add(x)).transpose();
                             let anim = hit_anim(get("animtype").unwrap_or("light"))?;
                             let ty = hit_type(get("ground.type").unwrap_or("high"))?;
                             Op::HitDef(Box::new(HitPlan {
                                 sounds,
+                                sparks,
+                                spark_xy,
                                 draw_priority: [
                                     if get("p1sprpriority").is_some() {
                                         optional("p1sprpriority")?
@@ -1437,6 +1452,74 @@ impl RuntimeProgram {
             }
         }
     }
+    /// Literal ChangeAnim2 references in the state owner's AIR, ordered with
+    /// ordinary throw reactions first. The receiver supplies the SFF, not
+    /// this program. This is only a bounded asset prefetch hint.
+    pub fn foreign_action_ids(&self) -> Vec<i32> {
+        let mut actions = Vec::new();
+        let mut seen = BTreeSet::new();
+        for pass in 0..3 {
+            for (&id, state) in &self.states {
+                let hit = state.entry.as_ref().is_ok_and(|e| e.types[1] == Some('h'));
+                let priority = if hit && (800..1000).contains(&id) {
+                    0
+                } else if hit {
+                    1
+                } else {
+                    2
+                };
+                if priority != pass {
+                    continue;
+                }
+                for &controller in &state.controllers {
+                    if let Op::Anim2(param, _) = self.controllers[controller].op {
+                        for action in self.params.programs[param as usize].static_integer_choices()
+                        {
+                            if self.actions.contains_key(&action) && seen.insert(action) {
+                                actions.push(action);
+                                if actions.len() == 96 {
+                                    return actions;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        actions
+    }
+    /// Literal spark choices can be warmed with the existing bounded sprite cache.
+    pub fn spark_actions(&self, common: bool) -> Vec<i32> {
+        let mut seen = BTreeSet::new();
+        let mut result = Vec::new();
+        for controller in &self.controllers {
+            if let Op::HitDef(plan) = &controller.op {
+                for (k, reference) in plan.sparks.iter().enumerate() {
+                    if let Some((kind, param)) = reference
+                        && *kind == common
+                    {
+                        for mut id in self.params.programs[*param as usize].static_integer_choices()
+                        {
+                            if id == -2 {
+                                id = constant(
+                                    self,
+                                    ["data.sparkno", "data.guard.sparkno"][k],
+                                    [2, 40][k],
+                                );
+                            }
+                            if id >= 0 && seen.insert(id) {
+                                result.push(id);
+                            }
+                            if result.len() >= 128 {
+                                return result;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
     pub fn action_ids(&self) -> impl Iterator<Item = i32> + '_ {
         const COMMON: &[i32] = &[
             0, 5, 6, 10, 11, 12, 20, 21, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 51, 52, 53, 100,
@@ -1445,6 +1528,18 @@ impl RuntimeProgram {
         ];
         let mut priority = Vec::new();
         let mut seen = BTreeSet::new();
+        // Reserve the first few attempts for short hit effects; they otherwise
+        // often end before an on-demand decode can complete.
+        for id in self
+            .spark_actions(false)
+            .into_iter()
+            .filter(|id| self.actions.contains_key(id))
+            .take(8)
+        {
+            if seen.insert(id) {
+                priority.push(id);
+            }
+        }
         for &id in COMMON {
             if self.actions.contains_key(&id) && seen.insert(id) {
                 priority.push(id);
@@ -2759,11 +2854,35 @@ fn execute(
                 num(plan.draw_priority[0], 1.)? as i32,
                 num(plan.draw_priority[1], 0.)? as i32,
             ];
+            // Visual-only parameters fail independently of the damaging contact.
+            let spark_values = plan.sparks.map(|reference| {
+                let (common, id) = reference?;
+                Some((common, val(id).ok()?.integer().ok()?))
+            });
+            let spark_xy = plan.spark_xy.map(|id| {
+                id.and_then(|id| val(id).ok()?.number().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.)
+                    .trunc()
+            });
             let sounds = plan.sounds.each_ref().map(|sound| {
                 sound
                     .as_ref()
                     .and_then(|p| p.evaluate(&mut val).ok().flatten())
             });
+            let sparks = std::array::from_fn(|k| {
+                let (common, mut action) = spark_values[k]?;
+                if action == -2 {
+                    action = constant(
+                        &c.programs[root],
+                        ["data.sparkno", "data.guard.sparkno"][k],
+                        [2, 40][k],
+                    );
+                }
+                (action >= 0).then_some(SparkRef { action, common })
+            });
+            // State-owner coordinates, converted once to battle world units.
+            let spark_xy = spark_xy.map(|v| bounded(v * c.scales[state_owner]));
             if !(plan.attr.direct() || (plan.attr.throw() && p2_state >= 0)) {
                 c.actors[i].combat.attack = None;
                 return Err(err(
@@ -2776,6 +2895,8 @@ fn execute(
             c.actors[i].combat.attack = Some(Hit {
                 draw_priority,
                 sounds,
+                sparks,
+                spark_xy,
                 attr: plan.attr,
                 p1_state: attacker_state,
                 p1_owner: state_owner,
@@ -3516,6 +3637,20 @@ impl StateScheduler<'_> {
     }
 }
 
+/// Impact effects follow the authored AIR clock independently of fighter hitpause.
+#[derive(Clone, Copy, Debug)]
+pub struct HitSpark {
+    pub owner: usize,
+    pub reference: SparkRef,
+    pub position: [f64; 2],
+    pub facing: i8,
+    pub palette: u16,
+    pub elapsed: u64,
+    duration: u64,
+}
+const HIT_SPARK_LIMIT: usize = 64;
+const HIT_SPARK_MAX_TICKS: u64 = 600;
+
 pub struct LiveMatch {
     pub actors: [Actor; 2],
     pub programs: [Arc<RuntimeProgram>; 2],
@@ -3530,6 +3665,8 @@ pub struct LiveMatch {
     audio_view: (f64, f64),
     sound_events: Vec<SoundEvent>,
     explods: Vec<Explod>,
+    hit_sparks: Vec<HitSpark>,
+    common_sparks: Arc<BTreeMap<i32, Animation>>,
     helpers: BTreeMap<usize, Helper>,
     next_helper: usize,
     pub helper_stats: Stats,
@@ -3636,6 +3773,8 @@ impl LiveMatch {
             audio_view: (0., 160.),
             sound_events: Vec::new(),
             explods: Vec::new(),
+            hit_sparks: Vec::new(),
+            common_sparks: Arc::new(BTreeMap::new()),
             helpers: BTreeMap::new(),
             next_helper: 2,
             helper_stats: Stats::default(),
@@ -4082,6 +4221,9 @@ impl LiveMatch {
                 * (self.actors[1 - i].position[0] * self.scales[1 - i] - self.audio_view.0)
                 / self.audio_view.1)
                 .clamp(-100., 100.) as i8;
+            if let Some(reference) = h.sparks[usize::from(*guarding)] {
+                self.spawn_hit_spark(i, reference, h.spark_xy);
+            }
             let att = &mut self.actors[i];
             if let Some(sound) = h.sounds[usize::from(*guarding)] {
                 let mut cue = PlaySound::cue(i, sound);
@@ -4383,6 +4525,50 @@ impl LiveMatch {
         }
         self.helpers.retain(|_, h| !h.dead);
     }
+    pub fn set_common_sparks(&mut self, actions: Arc<BTreeMap<i32, Animation>>) {
+        self.common_sparks = actions;
+        self.hit_sparks.retain(|s| !s.reference.common);
+    }
+    pub fn hit_sparks(&self) -> &[HitSpark] {
+        &self.hit_sparks
+    }
+    fn spawn_hit_spark(&mut self, i: usize, reference: SparkRef, xy: [f64; 2]) {
+        let animation = if reference.common {
+            self.common_sparks.get(&reference.action)
+        } else {
+            self.programs[i].action(reference.action)
+        };
+        let Some(animation) = animation else {
+            return;
+        };
+        let duration = animation
+            .finite_duration()
+            .unwrap_or(HIT_SPARK_MAX_TICKS)
+            .min(HIT_SPARK_MAX_TICKS);
+        if duration == 0 {
+            return;
+        }
+        let j = 1 - i;
+        let a = &self.actors[i];
+        let b = &self.actors[j];
+        let edge = self.programs[j].physics.width(b, -a.facing) * self.scales[j];
+        let position = [
+            bounded(b.position[0] * self.scales[j] - (edge + xy[0]) * f64::from(a.facing)),
+            bounded(a.position[1] * self.scales[i] + xy[1]),
+        ];
+        if self.hit_sparks.len() == HIT_SPARK_LIMIT {
+            self.hit_sparks.remove(0);
+        }
+        self.hit_sparks.push(HitSpark {
+            owner: i,
+            reference,
+            position,
+            facing: a.facing,
+            palette: a.palette,
+            elapsed: 0,
+            duration,
+        });
+    }
     pub fn explods(&self) -> &[Explod] {
         &self.explods
     }
@@ -4426,6 +4612,10 @@ impl LiveMatch {
         let edge_bounds = self.trigger_edges();
         let paused = std::array::from_fn(|i| self.actors[i].combat.pause > 0);
         advance_explods(&mut self.explods, &self.programs, paused);
+        self.hit_sparks.retain_mut(|spark| {
+            spark.elapsed = spark.elapsed.saturating_add(1);
+            spark.elapsed < spark.duration
+        });
         let previous = [self.x_world(0), self.x_world(1)];
         let was_grounded = self
             .actors

@@ -160,10 +160,18 @@ pub struct GuardData {
     pub power: [i32; 2],
     pub kill: bool,
 }
+/// An AIR action in the attacker's own archive or the motif fightfx archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparkRef {
+    pub action: i32,
+    pub common: bool,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
     pub draw_priority: [i32; 2],
     pub sounds: [Option<crate::audio::SoundRef>; 2],
+    pub sparks: [Option<SparkRef>; 2],
+    pub spark_xy: [f64; 2],
     pub attr: Attr,
     pub p1_state: i32,
     pub p1_owner: usize,

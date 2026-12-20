@@ -4418,3 +4418,91 @@ fn local_mixed_grabs() {
         }
     }
 }
+
+#[test]
+fn hit_sparks_contact_defaults_disabled_and_hitpause() {
+    let air = format!("{COMBAT_AIR}\n[Begin Action 6000]\n0,0,0,0,2\n0,0,1,0,3");
+    for (field, expected, common) in [
+        ("sparkno=S6000", Some(6000), false),
+        ("sparkno=-1", None, false),
+        ("sparkno=7", Some(7), true),
+        ("sparkno=-2", Some(7), true),
+        ("", Some(7), true),
+    ] {
+        let source = format!(
+            "[Data]\nsparkno=7\n{}",
+            COMBAT_CNS.replace(
+                "damage=100,0",
+                &format!("damage=100,0\nsparkxy=4,-22\n{field}")
+            )
+        );
+        let f = Fixture::new(&source, COMBAT_COMMON);
+        let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+        m.set_common_sparks(Arc::new(animations(&Def::parse(
+            "[Begin Action 7]\n0,0,0,0,5",
+        ))));
+        m.set_combat(true);
+        tick(&mut m, &mut c, [0, 0]);
+        assert!(m.hit_sparks().is_empty());
+        tick(&mut m, &mut c, [button_bit('a'), 0]);
+        assert_eq!(m.actors[1].life, 900);
+        assert_eq!(
+            m.hit_sparks().first().map(|s| s.reference.action),
+            expected,
+            "{field}"
+        );
+        if expected.is_some() {
+            let spark = &m.hit_sparks()[0];
+            assert_eq!(spark.reference.common, common);
+            assert_eq!(spark.position, [0., -22.]);
+            assert_eq!(spark.facing, 1);
+            assert_eq!(spark.elapsed, 0);
+            tick(&mut m, &mut c, [0, 0]);
+            assert_eq!(m.hit_sparks()[0].elapsed, 1);
+            for _ in 0..4 {
+                tick(&mut m, &mut c, [0, 0]);
+            }
+            assert!(m.hit_sparks().is_empty());
+        }
+    }
+}
+#[test]
+fn guard_spark_is_independent_from_hit_spark() {
+    let f = guard_fixture(
+        "guardflag=M",
+        "sparkno=-1\nguard.sparkno=s6020\nsparkxy=4,-20",
+    );
+    let air =
+        format!("{COMBAT_AIR}\n[Begin Action 140]\n0,0,0,0,2\n[Begin Action 6020]\n0,0,0,0,4");
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    guard_tick(&mut m, &mut c, true, 1, 0);
+    assert_eq!(m.actors[1].life, 993);
+    assert_eq!(m.hit_sparks().len(), 1);
+    assert_eq!(m.hit_sparks()[0].reference.action, 6020);
+    assert!(!m.hit_sparks()[0].reference.common);
+}
+
+#[test]
+fn spark_misses_do_not_spawn_and_facing_mirrors_world_offset() {
+    let source = COMBAT_CNS.replace("damage=100,0", "damage=100,0\nsparkno=s6000\nsparkxy=4,-22");
+    let air = format!("{COMBAT_AIR}\n[Begin Action 6000]\n0,0,0,0,5");
+    let f = Fixture::new(&source, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    m.actors[0].position[0] = -150.;
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert!(m.hit_sparks().is_empty());
+    assert_eq!(m.actors[1].life, 1000);
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    // Reflect the match and shift to a nonzero world origin.
+    m.actors[0].position[0] = 120.;
+    m.actors[1].position[0] = 80.;
+    m.actors[0].facing = -1;
+    m.actors[1].facing = 1;
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[1].life, 900);
+    assert_eq!(m.hit_sparks()[0].position, [100., -22.]);
+    assert_eq!(m.hit_sparks()[0].facing, -1);
+}

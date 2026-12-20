@@ -392,3 +392,17 @@ edge/player can be set separately. Edge reservations use reachable camera
 limits rather than pulling fighters along with actual view movement, so
 exact moving-screen corner timing remains approximate. Unsupported helper
 targets, general hit priority, HitDef snap and global pause remain deferred.
+
+### 0.4.30 — Foreign reaction artwork
+
+Unleashed `playerstate.c` Player_UseAnim2 and `anim.c` Anim_Step/
+Anim_Draw select the state owner's AIR action but the receiving character's
+sprite set; a missing sprite does not substitute the idle action. Ikemen
+`char.go` changeAnim2 and `anim.go` UpdateSprite likewise separate AIR and SFF.
+The engine's asynchronous artwork path previously returned an unrotated
+idle pose when ChangeAnim2 requested a cold sprite. The worker now warms
+literal/conditional foreign action references, prioritizing ordinary throw
+hit states. The reservation shares the 16 MiB startup budget and requires
+at most 96 decode attempts / 2 MiB per receiver. Unresolved dynamic action
+choices continue to stream; genuinely missing sprites and temporarily
+unavailable frames draw nothing. No character-specific substitutions.

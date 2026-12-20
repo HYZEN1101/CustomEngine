@@ -44,6 +44,119 @@ impl FighterGeometry {
         (self.scale.0 * factor, self.scale.1 * factor)
     }
 }
+/// Shared fightfx artwork, decoded on the battle asset worker. A single
+/// bounded sprite table is reused by both players, regardless of palette.
+pub struct FightFx {
+    pub actions: std::sync::Arc<BTreeMap<i32, Animation>>,
+    sprites: BTreeMap<Id, Bitmap>,
+    pub bytes: usize,
+    pub scale: f32,
+    pub local_width: f32,
+}
+impl FightFx {
+    pub fn load(
+        mut actions: BTreeMap<i32, Animation>,
+        preferred: impl IntoIterator<Item = i32>,
+        scale: f32,
+        local_width: f32,
+        mut decode: impl FnMut(Id) -> Result<Bitmap, String>,
+        cancel: &impl Fn() -> bool,
+    ) -> Self {
+        const BYTES: usize = 16 * 1024 * 1024;
+        const MAX_SPRITES: usize = 512;
+        const MAX_ACTIONS: usize = 256;
+        let mut seen = BTreeSet::new();
+        let ids: Vec<_> = preferred
+            .into_iter()
+            .chain([2, 40])
+            .chain(actions.keys().copied())
+            .filter(|id| seen.insert(*id))
+            .collect();
+        let mut sprites = BTreeMap::new();
+        let mut ready = BTreeMap::new();
+        let mut bytes = 0usize;
+        let mut attempts = 0;
+        for id in ids {
+            if cancel() || attempts >= MAX_SPRITES || ready.len() >= MAX_ACTIONS {
+                break;
+            }
+            let Some(action) = actions.remove(&id) else {
+                continue;
+            };
+            if action.frames.len() > MAX_IDLE_FRAMES {
+                continue;
+            }
+            let needed: BTreeSet<_> = action
+                .frames
+                .iter()
+                .filter(|f| f.duration != 0)
+                .filter_map(|f| f.sprite.map(|s| Id(s.0, s.1)))
+                .filter(|id| !sprites.contains_key(id))
+                .collect();
+            if needed.len() + sprites.len() > MAX_SPRITES {
+                continue;
+            }
+            let mut pending = BTreeMap::new();
+            let mut cost = 0usize;
+            let mut complete = true;
+            for id in needed {
+                if cancel() || attempts >= MAX_SPRITES {
+                    complete = false;
+                    break;
+                }
+                attempts += 1;
+                let Ok(bitmap) = decode(id) else {
+                    complete = false;
+                    break;
+                };
+                cost = cost.saturating_add(bitmap.bytes());
+                if bytes.saturating_add(cost) > BYTES {
+                    complete = false;
+                    break;
+                }
+                pending.insert(id, bitmap);
+            }
+            if complete {
+                bytes += cost;
+                sprites.append(&mut pending);
+                ready.insert(id, action);
+            }
+        }
+        Self {
+            actions: std::sync::Arc::new(ready),
+            sprites,
+            bytes,
+            scale,
+            local_width,
+        }
+    }
+    pub fn pose(
+        &self,
+        spark: &crate::state_runtime::HitSpark,
+        stage_width: f32,
+    ) -> Option<WorldSprite<'_>> {
+        let frame = *self
+            .actions
+            .get(&spark.reference.action)?
+            .frame_at(spark.elapsed);
+        if frame.duration == 0 {
+            return None;
+        }
+        let id = frame.sprite?;
+        let factor = stage_width / self.local_width * self.scale;
+        Some(WorldSprite {
+            bitmap: self.sprites.get(&Id(id.0, id.1))?,
+            frame,
+            position: (spark.position[0] as f32, spark.position[1] as f32),
+            scale: (factor, factor),
+            facing: spark.facing,
+            palette: None,
+            ontop: true,
+            angle: 0.,
+        })
+    }
+}
+
 struct RawSprite {
     bitmap: Bitmap,
     recolor: bool,
@@ -121,6 +234,18 @@ impl ActionVisuals {
     pub fn load(
         stance: &Stance,
         program: &crate::state_runtime::RuntimeProgram,
+        decode: impl FnMut(Id) -> Result<(Bitmap, bool), String>,
+        cancel: &impl Fn() -> bool,
+    ) -> Self {
+        Self::load_for_match(stance, program, None, decode, cancel)
+    }
+
+    /// Warm foreign reaction frames from this fighter's own archive before
+    /// native animations. Both share the same startup byte / sprite limits.
+    pub fn load_for_match(
+        stance: &Stance,
+        program: &crate::state_runtime::RuntimeProgram,
+        opponent: Option<&crate::state_runtime::RuntimeProgram>,
         mut decode: impl FnMut(Id) -> Result<(Bitmap, bool), String>,
         cancel: &impl Fn() -> bool,
     ) -> Self {
@@ -134,6 +259,51 @@ impl ActionVisuals {
         };
         let mut attempts = 0;
         let mut decodes = 0;
+        if let Some(opponent) = opponent {
+            const FOREIGN_BYTES: usize = 2 * 1024 * 1024;
+            const FOREIGN_ATTEMPTS: usize = 96;
+            // Missing art is legitimate with ChangeAnim2. Try individual
+            // sprites instead of discarding the entire reaction's cache.
+            let mut seen = BTreeSet::new();
+            'foreign: for action in opponent.foreign_action_ids() {
+                let Some(timeline) = opponent.action(action) else {
+                    continue;
+                };
+                for frame in &timeline.frames {
+                    if cancel() {
+                        return result;
+                    }
+                    if decodes >= FOREIGN_ATTEMPTS || result.bytes >= FOREIGN_BYTES {
+                        break 'foreign;
+                    }
+                    let Some(id) = frame
+                        .sprite
+                        .filter(|_| frame.duration != 0)
+                        .map(|s| Id(s.0, s.1))
+                    else {
+                        continue;
+                    };
+                    if stance.sprites.contains_key(&id) || !seen.insert(id) {
+                        continue;
+                    }
+                    decodes += 1;
+                    if let Ok((bitmap, recolor)) = decode(id)
+                        && result.bytes.saturating_add(bitmap.bytes()) <= FOREIGN_BYTES
+                    {
+                        result.bytes += bitmap.bytes();
+                        result.sprites.insert(id, RawSprite { bitmap, recolor });
+                    }
+                }
+            }
+        }
+        let early_sparks = program
+            .spark_actions(false)
+            .into_iter()
+            .filter(|id| program.action(*id).is_some())
+            .take(8)
+            .collect::<BTreeSet<_>>();
+        let mut spark_bytes = 0usize;
+        let mut spark_decodes = 0usize;
         for action in program.action_ids() {
             if cancel() || attempts >= ACTIONS || decodes >= SPRITES || result.bytes >= BYTES {
                 break;
@@ -142,6 +312,7 @@ impl ActionVisuals {
                 continue;
             };
             attempts += 1;
+            let spark = early_sparks.contains(&action);
             let ids: BTreeSet<_> = timeline
                 .frames
                 .iter()
@@ -149,7 +320,10 @@ impl ActionVisuals {
                 .filter_map(|f| f.sprite.map(|s| Id(s.0, s.1)))
                 .filter(|id| !stance.sprites.contains_key(id) && !result.sprites.contains_key(id))
                 .collect();
-            if ids.len() + result.sprites.len() > SPRITES || ids.len() + decodes > SPRITES {
+            if ids.len() + result.sprites.len() > SPRITES
+                || ids.len() + decodes > SPRITES
+                || (spark && ids.len() + spark_decodes > 64)
+            {
                 continue;
             }
             let mut pending = BTreeMap::new();
@@ -160,18 +334,26 @@ impl ActionVisuals {
                     return result;
                 }
                 decodes += 1;
+                if spark {
+                    spark_decodes += 1;
+                }
                 let Ok((bitmap, recolor)) = decode(id) else {
                     complete = false;
                     break;
                 };
                 bytes = bytes.saturating_add(bitmap.bytes());
-                if result.bytes.saturating_add(bytes) > BYTES {
+                if result.bytes.saturating_add(bytes) > BYTES
+                    || (spark && spark_bytes.saturating_add(bytes) > 2 * 1024 * 1024)
+                {
                     complete = false;
                     break;
                 }
                 pending.insert(id, RawSprite { bitmap, recolor });
             }
             if complete {
+                if spark {
+                    spark_bytes += bytes;
+                }
                 result.bytes += bytes;
                 result.sprites.append(&mut pending);
                 result.ready.insert(action);
@@ -315,6 +497,47 @@ impl FighterAsset {
                 None
             },
         })
+    }
+    /// Render the authored timeline (including a foreign ChangeAnim2) with
+    /// the actor's draw transform. No unrelated idle frame is substituted
+    /// when the sprite is absent or still being decoded.
+    pub fn scripted_pose<'a>(
+        &'a self,
+        visuals: &'a ActionVisuals,
+        stream: Option<&'a StreamedVisuals>,
+        program: &crate::state_runtime::RuntimeProgram,
+        actor: &crate::state_runtime::Actor,
+        stage_width: f32,
+        position: (f32, f32),
+        facing: i8,
+        palette: Option<u16>,
+    ) -> Option<WorldSprite<'a>> {
+        if !actor.visible() || actor.draw_scale.contains(&0.) {
+            return None;
+        }
+        let mut pose = self.action_pose_streamed(
+            visuals,
+            stream,
+            program,
+            actor.anim,
+            actor.render_elapsed(),
+            stage_width,
+            position,
+            facing,
+            palette,
+        )?;
+        pose.scale.0 *= actor.draw_scale[0].abs() as f32;
+        pose.scale.1 *= actor.draw_scale[1].abs() as f32;
+        pose.frame.flip_x ^= actor.draw_scale[0] < 0.;
+        pose.frame.flip_y ^= actor.draw_scale[1] < 0.;
+        if actor.draw_scale[0] < 0. {
+            pose.frame.x = pose.frame.x.saturating_neg();
+        }
+        if actor.draw_scale[1] < 0. {
+            pose.frame.y = pose.frame.y.saturating_neg();
+        }
+        pose.angle = actor.draw_angle as f32;
+        Some(pose)
     }
     pub fn pose(
         &self,
