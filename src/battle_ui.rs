@@ -915,8 +915,15 @@ impl<'a> Workbench<'a> {
         if let (Some(a), Some(live)) = (&self.assets, &self.live) {
             // Current frames first, then up to 12 upcoming tick samples.
             for offset in 0..=12 {
-                for i in 0..2 {
-                    let actor = &live.actors[i];
+                for (i, actor) in live
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .chain(live.helpers().map(|h| (h.root, &h.actor)))
+                {
+                    if !actor.visible() {
+                        continue;
+                    }
                     let (Some(program), Some(visuals)) =
                         (&a.runtime[actor.anim_owner], &a.action_visuals[i])
                     else {
@@ -952,7 +959,7 @@ impl<'a> Workbench<'a> {
                                 actor.anim
                             ));
                         }
-                        if !wanted[slot].contains(&id) {
+                        if wanted[slot].len() < 32 && !wanted[slot].contains(&id) {
                             wanted[slot].push(id);
                         }
                     }
@@ -1041,6 +1048,9 @@ impl<'a> Workbench<'a> {
                     && let Some(program) = &a.runtime[live.actors[i].anim_owner]
                 {
                     let actor = &live.actors[i];
+                    if !actor.visible() {
+                        return None;
+                    }
                     if let Some(animation) = program.action(actor.anim) {
                         let frame = animation.frame_at(actor.render_elapsed());
                         if frame.duration == 0 || frame.sprite.is_none() {
@@ -1050,7 +1060,7 @@ impl<'a> Workbench<'a> {
                     let stream = self.streams[Self::stream_slot(a, i)]
                         .as_ref()
                         .map(|s| &s.visuals);
-                    if let Some(pose) = f.action_pose_streamed(
+                    if let Some(mut pose) = f.action_pose_streamed(
                         visuals,
                         stream,
                         program,
@@ -1061,6 +1071,14 @@ impl<'a> Workbench<'a> {
                         s.facing[i],
                         a.palettes[i],
                     ) {
+                        if actor.draw_scale.contains(&0.) {
+                            return None;
+                        }
+                        pose.scale.0 *= actor.draw_scale[0].abs() as f32;
+                        pose.scale.1 *= actor.draw_scale[1].abs() as f32;
+                        pose.frame.flip_x ^= actor.draw_scale[0] < 0.;
+                        pose.frame.flip_y ^= actor.draw_scale[1] < 0.;
+                        pose.angle = actor.draw_angle as f32;
                         return Some((actor.sprpriority, pose));
                     }
                 }
@@ -1069,6 +1087,46 @@ impl<'a> Workbench<'a> {
             })
             .collect();
         if let Some(live) = &self.live {
+            for helper in live.helpers() {
+                let i = helper.root;
+                let actor = &helper.actor;
+                if !actor.visible() {
+                    continue;
+                }
+                let (Some(program), Some(visuals)) =
+                    (&a.runtime[actor.anim_owner], &a.action_visuals[i])
+                else {
+                    continue;
+                };
+                let stream = self.streams[Self::stream_slot(a, i)]
+                    .as_ref()
+                    .map(|s| &s.visuals);
+                if let Some(mut pose) = a.fighters[i].action_pose_streamed(
+                    visuals,
+                    stream,
+                    program,
+                    actor.anim,
+                    actor.render_elapsed(),
+                    local.0,
+                    live.helper_world_position(helper),
+                    actor.facing,
+                    Some(actor.palette),
+                ) {
+                    let factor = local.0 / a.fighters[i].geometry.local_width;
+                    let size = [
+                        helper.scale[0] * actor.draw_scale[0],
+                        helper.scale[1] * actor.draw_scale[1],
+                    ];
+                    if size.contains(&0.) {
+                        continue;
+                    }
+                    pose.scale = (factor * size[0].abs() as f32, factor * size[1].abs() as f32);
+                    pose.frame.flip_x ^= size[0] < 0.;
+                    pose.frame.flip_y ^= size[1] < 0.;
+                    pose.angle = actor.draw_angle as f32;
+                    ordered.push((actor.sprpriority, pose));
+                }
+            }
             for effect in live.explods() {
                 let i = effect.owner;
                 let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i]) else {
@@ -1172,7 +1230,7 @@ impl<'a> Workbench<'a> {
             self.measured_fps = self.frames as f64 / self.metrics_since.elapsed().as_secs_f64();
             self.measured_ms = self.render_ms / self.frames as f64;
             let (entries, bytes, uploads, evictions) = self.renderer.stats();
-            log.info(format!("Battle workbench: {:.1} draws/s, mean submission {:.2} ms, tick {}, dropped {}, mode {}, {} textures {:.2} MiB, uploads {}, evictions {}, Explods {}",self.measured_fps,self.measured_ms,self.tick,self.dropped,if self.cpu {"CPU"} else {&self.backend},entries,bytes as f64/1048576.,uploads,evictions,self.live.as_ref().map_or(0, |live| live.explods().len())));
+            log.info(format!("Battle workbench: {:.1} draws/s, mean submission {:.2} ms, tick {}, dropped {}, mode {}, {} textures {:.2} MiB, uploads {}, evictions {}, Explods {}, Helpers {}",self.measured_fps,self.measured_ms,self.tick,self.dropped,if self.cpu {"CPU"} else {&self.backend},entries,bytes as f64/1048576.,uploads,evictions,self.live.as_ref().map_or(0, |live| live.explods().len()),self.live.as_ref().map_or(0,|live|live.helpers().count())));
             self.frames = 0;
             self.render_ms = 0.;
             self.metrics_since = Instant::now();

@@ -396,7 +396,7 @@ trigger1=1
 value=999
 ctrl=0
 [State 0, unsupported]
-type=Helper
+type=Projectile
 trigger1=var(3):=99
 [State 0, unknown trigger]
 type=VarSet
@@ -1495,7 +1495,7 @@ fn local_mixed_round_camera_regression() {
     assert_eq!(m.round_phase(), RoundPhase::Active);
     assert_eq!([m.actors[0].state, m.actors[1].state], [0, 0]);
     assert_eq!([m.actors[0].anim, m.actors[1].anim], [0, 1]);
-    assert!(m.stats[0].idle_recoveries > 0);
+    assert_eq!(m.stats[0].idle_recoveries, 0);
     println!(
         "idle after round: {:?} {:?}",
         previous,
@@ -1530,7 +1530,7 @@ fn local_mixed_round_camera_regression() {
 }
 
 #[test]
-fn missing_helper_idle_recovery_does_not_forge_guard_or_override_script_choice() {
+fn missing_helper_read_uses_legacy_zero_without_fabricating_entity() {
     let f = Fixture::new(
         r#"
 [Statedef 0]
@@ -1573,19 +1573,15 @@ ctrl=1
     assert_eq!([m.actors[0].anim, m.actors[1].anim], [0, 201]);
     assert_eq!(
         [m.stats[0].idle_recoveries, m.stats[1].idle_recoveries],
-        [1, 0]
+        [0, 0]
     );
-    assert_eq!(var(&m, 0, 2), 0);
-    assert_eq!(var(&m, 1, 2), 0);
-    assert!(
-        m.diagnostics
-            .iter()
-            .any(|x| x.contains("Unavailable live redirection: helper"))
-    );
+    assert!(var(&m, 0, 2) > 0);
+    assert!(var(&m, 1, 2) > 0);
+    assert_eq!(m.helpers().count(), 0);
 }
 
 #[test]
-fn explicitly_retained_animation_is_not_replaced_by_idle_recovery() {
+fn authored_changeanim_overrides_explicitly_retained_animation() {
     let f = Fixture::new(
         r#"
 [Statedef 0]
@@ -1612,7 +1608,7 @@ ctrl=1
     for _ in 0..10 {
         tick(&mut m, &mut c, [0, 0]);
     }
-    assert_eq!((m.actors[0].state, m.actors[0].anim), (0, 200));
+    assert_eq!((m.actors[0].state, m.actors[0].anim), (0, 0));
     assert_eq!(m.stats[0].idle_recoveries, 0);
 }
 
@@ -3672,4 +3668,339 @@ removetime=2
     assert_eq!(m.explods().iter().filter(|e| e.id == 78).count(), 2);
     tick(&mut m, &mut c, [0, 0]);
     assert_eq!(m.explods().iter().filter(|e| e.id == 78).count(), 0);
+}
+
+#[test]
+fn visual_helpers_nested_state_binding_and_effect_ownership() {
+    let f = Fixture::new(
+        r#"
+[Statedef -2]
+[State -2, root only]
+type=VarAdd
+trigger1=1
+v=5
+value=1
+[Statedef 0]
+physics=N
+anim=0
+[State 0, spawn]
+type=Helper
+trigger1=Time=0
+id=25
+stateno=1000
+pos=4,-6
+size.xscale=2
+[State 0, record]
+type=VarSet
+trigger1=NumHelper(25)>0
+v=0
+value=Helper(25),Var(1)
+[State 0, own count]
+type=VarSet
+trigger1=1
+v=2
+value=NumExplod
+[Statedef 1000]
+anim=1000
+physics=N
+[State 1000, own variables]
+type=VarAdd
+trigger1=IsHelper(25) && !IsHelper(0)
+v=1
+value=1
+[State 1000, bind]
+type=BindToRoot
+trigger1=1
+time=-1
+pos=4,-6
+[State 1000, spawn child]
+type=Helper
+trigger1=Time=0
+id=26
+stateno=1001
+[State 1000, effect]
+type=Explod
+trigger1=Time=0
+id=42
+anim=1000
+postype=p1
+pos=0,-2
+bindtime=-1
+removetime=-1
+[State 1000, destroy family]
+type=DestroySelf
+trigger1=Time=3
+recursive=1
+removeexplods=1
+[Statedef 1001]
+anim=1001
+physics=N
+[State 1001, parent]
+type=ParentVarAdd
+trigger1=Time=0
+v=1
+value=10
+[State 1001, root]
+type=VarSet
+trigger1=1
+v=9
+value=Root,ID
+[State 1001, bind]
+type=BindToParent
+trigger1=1
+time=-1
+pos=2,-2
+[State 1001, angle]
+type=AngleDraw
+trigger1=1
+value=-90
+[State 1001, effect]
+type=Explod
+trigger1=Time=0
+id=42
+anim=1001
+postype=p1
+bindtime=-1
+removetime=-1
+"#,
+        "",
+    );
+    let (mut m,mut c)=f.build_with("[Begin Action 0]\n0,0,0,0,-1\n[Begin Action 1000]\n1,0,0,0,-1\n[Begin Action 1001]\n1,1,0,0,-1",[1.,1.]);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.helpers().count(), 4);
+    assert_eq!(m.explods().len(), 4);
+    let p = m.helpers().find(|h| h.root == 0 && h.id == 25).unwrap();
+    assert_eq!(p.actor.position, [-16., -6.]);
+    assert_eq!(p.actor.vars.read("var", 1).unwrap().integer().unwrap(), 11);
+    assert_eq!(p.actor.vars.read("var", 5).unwrap().integer().unwrap(), 0);
+    assert_eq!(p.scale[0], 2.);
+    let child = m.helpers().find(|h| h.root == 0 && h.id == 26).unwrap();
+    assert_eq!(child.actor.position, [-14., -8.]);
+    assert_eq!(child.actor.draw_angle, 270.);
+    assert_eq!(
+        child.actor.vars.read("var", 9).unwrap().integer().unwrap(),
+        1
+    );
+    m.actors[0].position[0] -= 6.;
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(var(&m, 0, 0), 11);
+    assert_eq!(var(&m, 0, 2), 0);
+    assert_eq!(
+        m.helpers()
+            .find(|h| h.root == 0 && h.id == 26)
+            .unwrap()
+            .actor
+            .position,
+        [-20., -8.]
+    );
+    assert_eq!(
+        m.explods()
+            .iter()
+            .filter(|e| e.owner == 0)
+            .map(|e| e.position)
+            .collect::<Vec<_>>(),
+        vec![[-22., -8.], [-20., -8.]]
+    );
+    for _ in 0..2 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.helpers().count(), 0);
+    assert!(m.explods().is_empty());
+    assert_eq!(m.helper_stats.errors, 0, "{:?}", m.diagnostics);
+}
+
+#[test]
+fn explod_random_spread_and_legacy_modify_rules() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+physics=N
+anim=0
+[State 0, particle]
+type=Explod
+trigger1=Time<20
+anim=201
+pos=0,-60
+random=40,80
+postype=p1
+removetime=-1
+[State 0, no explicit postype]
+type=ModifyExplod
+trigger1=Time=20
+id=0
+anim=0
+pos=800,800
+vel=200,200
+scale=2,2
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build_with(
+        "[Begin Action 0]\n0,0,0,0,-1\n[Begin Action 201]\n1,0,0,0,-1",
+        [1., 1.],
+    );
+    for _ in 0..20 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    let positions = m
+        .explods()
+        .iter()
+        .filter(|e| e.owner == 0)
+        .map(|e| (e.position[0] as i32, e.position[1] as i32))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(positions.len() > 15);
+    assert!(
+        positions
+            .iter()
+            .all(|&(x, y)| (-40..=0).contains(&x) && (-100..=-20).contains(&y))
+    );
+    assert!(m.explods().iter().all(|e| e.id == 0));
+    tick(&mut m, &mut c, [0, 0]);
+    assert!(
+        m.explods()
+            .iter()
+            .all(|e| e.action == 201 && e.scale == [2., 2.])
+    );
+    assert_eq!(
+        positions,
+        m.explods()
+            .iter()
+            .filter(|e| e.owner == 0)
+            .map(|e| (e.position[0] as i32, e.position[1] as i32))
+            .collect()
+    );
+}
+
+#[test]
+#[ignore = "requires authorized local Infernox files"]
+fn local_infernox_visual_helpers() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let path = root.join("chars/Infernox-CKOFM/Infernox-CKOFM.def");
+    let manifest = Def::load(&path).unwrap();
+    let air = custom_engine::catalog::resolve(
+        &root,
+        path.parent().unwrap(),
+        manifest.get("files", "anim").unwrap(),
+    )
+    .unwrap();
+    let scripts = CharacterScripts::load(&root, &path, &|| false).unwrap();
+    let bank = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+    let trig = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+    let p = Arc::new(
+        RuntimeProgram::build(
+            &scripts,
+            trig,
+            animations(&Def::load(&air).unwrap()),
+            &|| false,
+        )
+        .unwrap(),
+    );
+    let mut m = LiveMatch::new_with_palettes(
+        [p.clone(), p],
+        [(-100., 0.), (100., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+        [1, 1],
+    );
+    m.set_combat(true);
+    let mut c = [CommandState::new(bank.clone()), CommandState::new(bank)];
+    let mut states = std::collections::BTreeSet::new();
+    let mut effects = std::collections::BTreeSet::new();
+    for _ in 0..360 {
+        tick(&mut m, &mut c, [0, 0]);
+        states.extend(
+            m.helpers()
+                .filter(|h| h.root == 0)
+                .map(|h| (h.id, h.actor.state, h.actor.anim)),
+        );
+        effects.extend(
+            m.explods()
+                .iter()
+                .filter(|e| e.owner == 0)
+                .map(|e| e.action),
+        );
+    }
+    eprintln!(
+        "Infernox helper states: {states:?}; effect actions {effects:?}; helper errors {}; diagnostics {:?}",
+        m.helper_stats.errors, m.diagnostics
+    );
+    assert!(m.helpers().any(|h| h.root == 0 && h.id == 9500));
+    assert!(m.helpers().any(|h| h.root == 0 && h.id == 9501));
+    assert!(
+        states
+            .iter()
+            .any(|&(id, _, anim)| id == 9498 && anim == 8034)
+    );
+    assert!(effects.contains(&8012), "authored idle aura must spawn");
+}
+
+#[test]
+fn visual_helper_pool_is_bounded_and_reset_releases_entities() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+physics=N
+anim=0
+[State 0, spawn]
+type=Helper
+trigger1=1
+id=9
+stateno=1000
+[Statedef 1000]
+physics=N
+anim=0
+[State 1000, nested]
+type=Helper
+trigger1=1
+id=9
+stateno=1000
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    for _ in 0..20 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.helpers().count(), 64);
+    assert_eq!(m.helpers().filter(|h| h.root == 0).count(), 32);
+    let reset = LiveMatch::new(
+        m.programs.clone(),
+        [(-20., 0.), (20., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+    );
+    assert_eq!(reset.helpers().count(), 0);
+    assert!(reset.explods().is_empty());
+}
+
+#[test]
+fn explod_default_anchor_depends_on_declared_mugen_version() {
+    for (version, x) in [("1.0", -17.), ("1.1", 3.)] {
+        let f = Fixture::new(
+            r#"
+[Statedef 0]
+physics=N
+anim=0
+[State 0, spawn]
+type=Explod
+trigger1=Time=0
+anim=0
+pos=3,-4
+removetime=-1
+"#,
+            "",
+        );
+        let path = f.0.join("test.def");
+        let old = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            old.replace("[Info]", &format!("[Info]\nmugenversion={version}")),
+        )
+        .unwrap();
+        let (mut m, mut c) = f.build();
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(m.explods()[0].position, [x, -4.]);
+    }
 }

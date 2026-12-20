@@ -860,6 +860,11 @@ pub trait Context {
             "Unavailable entity selector: {selector}"
         )))
     }
+    /// A context implementing a legacy numeric bottom may opt in for a
+    /// failed read redirect. Never use this for redirected assignment.
+    fn missing_redirect_value(&self, _selector: &str, _error: &EvalError) -> Option<Value> {
+        None
+    }
     fn set_var(
         &mut self,
         _entity: EntityId,
@@ -889,12 +894,15 @@ impl Evaluator {
         }
     }
     fn random(&mut self) -> i32 {
+        self.random_below(1000) as i32
+    }
+    pub(crate) fn random_below(&mut self, upper: u32) -> u32 {
         // SplitMix64: fixed integer operations, independent of platform.
         self.random = self.random.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.random;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        ((z ^ (z >> 31)) % 1000) as i32
+        ((z ^ (z >> 31)) % u64::from(upper.max(1))) as u32
     }
     pub fn eval(
         &mut self,
@@ -963,8 +971,10 @@ impl Evaluator {
                 let which = index
                     .map(|i| self.node(p, i, ctx, entity, d).and_then(|v| v.integer()))
                     .transpose()?;
-                let target = ctx.redirect(entity, selector, which)?;
-                self.node(p, *body, ctx, target, d)
+                match ctx.redirect(entity, selector, which) {
+                    Ok(target) => self.node(p, *body, ctx, target, d),
+                    Err(error) => ctx.missing_redirect_value(selector, &error).ok_or(error),
+                }
             }
             Node::Unary(op, id) => {
                 let v = self.node(p, *id, ctx, entity, d)?;

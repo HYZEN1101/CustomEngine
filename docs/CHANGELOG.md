@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.26 — Phase 4H2 source-audited visual Helpers and effect compatibility
+
+- Independent normal Helper state, animation, variables, parent/root redirections, root-wide NumHelper and owner-specific NumExplod. Nested spawns, BindToRoot/Parent, ParentVarSet/Add, DestroySelf, AngleDraw and invisible flags use the existing bounded scheduler and sprite streamer.
+- Legacy failed Helper reads supply the numeric zero payload (no fabricated entity or redirected assignment). This restores Infernox's authored action 8012 aura and idle ChangeAnim instead of the old idle workaround.
+- Explod random offsets, default ID zero, MUGEN 1.1 default world anchor, legacy ModifyExplod position-group locking and acceleration while bound.
+- Helper cap 32/root, 64/match; per-helper evaluator and persistence, shared immutable program and artwork, independent entity lifetime. Visual only; attacks, hitboxes, target relationships, palette effects, screen anchors, helper audio and Pause/SuperPause are not complete.
+
 ## 0.4.25 — Phase 4H1 character-local visual effects
 
 - Owner-scoped Explod, ModifyExplod, RemoveExplod, ExplodBindTime and NumExplod, with finite/held AIR lifetime, stage movement and P1/P2 binding.

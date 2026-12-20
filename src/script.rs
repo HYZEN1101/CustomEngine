@@ -535,6 +535,7 @@ pub struct CharacterScripts {
     pub character_name: Option<String>,
     pub author_name: Option<String>,
     pub local_width: f32,
+    pub modern_explods: bool,
     pub files: Vec<ScriptFile>,
     pub states: Vec<StateBlock>,
     pub state_index: BTreeMap<i32, Vec<usize>>,
@@ -630,6 +631,11 @@ impl CharacterScripts {
                 .filter(|s| s.len() <= 1024)
                 .map(str::to_owned),
             local_width: crate::battle::FighterGeometry::parse(&def, None).local_width,
+            modern_explods: def
+                .get("info", "mugenversion")
+                .and_then(|s| s.trim().split_once('.'))
+                .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
+                .is_some_and(|v| v >= (1, 1)),
             files: Vec::new(),
             states: Vec::new(),
             state_index: BTreeMap::new(),

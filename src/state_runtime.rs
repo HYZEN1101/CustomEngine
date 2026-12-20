@@ -1,4 +1,4 @@
-//! Bounded, opt-in two-root-character runtime. Opt-in direct-root combat; no helper simulation.
+//! Bounded two-root runtime with non-combat visual helper entities.
 use crate::{
     audio::{CHANNELS_PER_OWNER, PlaySound, SoundEvent, SoundRef},
     battle::limit_outward_motion,
@@ -19,6 +19,9 @@ use std::{
 const MAX_VISITS: usize = 2048;
 const MAX_TRANSITIONS: usize = 64;
 const MAX_WORK: usize = 65_536;
+const HELPER_LIMIT: usize = 64;
+const HELPER_OWNER_LIMIT: usize = 32;
+const HELPER_WORK: usize = 8192;
 const MAX_PARAMS: usize = 8 * 1024 * 1024;
 const MAX_ACTION_FRAMES: usize = 100_000;
 type Result<T> = std::result::Result<T, EvalError>;
@@ -252,6 +255,7 @@ enum ExplodAnchor {
 struct ExplodPlan {
     id: Option<Param>,
     action: Option<Param>,
+    random: [Option<Param>; 2],
     anchor: Option<ExplodAnchor>,
     pos: [Option<Param>; 2],
     vel: [Option<Param>; 2],
@@ -309,6 +313,7 @@ impl ExplodPlan {
             return Err(err("Missing Explod anim"));
         }
         let pos = hit_pair(get("pos"), params)?;
+        let random = hit_pair(get("random"), params)?;
         let vel = hit_pair(get("vel").or_else(|| get("velocity")), params)?;
         let accel = hit_pair(get("accel"), params)?;
         let scale = hit_pair(get("scale"), params)?;
@@ -328,6 +333,7 @@ impl ExplodPlan {
         Ok(Self {
             id: opt("id")?,
             action,
+            random,
             anchor,
             pos,
             vel,
@@ -350,6 +356,7 @@ impl ExplodPlan {
 #[derive(Debug)]
 pub struct Explod {
     pub owner: usize,
+    pub entity: usize,
     pub id: i32,
     pub action: i32,
     pub age: u64,
@@ -374,10 +381,11 @@ pub struct Explod {
     remove_on_hit: bool,
 }
 impl Explod {
-    fn new(owner: usize, palette: u16) -> Self {
+    fn new(owner: usize, entity: usize, palette: u16) -> Self {
         Self {
             owner,
-            id: -1,
+            entity,
+            id: 0,
             action: -1,
             age: 0,
             frame_time: 0,
@@ -403,21 +411,17 @@ impl Explod {
     }
     fn target(&self) -> Option<usize> {
         match self.anchor {
-            ExplodAnchor::Owner => Some(self.owner),
+            ExplodAnchor::Owner => Some(self.entity),
             ExplodAnchor::Enemy => Some(1 - self.owner),
             ExplodAnchor::World => None,
         }
     }
-    fn relocate(&mut self, positions: [[f64; 2]; 2]) {
-        let origin = self.target().map(|i| positions[i]).unwrap_or([0.; 2]);
+    fn relocate(&mut self, origin: [f64; 2]) {
         self.position = std::array::from_fn(|axis| bounded(origin[axis] + self.offset[axis]));
     }
     fn matching(&self, owner: usize, id: i32) -> bool {
-        self.owner == owner && (id == -1 || self.id == id)
+        self.entity == owner && (id == -1 || self.id == id)
     }
-}
-fn world_positions(actors: &[Actor; 2], scales: [f64; 2]) -> [[f64; 2]; 2] {
-    std::array::from_fn(|i| actors[i].position.map(|v| v * scales[i]))
 }
 fn advance_explods(
     effects: &mut Vec<Explod>,
@@ -425,7 +429,7 @@ fn advance_explods(
     paused: [bool; 2],
 ) {
     effects.retain_mut(|effect| {
-        if paused[effect.owner] && !effect.ignore_pause {
+        if effect.entity < 2 && paused[effect.owner] && !effect.ignore_pause {
             return true;
         }
         effect.age = effect.age.saturating_add(1);
@@ -443,11 +447,11 @@ fn advance_explods(
         if expired {
             return false;
         }
-        if effect.bindtime == 0 || effect.target().is_none() {
-            for axis in 0..2 {
+        for axis in 0..2 {
+            if effect.bindtime == 0 || effect.target().is_none() {
                 effect.position[axis] = bounded(effect.position[axis] + effect.velocity[axis]);
-                effect.velocity[axis] = bounded(effect.velocity[axis] + effect.acceleration[axis]);
             }
+            effect.velocity[axis] = bounded(effect.velocity[axis] + effect.acceleration[axis]);
         }
         true
     });
@@ -473,8 +477,9 @@ fn execute_explod(
             })
             .transpose()
     };
-    let id = num(plan.id)?.unwrap_or(-1.) as i32;
+    let id = num(plan.id)?.unwrap_or(if modify { -1. } else { 0. }) as i32;
     let action = num(plan.action)?.map(|v| v as i32);
+    let action = if modify { None } else { action };
     let angle = num(plan.angle)?;
     let facing = num(plan.facing)?.map(|v| if v < 0. { -1 } else { 1 });
     let vfacing = num(plan.vfacing)?.map(|v| if v < 0. { -1 } else { 1 });
@@ -492,6 +497,8 @@ fn execute_explod(
     let accel = vec(plan.accel)?;
     let scale = vec(plan.scale)?;
     let alpha = vec(plan.alpha)?;
+    let random = vec(plan.random)?;
+    let root = c.actors.root(owner);
     let blend = if let Some(StageBlend::Add(src, dst)) = plan.blend {
         Some(StageBlend::Add(
             alpha[0].map_or(src, |v| v.clamp(0., 256.) as u16),
@@ -501,55 +508,74 @@ fn execute_explod(
         plan.blend
     };
     if let Some(action) = action {
-        animation_offset(&c.programs[owner], action, 1)?;
+        animation_offset(&c.programs[root], action, 1)?;
     }
-    let positions = world_positions(c.actors, c.scales);
-    let update = |effect: &mut Explod| {
+    let mut update = |effect: &mut Explod| {
         if let Some(action) = action {
             if !modify || effect.action != action {
                 effect.action = action;
                 effect.frame_time = 0;
             }
         }
-        let reposition = !modify || plan.anchor.is_some() || pos.iter().any(Option::is_some);
+        let reposition = !modify || plan.anchor.is_some();
         if let Some(anchor) = plan.anchor {
             effect.anchor = anchor;
         }
-        if reposition || facing.is_some() {
-            effect.direction = effect.target().map_or(1, |i| c.actors[i].facing);
+        if reposition {
+            effect.direction = effect
+                .target()
+                .and_then(|i| c.actors.get(i))
+                .map_or(1, |a| a.facing);
             effect.facing = effect.direction * facing.unwrap_or(1);
         }
         if let Some(v) = angle {
             effect.angle = v.rem_euclid(360.);
         }
-        if let Some(v) = vfacing {
+        if reposition && let Some(v) = vfacing {
             effect.vfacing = v;
         }
         for axis in 0..2 {
-            let factor = c.scales[owner]
+            let factor = c.scales[root]
                 * if axis == 0 {
                     f64::from(effect.direction)
                 } else {
                     1.
                 };
-            if let Some(v) = pos[axis] {
-                effect.offset[axis] = bounded(v * factor);
-            }
-            if let Some(v) = vel[axis] {
-                effect.velocity[axis] = bounded(v * factor);
-            }
-            if let Some(v) = accel[axis] {
-                effect.acceleration[axis] = bounded(v * factor);
+            if reposition {
+                if let Some(v) = pos[axis] {
+                    effect.offset[axis] = bounded(v * factor);
+                }
+                if let Some(v) = random[axis] {
+                    let range = v.clamp(0., 100_000.) as u32;
+                    let delta = if range == 0 {
+                        0
+                    } else {
+                        e.random_below(range + 1) as i32 - ((range + 1) / 2) as i32
+                    };
+                    effect.offset[axis] =
+                        bounded(effect.offset[axis] + f64::from(delta) * c.scales[root]);
+                }
+                if let Some(v) = vel[axis] {
+                    effect.velocity[axis] = bounded(v * factor);
+                }
+                if let Some(v) = accel[axis] {
+                    effect.acceleration[axis] = bounded(v * factor);
+                }
             }
             if let Some(v) = scale[axis] {
                 effect.scale[axis] = v.clamp(-32., 32.);
             }
         }
         if reposition {
-            effect.relocate(positions);
-            if modify && effect.bindtime == 0 {
-                effect.bindtime = 1;
-            }
+            let origin = effect
+                .target()
+                .and_then(|i| {
+                    c.actors
+                        .get(i)
+                        .map(|a| a.position.map(|v| v * c.scales[c.actors.root(i)]))
+                })
+                .unwrap_or([0.; 2]);
+            effect.relocate(origin);
         }
         if let Some(v) = bind {
             effect.bindtime = v;
@@ -584,26 +610,43 @@ fn execute_explod(
     } else if c.explods.len() < EXPLOD_LIMIT
         && c.explods
             .iter()
-            .filter(|effect| effect.owner == owner)
+            .filter(|effect| effect.owner == root)
             .count()
             < EXPLOD_OWNER_LIMIT
     {
-        let mut effect = Explod::new(owner, c.actors[owner].palette);
-        effect.id = id;
+        let mut effect = Explod::new(root, owner, c.actors[owner].palette);
+        if p.modern_explods {
+            effect.anchor = ExplodAnchor::World;
+        }
+        effect.id = id.max(0);
         update(&mut effect);
         c.explods.push(effect);
     }
     Ok(())
 }
 #[derive(Debug)]
+struct HelperPlan {
+    id: Option<Param>,
+    state: Option<Param>,
+    pos: [Option<Param>; 2],
+    anchor: ExplodAnchor,
+    facing: Option<Param>,
+    scale: [Option<Param>; 2],
+    keyctrl: Option<Param>,
+}
+#[derive(Debug)]
 enum Op {
+    Helper(Box<HelperPlan>),
+    DestroySelf(Option<Param>, Option<Param>),
+    Bind(bool, Option<Param>, Option<Param>, [Option<Param>; 2]),
+    AngleDraw(Option<Param>, [Option<Param>; 2]),
     State(Param, Option<Param>, Option<Param>),
     SelfState(Param, Option<Param>, Option<Param>),
     Anim(Param, Option<Param>),
     Anim2(Param, Option<Param>),
     LifeAdd(Param, Option<Param>, Option<Param>),
     Ctrl(Param),
-    Var(&'static str, Param, Param, bool),
+    Var(&'static str, Param, Param, bool, bool),
     VarRange(&'static str, Option<Param>, Option<Param>, Param),
     Vector(bool, bool, [Option<Param>; 2]),
     Types([Option<char>; 3]),
@@ -647,6 +690,7 @@ const NO_STAND_GUARD: u16 = 512;
 const NO_CROUCH_GUARD: u16 = 1024;
 const NO_AIR_GUARD: u16 = 2048;
 const UNGUARDABLE: u16 = 4096;
+const INVISIBLE: u16 = 8192;
 fn movement_flag(s: &str) -> u16 {
     match s.trim().to_ascii_lowercase().as_str() {
         "nowalk" => NO_WALK,
@@ -662,6 +706,7 @@ fn movement_flag(s: &str) -> u16 {
         "nocrouchguard" => NO_CROUCH_GUARD,
         "noairguard" => NO_AIR_GUARD,
         "unguardable" => UNGUARDABLE,
+        "invisible" => INVISIBLE,
         _ => 0,
     }
 }
@@ -789,6 +834,7 @@ pub struct RuntimeProgram {
     character_name: Option<Arc<str>>,
     author_name: Option<Arc<str>>,
     local_width: f64,
+    modern_explods: bool,
     physics: PhysicsProfile,
     params: Params,
     states: BTreeMap<i32, State>,
@@ -813,6 +859,7 @@ impl RuntimeProgram {
             character_name: scripts.character_name.as_deref().map(Arc::from),
             author_name: scripts.author_name.as_deref().map(Arc::from),
             local_width: f64::from(scripts.local_width),
+            modern_explods: scripts.modern_explods,
             triggers,
             params: Params::default(),
             states: BTreeMap::new(),
@@ -932,8 +979,9 @@ impl RuntimeProgram {
                         "ctrlset" => {
                             Op::Ctrl(optional("value")?.ok_or_else(|| err("Missing ctrl value"))?)
                         }
-                        "varset" | "varadd" => {
-                            let add = ty == "varadd";
+                        "varset" | "varadd" | "parentvarset" | "parentvaradd" => {
+                            let add = ty.ends_with("add");
+                            let parent = ty.starts_with("parent");
                             let (bank, index) = if let Some(x) = optional("v")? {
                                 ("var", x)
                             } else if let Some(x) = optional("fv")? {
@@ -961,6 +1009,7 @@ impl RuntimeProgram {
                                     p.params.add(index)?,
                                     p.params.add(value)?,
                                     add,
+                                    parent,
                                 ));
                             };
                             Op::Var(
@@ -968,6 +1017,7 @@ impl RuntimeProgram {
                                 index,
                                 optional("value")?.ok_or_else(|| err("Missing variable value"))?,
                                 add,
+                                parent,
                             )
                         }
                         "varrangeset" => {
@@ -1013,6 +1063,46 @@ impl RuntimeProgram {
                         }
                         "stopsnd" => Op::StopSnd(
                             optional("channel")?.ok_or_else(|| err("Missing StopSnd channel"))?,
+                        ),
+                        "helper" => {
+                            let anchor = match get("postype")
+                                .unwrap_or("p1")
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "p1" => ExplodAnchor::Owner,
+                                "p2" => ExplodAnchor::Enemy,
+                                "none" => ExplodAnchor::World,
+                                _ => return Err(err("Helper edge postype unavailable")),
+                            };
+                            if get("helpertype")
+                                .is_some_and(|v| v.trim().eq_ignore_ascii_case("player"))
+                            {
+                                return Err(err("Player-type Helper unavailable"));
+                            }
+                            Op::Helper(Box::new(HelperPlan {
+                                id: optional("id")?,
+                                state: optional("stateno")?,
+                                facing: optional("facing")?,
+                                scale: [optional("size.xscale")?, optional("size.yscale")?],
+                                keyctrl: optional("keyctrl")?,
+                                pos: hit_pair(get("pos"), &mut p.params)?,
+                                anchor,
+                            }))
+                        }
+                        "destroyself" => {
+                            Op::DestroySelf(optional("recursive")?, optional("removeexplods")?)
+                        }
+                        "bindtoparent" | "bindtoroot" => Op::Bind(
+                            ty == "bindtoroot",
+                            optional("time")?,
+                            optional("facing")?,
+                            hit_pair(get("pos"), &mut p.params)?,
+                        ),
+                        "angledraw" => Op::AngleDraw(
+                            optional("value")?,
+                            hit_pair(get("scale"), &mut p.params)?,
                         ),
                         "explod" | "modifyexplod" => Op::Explod(
                             Box::new(ExplodPlan::parse(get, &mut p.params, ty == "modifyexplod")?),
@@ -1317,6 +1407,34 @@ impl RuntimeProgram {
                 }
             }
         }
+        // A short bounded reservation for state-defined visual helpers.
+        // Prefer -2/intro/idle spawns rather than decoding every special.
+        let mut helper_states = BTreeSet::new();
+        let mut pending: Vec<i32> = vec![-2, -1, 0, 190, 191, 192, 193, 194];
+        let max = priority.len().saturating_add(12);
+        let mut cursor = 0;
+        while cursor < pending.len() && cursor < 32 && priority.len() < max {
+            let state_id = pending[cursor];
+            cursor += 1;
+            let Some(state) = self.states.get(&state_id) else {
+                continue;
+            };
+            for &id in &state.controllers {
+                if let Op::Helper(plan) = &self.controllers[id].op
+                    && let Some(param) = plan.state
+                {
+                    for n in self.params.programs[param as usize].static_integer_choices() {
+                        if helper_states.insert(n) && pending.len() < 32 {
+                            pending.push(n);
+                            self.action_references(n, &mut priority, &mut seen);
+                        }
+                    }
+                }
+                if priority.len() >= max {
+                    break;
+                }
+            }
+        }
         for &id in self.states.keys().filter(|id| (0..1000).contains(*id)) {
             if !COMMON.contains(&id) {
                 self.action_references(id, &mut priority, &mut seen);
@@ -1372,6 +1490,8 @@ pub struct Actor {
     pub power_max: i32,
     pub palette: u16,
     pub sprpriority: i32,
+    pub draw_angle: f64,
+    pub draw_scale: [f64; 2],
     pub push: bool,
     pub screen_bound: bool,
     pub move_camera: [bool; 2],
@@ -1424,6 +1544,8 @@ impl Actor {
             power_max: constant(p, "data.power", 3000).max(0),
             palette: 1,
             sprpriority: 0,
+            draw_angle: 0.,
+            draw_scale: [1.; 2],
             push: true,
             screen_bound: true,
             move_camera: [true; 2],
@@ -1457,6 +1579,9 @@ impl Actor {
             self.physics = t;
         }
     }
+    pub fn visible(&self) -> bool {
+        self.movement_flags & INVISIBLE == 0
+    }
     pub fn render_elapsed(&self) -> u64 {
         self.display_elapsed
     }
@@ -1469,8 +1594,103 @@ impl Actor {
         self.display_elapsed = elapsed;
     }
 }
+#[derive(Debug, Clone, Copy)]
+struct Binding {
+    target: usize,
+    time: i32,
+    facing: i32,
+    pos: [f64; 2],
+}
+pub struct Helper {
+    pub actor: Actor,
+    pub root: usize,
+    pub parent: usize,
+    pub id: i32,
+    pub scale: [f64; 2],
+    keyctrl: bool,
+    binding: Option<Binding>,
+    dead: bool,
+    eval: Option<Evaluator>,
+    persistence: [Vec<Persistence>; 2],
+}
+struct Entities<'a> {
+    roots: &'a mut [Actor; 2],
+    helpers: &'a mut BTreeMap<usize, Helper>,
+    next: &'a mut usize,
+}
+impl Entities<'_> {
+    fn root(&self, i: usize) -> usize {
+        if i < 2 { i } else { self.helpers[&i].root }
+    }
+    fn get(&self, i: usize) -> Option<&Actor> {
+        if i < 2 {
+            self.roots.get(i)
+        } else {
+            self.helpers.get(&i).filter(|h| !h.dead).map(|h| &h.actor)
+        }
+    }
+    fn get_mut(&mut self, i: usize) -> Option<&mut Actor> {
+        if i < 2 {
+            self.roots.get_mut(i)
+        } else {
+            self.helpers
+                .get_mut(&i)
+                .filter(|h| !h.dead)
+                .map(|h| &mut h.actor)
+        }
+    }
+    fn dead(&self, i: usize) -> bool {
+        i >= 2 && self.helpers.get(&i).is_none_or(|h| h.dead)
+    }
+    fn helper_count(&self, root: usize, id: i32) -> i32 {
+        self.helpers
+            .values()
+            .filter(|h| !h.dead && h.root == root && (id == 0 || h.id == id))
+            .count() as i32
+    }
+    fn bind(&mut self, i: usize) {
+        let Some(b) = self.helpers.get(&i).and_then(|h| h.binding) else {
+            return;
+        };
+        if b.time == 0 {
+            return;
+        }
+        let Some(target) = self.get(b.target) else {
+            self.helpers.get_mut(&i).unwrap().binding = None;
+            return;
+        };
+        let (pos, f) = (target.position, target.facing);
+        let actor = &mut self[i];
+        actor.position = [
+            bounded(pos[0] + b.pos[0] * f64::from(f)),
+            bounded(pos[1] + b.pos[1]),
+        ];
+        if b.facing != 0 {
+            actor.face(if b.facing > 0 { f } else { -f });
+        }
+    }
+}
+impl std::ops::Index<usize> for Entities<'_> {
+    type Output = Actor;
+    fn index(&self, i: usize) -> &Actor {
+        if i < 2 {
+            &self.roots[i]
+        } else {
+            &self.helpers[&i].actor
+        }
+    }
+}
+impl std::ops::IndexMut<usize> for Entities<'_> {
+    fn index_mut(&mut self, i: usize) -> &mut Actor {
+        if i < 2 {
+            &mut self.roots[i]
+        } else {
+            &mut self.helpers.get_mut(&i).expect("live helper").actor
+        }
+    }
+}
 struct LiveContext<'a> {
-    actors: &'a mut [Actor; 2],
+    actors: Entities<'a>,
     programs: &'a [Arc<RuntimeProgram>; 2],
     commands: [Option<&'a CommandState>; 2],
     scales: [f64; 2],
@@ -1504,8 +1724,10 @@ impl Context for LiveContext<'_> {
             .actors
             .get(i)
             .ok_or_else(|| err("Entity unavailable"))?;
-        let b = &self.actors[1 - i];
-        let p = &self.programs[i];
+        let root = self.actors.root(i);
+        let enemy = 1 - root;
+        let b = &self.actors[enemy];
+        let p = &self.programs[root];
         let action = self.programs[a.anim_owner].actions.get(&a.anim);
         if name == "hitdefattr" && a.combat.enabled {
             let mut text = Vec::new();
@@ -1589,7 +1811,9 @@ impl Context for LiveContext<'_> {
                 "command" => {
                     if let Value::Text(k) = arg {
                         Ok(Value::Int(
-                            self.commands[i].is_some_and(|c| c.active(k)) as i32
+                            ((i < 2 || self.actors.helpers[&i].keyctrl)
+                                && self.commands[root].is_some_and(|c| c.active(k)))
+                                as i32,
                         ))
                     } else {
                         Err(err("Expected command name"))
@@ -1628,7 +1852,10 @@ impl Context for LiveContext<'_> {
                             as i32,
                     ))
                 }
-                "playeridexist" => Ok(Value::Int(matches!(arg.integer()?, 1 | 2) as i32)),
+                "playeridexist" => Ok(Value::Int(
+                    (arg.integer()? > 0 && self.actors.get((arg.integer()? - 1) as usize).is_some())
+                        as i32,
+                )),
                 "numexplod" => {
                     let id = arg.integer()?;
                     Ok(Value::Int(
@@ -1638,25 +1865,29 @@ impl Context for LiveContext<'_> {
                             .count() as i32,
                     ))
                 }
-                "numhelper" | "numprojid" | "numtarget" => Ok(Value::Int(0)),
+                "numhelper" => Ok(Value::Int(self.actors.helper_count(root, arg.integer()?))),
+                "ishelper" => Ok(Value::Int(
+                    (i >= 2 && self.actors.helpers[&i].id == arg.integer()?) as i32,
+                )),
+                "numprojid" | "numtarget" => Ok(Value::Int(0)),
                 _ => Err(err(format!("Unavailable live query: {name}"))),
             };
         }
         if !args.is_empty() {
             return Err(err(format!("Unavailable live query: {name}")));
         }
-        let dx =
-            (b.position[0] * self.scales[1 - i] / self.scales[i] - a.position[0]) * a.facing as f64;
-        let dy = b.position[1] * self.scales[1 - i] / self.scales[i] - a.position[1];
+        let dx = (b.position[0] * self.scales[enemy] / self.scales[root] - a.position[0])
+            * a.facing as f64;
+        let dy = b.position[1] * self.scales[enemy] / self.scales[root] - a.position[1];
         let body_gap = || {
             // The subject's front edge is the reference even if the
             // opponent has crossed behind it. Overlapping bodies can have a
             // negative distance. Legacy queries use authored size constants,
             // choosing the air row from StateType rather than position.
-            let ratio = self.scales[1 - i] / self.scales[i];
+            let ratio = self.scales[enemy] / self.scales[root];
             let front = p.physics.widths[usize::from(a.state_type == 'a')][1];
             let other_front = (a.position[0] - b.position[0] * ratio) * f64::from(b.facing) > 0.;
-            let other_width = self.programs[1 - i].physics.widths[usize::from(b.state_type == 'a')]
+            let other_width = self.programs[enemy].physics.widths[usize::from(b.state_type == 'a')]
                 [usize::from(other_front)];
             let edge =
                 other_width * ratio * f64::from(b.facing) * if other_front { 1. } else { -1. };
@@ -1696,7 +1927,7 @@ impl Context for LiveContext<'_> {
             "p2movetype" => Value::text(b.move_type.to_string()),
             "p2life" => Value::Int(b.life),
             "name" | "p1name" => Value::Name(p.character_name.clone()),
-            "p2name" => Value::Name(self.programs[1 - i].character_name.clone()),
+            "p2name" => Value::Name(self.programs[enemy].character_name.clone()),
             "p3name" | "p4name" => Value::Name(None),
             "authorname" => Value::Name(p.author_name.clone()),
             "teammode" => Value::text("single"),
@@ -1706,7 +1937,7 @@ impl Context for LiveContext<'_> {
             } else {
                 self.round_state
             }),
-            "teamside" => Value::Int(i as i32 + 1),
+            "teamside" => Value::Int(root as i32 + 1),
             "roundsexisted" => Value::Int(0),
             "palno" => Value::Int(i32::from(a.palette)),
             "roundno" | "numenemy" => Value::Int(1),
@@ -1724,7 +1955,9 @@ impl Context for LiveContext<'_> {
             }
             .into()),
             "inguarddist" if a.combat.enabled => {
-                Value::Int(guard_distance(self.actors, self.programs, self.scales, i) as i32)
+                Value::Int(
+                    guard_distance(self.actors.roots, self.programs, self.scales, root) as i32,
+                )
             }
             "hitcount" if a.combat.enabled => Value::Int(a.combat.count),
             "hitpausetime" => int(a.combat.pause.into()),
@@ -1741,21 +1974,68 @@ impl Context for LiveContext<'_> {
             "numexplod" => Value::Int(
                 self.explods
                     .iter()
-                    .filter(|effect| effect.owner == i)
+                    .filter(|effect| effect.entity == i)
                     .count() as i32,
             ),
-            "ailevel" | "ishelper" | "numhelper" | "numproj" | "numtarget" | "movereversed"
-            | "inguarddist" => Value::Int(0),
+            "ishelper" => Value::Int((i >= 2) as i32),
+            "numhelper" => Value::Int(self.actors.helper_count(root, 0)),
+            "rootdist x" | "rootdist y" | "parentdist x" | "parentdist y" => {
+                let target = if name.starts_with("root") {
+                    root
+                } else {
+                    self.actors
+                        .helpers
+                        .get(&i)
+                        .map(|h| h.parent)
+                        .ok_or_else(|| err("No parent"))?
+                };
+                let target = self
+                    .actors
+                    .get(target)
+                    .ok_or_else(|| err("Binding target unavailable"))?;
+                let axis = usize::from(name.ends_with('y'));
+                Value::Float(
+                    (target.position[axis] - a.position[axis])
+                        * if axis == 0 { f64::from(a.facing) } else { 1. },
+                )
+            }
+            "ailevel" | "numproj" | "numtarget" | "movereversed" | "inguarddist" => Value::Int(0),
             _ => return Err(err(format!("Unavailable live query: {name}"))),
         })
     }
     fn redirect(&mut self, entity: u32, selector: &str, index: Option<i32>) -> Result<u32> {
-        match (selector, index) {
-            ("enemy" | "enemynear" | "p2", None | Some(0)) if entity < 2 => Ok(1 - entity),
-            ("root", None) if entity < 2 => Ok(entity),
-            ("playerid", Some(i @ 1..=2)) => Ok(i as u32 - 1),
-            _ => Err(err(format!("Unavailable live redirection: {selector}"))),
+        let i = entity as usize;
+        if self.actors.get(i).is_none() {
+            return Err(err("Entity unavailable"));
         }
+        let root = self.actors.root(i);
+        let target = match (selector, index) {
+            ("enemy" | "enemynear" | "p2", None | Some(0)) => Some(1 - root),
+            ("root", None) => Some(root),
+            ("parent", None) => self.actors.helpers.get(&i).map(|h| h.parent),
+            ("playerid", Some(id)) if id > 0 => Some((id - 1) as usize),
+            ("helper", id) => self
+                .actors
+                .helpers
+                .iter()
+                .find(|(_, h)| {
+                    !h.dead && h.root == root && (id.unwrap_or(0) <= 0 || h.id == id.unwrap_or(0))
+                })
+                .map(|(&id, _)| id),
+            _ => None,
+        };
+        target
+            .filter(|&id| self.actors.get(id).is_some())
+            .map(|id| id as u32)
+            .ok_or_else(|| err(format!("Unavailable live redirection: {selector}")))
+    }
+    fn missing_redirect_value(&self, selector: &str, error: &EvalError) -> Option<Value> {
+        // MUGEN Trigger_RedirectFailed pushes bottom with zero payload;
+        // numeric operators use that payload. This is not a fake Helper,
+        // and the failed redirect body (including any writes) is not run.
+        // Scope this correction to actual missing Helper reads.
+        (selector == "helper" && error.0 == "Unavailable live redirection: helper")
+            .then_some(Value::Int(0))
     }
     fn set_var(&mut self, entity: u32, name: &str, index: i32, value: Value) -> Result<Value> {
         self.actors
@@ -1791,7 +2071,7 @@ fn request_state(
     ctrl: Option<i32>,
     anim: Option<i32>,
 ) -> Result<()> {
-    request_state_owned(p, c, i, i, id, ctrl, anim)
+    request_state_owned(p, c, i, c.actors.root(i), id, ctrl, anim)
 }
 fn request_state_owned(
     p: &RuntimeProgram,
@@ -1802,6 +2082,7 @@ fn request_state_owned(
     ctrl: Option<i32>,
     anim: Option<i32>,
 ) -> Result<()> {
+    let root = c.actors.root(i);
     let entry = p
         .states
         .get(&id)
@@ -1811,7 +2092,7 @@ fn request_state_owned(
         .as_ref()
         .map_err(|e| err(e.clone()))?;
     if let Some(anim) = anim.filter(|x| *x != -1) {
-        animation_offset(&c.programs[i], anim, 1)?;
+        animation_offset(&c.programs[root], anim, 1)?;
     }
     let a = &mut c.actors[i];
     // A legacy root can deliberately omit StateDef anim and use ChangeAnim
@@ -1822,7 +2103,7 @@ fn request_state_owned(
         a.ctrl = v != 0;
     }
     if let Some(v) = anim.filter(|v| *v != -1) {
-        a.animation(v, 0, i);
+        a.animation(v, 0, root);
     }
     a.previous = a.state;
     a.state = id;
@@ -1843,6 +2124,7 @@ fn initialize_state(
         return Ok(());
     }
     c.actors[i].pending_entry = false;
+    let root = c.actors.root(i);
     let entry = p
         .states
         .get(&id)
@@ -1892,8 +2174,8 @@ fn initialize_state(
         .transpose()?
         .unwrap_or(false)
     {
-        let delta =
-            c.actors[1 - i].position[0] * c.scales[1 - i] - c.actors[i].position[0] * c.scales[i];
+        let delta = c.actors[1 - root].position[0] * c.scales[1 - root]
+            - c.actors[i].position[0] * c.scales[root];
         if delta != 0. {
             c.actors[i].face(if delta > 0. { 1 } else { -1 });
         }
@@ -1906,8 +2188,8 @@ fn initialize_state(
     if let Some(v) = val(p, e, c, entry.anim)? {
         let id = v.integer()?;
         if id != -1 {
-            animation_offset(&c.programs[i], id, 1)?;
-            c.actors[i].animation(id, 0, i);
+            animation_offset(&c.programs[root], id, 1)?;
+            c.actors[i].animation(id, 0, root);
         }
     }
     if let Some(v) = val(p, e, c, entry.ctrl)? {
@@ -2041,8 +2323,10 @@ fn execute(
     c: &mut LiveContext<'_>,
     i: usize,
 ) -> Result<bool> {
+    let root = c.actors.root(i);
     let state_owner = c.actors[i].state_owner;
     let combat_enabled = c.actors[i].combat.enabled;
+    let initializing = c.initializing;
     let mut val = |id| p.params.eval(id, e, c, i as u32);
     match op {
         Op::State(id, ctrl, anim) | Op::SelfState(id, ctrl, anim) => {
@@ -2058,7 +2342,7 @@ fn execute(
                 .map(|v| v.integer())
                 .transpose()?;
             let dest_owner = if matches!(op, Op::SelfState(..)) {
-                i
+                root
             } else {
                 state_owner
             };
@@ -2077,7 +2361,7 @@ fn execute(
             let anim_owner = if matches!(op, Op::Anim2(..)) {
                 state_owner
             } else {
-                i
+                root
             };
             let elapsed = animation_offset(&c.programs[anim_owner], id, elem)?;
             c.actors[i].animation(id, elapsed, anim_owner);
@@ -2086,18 +2370,28 @@ fn execute(
             let v = val(*id)?.truth()?;
             c.actors[i].ctrl = v;
         }
-        Op::Var(bank, index, value, add) => {
+        Op::Var(bank, index, value, add, parent) => {
             let index = val(*index)?.integer()?;
             let mut v = val(*value)?;
+            let target = if *parent {
+                c.actors
+                    .helpers
+                    .get(&i)
+                    .map(|h| h.parent)
+                    .filter(|&n| c.actors.get(n).is_some())
+                    .ok_or_else(|| err("ParentVarSet without live parent"))?
+            } else {
+                i
+            };
             if *add {
-                let old = c.actors[i].vars.read(bank, index)?;
+                let old = c.actors[target].vars.read(bank, index)?;
                 v = if matches!(*bank, "var" | "sysvar") {
                     Value::Int(old.integer()?.wrapping_add(v.integer()?))
                 } else {
                     Value::Float(old.number()? + v.number()?)
                 };
             }
-            c.actors[i].vars.write(bank, index, v)?;
+            c.actors[target].vars.write(bank, index, v)?;
         }
         Op::VarRange(bank, first, last, value) => {
             let first = first
@@ -2169,6 +2463,9 @@ fn execute(
             }
         }
         Op::PlaySnd(plan) => {
+            if i >= 2 {
+                return Ok(false);
+            }
             let reference = plan.reference.evaluate(&mut val)?;
             let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
                 Ok(id
@@ -2196,14 +2493,14 @@ fn execute(
                     * if reference.common {
                         1.
                     } else {
-                        character_volume(&c.programs[i])
+                        character_volume(&c.programs[root])
                     })
                 .clamp(0., 100.) as u8;
-                let offset = pan * f64::from(actor.facing) * c.scales[i];
+                let offset = pan * f64::from(actor.facing) * c.scales[root];
                 let x = if plan.absolute {
                     offset
                 } else {
-                    actor.position[0] * c.scales[i] - c.audio_view.0 + offset
+                    actor.position[0] * c.scales[root] - c.audio_view.0 + offset
                 };
                 cue.pan = (100. * x / c.audio_view.1).clamp(-100., 100.) as i8;
                 cue.frequency = freq as f32;
@@ -2213,6 +2510,9 @@ fn execute(
             }
         }
         Op::StopSnd(channel) => {
+            if i >= 2 {
+                return Ok(false);
+            }
             let ch = val(*channel)?.integer()?;
             if !c.initializing {
                 if ch == -1 {
@@ -2493,7 +2793,7 @@ fn execute(
                 .transpose()?
                 .unwrap_or(false);
             if !absolute {
-                delta *= 100. / f64::from(constant(&c.programs[i], "data.defence", 100).max(1));
+                delta *= 100. / f64::from(constant(&c.programs[root], "data.defence", 100).max(1));
             }
             if delta < 0. && delta > -1. {
                 delta = -1.;
@@ -2552,6 +2852,174 @@ fn execute(
         }
         Op::Assert(flags) => c.actors[i].movement_flags |= *flags,
         Op::Types(types) => c.actors[i].types(*types),
+        Op::Helper(plan) => {
+            if initializing {
+                return Ok(false);
+            }
+            let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
+                id.map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()
+                    .map(|v| v.unwrap_or(default))
+            };
+            let id = (num(plan.id, 0.)? as i32).max(0);
+            let state = num(plan.state, 0.)? as i32;
+            let pos = [num(plan.pos[0], 0.)?, num(plan.pos[1], 0.)?];
+            let facing = if num(plan.facing, 1.)? < 0. { -1 } else { 1 };
+            let scale = [
+                num(plan.scale[0], p.physics.sprite_scale.0)?,
+                num(plan.scale[1], p.physics.sprite_scale.1)?,
+            ]
+            .map(|v| v.clamp(-32., 32.));
+            let keyctrl = num(plan.keyctrl, 0.)? != 0.;
+            if c.actors.helpers.len() >= HELPER_LIMIT
+                || c.actors.helper_count(root, 0) as usize >= HELPER_OWNER_LIMIT
+            {
+                return Ok(false);
+            }
+            if !c.programs[root].states.contains_key(&state) || state < 0 {
+                return Err(err("Unknown Helper StateDef"));
+            }
+            let (origin, dir) = match plan.anchor {
+                ExplodAnchor::Owner => (c.actors[i].position, c.actors[i].facing),
+                ExplodAnchor::Enemy => (
+                    c.actors[1 - root]
+                        .position
+                        .map(|v| v * c.scales[1 - root] / c.scales[root]),
+                    c.actors[1 - root].facing,
+                ),
+                ExplodAnchor::World => ([0.; 2], 1),
+            };
+            let entity = *c.actors.next;
+            if entity >= i32::MAX as usize - 1 {
+                return Ok(false);
+            }
+            *c.actors.next += 1;
+            let mut actor = Actor::new(
+                &c.programs[root],
+                [
+                    bounded(origin[0] + pos[0] * f64::from(dir)),
+                    bounded(origin[1] + pos[1]),
+                ],
+                facing * dir,
+                0,
+                root,
+            );
+            actor.palette = c.actors[i].palette;
+            actor.state = state;
+            actor.pending_entry = true;
+            actor.ctrl = false;
+            actor.push = false;
+            actor.screen_bound = false;
+            actor.move_camera = [false; 2];
+            let mut persistence = [Vec::new(), Vec::new()];
+            persistence[root] = vec![Persistence::default(); c.programs[root].controllers.len()];
+            c.actors.helpers.insert(
+                entity,
+                Helper {
+                    actor,
+                    root,
+                    parent: i,
+                    id,
+                    scale,
+                    keyctrl,
+                    binding: None,
+                    dead: false,
+                    eval: Some(Evaluator::new(0xCE1000 + entity as u64)),
+                    persistence,
+                },
+            );
+        }
+        Op::DestroySelf(recursive, remove) => {
+            if i < 2 {
+                return Ok(false);
+            }
+            let recursive = recursive
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.truth())
+                .transpose()?
+                .unwrap_or(false);
+            let remove = remove
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.truth())
+                .transpose()?
+                .unwrap_or(false);
+            let mut victims = vec![i];
+            if recursive {
+                for (&entity, h) in c.actors.helpers.iter() {
+                    if victims.contains(&h.parent) {
+                        victims.push(entity);
+                    }
+                }
+            }
+            for entity in victims {
+                c.actors.helpers.get_mut(&entity).unwrap().dead = true;
+                if remove {
+                    c.explods.retain(|effect| effect.entity != entity);
+                }
+            }
+            return Ok(false);
+        }
+        Op::Bind(to_root, time, facing, pos) => {
+            if i < 2 {
+                return Ok(false);
+            }
+            let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
+                id.map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()
+                    .map(|v| v.unwrap_or(default))
+            };
+            let time = (num(*time, 1.)? as i32).max(-1);
+            let facing = num(*facing, 0.)? as i32;
+            let pos = [num(pos[0], 0.)?, num(pos[1], 0.)?];
+            let target = if *to_root {
+                root
+            } else {
+                c.actors.helpers[&i].parent
+            };
+            if c.actors.get(target).is_some() {
+                c.actors.helpers.get_mut(&i).unwrap().binding = Some(Binding {
+                    target,
+                    time,
+                    facing,
+                    pos,
+                });
+                c.actors.bind(i);
+            }
+        }
+        Op::AngleDraw(angle, scale) => {
+            let angle = angle
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.number())
+                .transpose()?;
+            let size = [
+                scale[0]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+                scale[1]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+            ];
+            let a = &mut c.actors[i];
+            if let Some(v) = angle {
+                a.draw_angle = v.rem_euclid(360.);
+            }
+            for (axis, v) in size.into_iter().enumerate() {
+                if let Some(v) = v {
+                    a.draw_scale[axis] = v.clamp(-32., 32.);
+                }
+            }
+        }
         Op::Explod(plan, modify) => execute_explod(plan, *modify, p, e, c, i)?,
         Op::RemoveExplod(id) => {
             let id = id
@@ -2617,7 +3085,12 @@ impl StateScheduler<'_> {
     fn warn(&mut self, key: usize, message: String) {
         self.stats.errors = self.stats.errors.saturating_add(1);
         if self.diagnostics.len() < 32 && self.logged.insert((self.i, key)) {
-            self.diagnostics.push(format!("P{} {message}", self.i + 1));
+            let label = if self.i < 2 {
+                format!("P{}", self.i + 1)
+            } else {
+                format!("Helper entity {}", self.i + 1)
+            };
+            self.diagnostics.push(format!("{label} {message}"));
         }
     }
     fn run_pass(
@@ -2628,7 +3101,7 @@ impl StateScheduler<'_> {
         n: i32,
         owner: usize,
     ) -> bool {
-        if self.exhausted {
+        if self.exhausted || c.actors.dead(self.i) {
             return false;
         }
         let Some(state) = p.states.get(&n) else {
@@ -2689,6 +3162,9 @@ impl StateScheduler<'_> {
                     pers.fired = true;
                     pers.remaining = plan.persistent.saturating_sub(1);
                     self.stats.fired = self.stats.fired.saturating_add(1);
+                    if c.actors.dead(self.i) {
+                        return false;
+                    }
                     if changed {
                         self.stats.transitions = self.stats.transitions.saturating_add(1);
                         self.transitions += 1;
@@ -2730,7 +3206,7 @@ impl StateScheduler<'_> {
         false
     }
     fn run_current(&mut self, _p: &RuntimeProgram, e: &mut Evaluator, c: &mut LiveContext<'_>) {
-        while !self.exhausted && !e.tick_exhausted() {
+        while !self.exhausted && !e.tick_exhausted() && !c.actors.dead(self.i) {
             if self.transitions >= MAX_TRANSITIONS {
                 self.stats.state_loop_limits += 1;
                 self.exhausted = true;
@@ -2773,6 +3249,9 @@ pub struct LiveMatch {
     audio_view: (f64, f64),
     sound_events: Vec<SoundEvent>,
     explods: Vec<Explod>,
+    helpers: BTreeMap<usize, Helper>,
+    next_helper: usize,
+    pub helper_stats: Stats,
     eval: [Evaluator; 2],
     persistence: [[Vec<Persistence>; 2]; 2],
     round: RoundClock,
@@ -2875,6 +3354,9 @@ impl LiveMatch {
             audio_view: (0., 160.),
             sound_events: Vec::new(),
             explods: Vec::new(),
+            helpers: BTreeMap::new(),
+            next_helper: 2,
+            helper_stats: Stats::default(),
             eval: [Evaluator::new(0xCE01), Evaluator::new(0xCE02)],
             persistence,
             round: RoundClock::new(timing),
@@ -2886,7 +3368,11 @@ impl LiveMatch {
             let spawn = m.actors[i].position;
             let facing = m.actors[i].facing;
             let mut ctx = LiveContext {
-                actors: &mut m.actors,
+                actors: Entities {
+                    roots: &mut m.actors,
+                    helpers: &mut m.helpers,
+                    next: &mut m.next_helper,
+                },
                 programs: &m.programs,
                 commands: [None, None],
                 scales,
@@ -3004,7 +3490,11 @@ impl LiveMatch {
             for i in 0..2 {
                 let p = Arc::clone(&self.programs[i]);
                 let mut ctx = LiveContext {
-                    actors: &mut self.actors,
+                    actors: Entities {
+                        roots: &mut self.actors,
+                        helpers: &mut self.helpers,
+                        next: &mut self.next_helper,
+                    },
                     programs: &self.programs,
                     commands: [None, None],
                     scales: self.scales,
@@ -3302,11 +3792,15 @@ impl LiveMatch {
             let j = 1 - i;
             if !guarding {
                 self.explods
-                    .retain(|effect| effect.owner != j || !effect.remove_on_hit);
+                    .retain(|effect| effect.entity != j || !effect.remove_on_hit);
             }
             let k = usize::from(air);
             let mut ctx = LiveContext {
-                actors: &mut self.actors,
+                actors: Entities {
+                    roots: &mut self.actors,
+                    helpers: &mut self.helpers,
+                    next: &mut self.next_helper,
+                },
                 programs: &self.programs,
                 commands,
                 scales: self.scales,
@@ -3421,6 +3915,115 @@ impl LiveMatch {
             }
         }
     }
+    pub fn helper_world_position(&self, h: &Helper) -> (f32, f32) {
+        let k = self.scales[h.root];
+        (
+            (h.actor.position[0] * k) as f32,
+            (h.actor.position[1] * k) as f32,
+        )
+    }
+    pub fn helpers(&self) -> impl Iterator<Item = &Helper> {
+        self.helpers.values().filter(|h| !h.dead)
+    }
+    fn advance_helpers(&mut self, commands: [Option<&CommandState>; 2]) {
+        let mut next = 2;
+        // Creation-order traversal permits nested helpers in the same tick.
+        // Dead entries stay allocated until this pass ends, bounding even
+        // recursive spawn/destroy chains and preserving stable entity IDs.
+        while let Some((&i, _)) = self.helpers.range(next..).next() {
+            next = i + 1;
+            let h = self.helpers.get_mut(&i).unwrap();
+            if h.dead {
+                continue;
+            }
+            let root = h.root;
+            let keyctrl = h.keyctrl;
+            let mut evaluator = h.eval.take().unwrap();
+            let mut persistence = std::mem::take(&mut h.persistence);
+            let mut ctx = LiveContext {
+                actors: Entities {
+                    roots: &mut self.actors,
+                    helpers: &mut self.helpers,
+                    next: &mut self.next_helper,
+                },
+                programs: &self.programs,
+                commands,
+                scales: self.scales,
+                audio_view: self.audio_view,
+                sound_events: &mut self.sound_events,
+                explods: &mut self.explods,
+                tick: self.tick,
+                initializing: false,
+                round_state: self.round.phase.state(),
+            };
+            let p = Arc::clone(&self.programs[root]);
+            let a = &mut ctx.actors[i];
+            a.movement_flags = 0;
+            a.pos_freeze = false;
+            a.draw_angle = 0.;
+            a.draw_scale = [1.; 2];
+            ctx.actors.bind(i);
+            evaluator.begin_tick(HELPER_WORK);
+            let mut sched = StateScheduler {
+                i,
+                visits: 0,
+                transitions: 0,
+                exhausted: false,
+                stats: &mut self.helper_stats,
+                persistence: &mut persistence,
+                diagnostics: &mut self.diagnostics,
+                logged: &mut self.logged,
+            };
+            if keyctrl {
+                sched.run_pass(&p, &mut evaluator, &mut ctx, -1, root);
+            }
+            sched.run_current(&p, &mut evaluator, &mut ctx);
+            if !ctx.actors.dead(i) {
+                let a = &mut ctx.actors[i];
+                if !a.pos_freeze {
+                    a.position[0] = bounded(a.position[0] + a.velocity[0] * f64::from(a.facing));
+                    a.position[1] = bounded(a.position[1] + a.velocity[1]);
+                }
+                if a.physics == 'a' {
+                    a.velocity[1] = bounded(a.velocity[1] + p.physics.gravity);
+                }
+                if matches!(a.physics, 's' | 'c') {
+                    let j = usize::from(a.physics == 'c');
+                    a.velocity[0] = bounded(a.velocity[0] * p.physics.friction[j]);
+                    if a.velocity[0].abs() < p.physics.threshold[j] {
+                        a.velocity[0] = 0.;
+                    }
+                }
+                if !a.pending_entry {
+                    a.time = a.time.saturating_add(1);
+                }
+                a.display_elapsed = a.anim_elapsed;
+                a.anim_elapsed = a.anim_elapsed.saturating_add(1);
+                ctx.actors.bind(i);
+                if let Some(b) = ctx.actors.helpers.get_mut(&i).unwrap().binding.as_mut() {
+                    if b.time > 0 {
+                        b.time -= 1;
+                    }
+                }
+            }
+            evaluator.end_tick();
+            let h = ctx.actors.helpers.get_mut(&i).unwrap();
+            h.eval = Some(evaluator);
+            h.persistence = persistence;
+        }
+        // Detach effects before removing their original entity. An explicit
+        // RemoveExplods flag is handled at DestroySelf rather than here.
+        for effect in &mut self.explods {
+            if effect
+                .target()
+                .is_some_and(|i| i >= 2 && self.helpers.get(&i).is_none_or(|h| h.dead))
+            {
+                effect.anchor = ExplodAnchor::World;
+                effect.bindtime = 0;
+            }
+        }
+        self.helpers.retain(|_, h| !h.dead);
+    }
     pub fn explods(&self) -> &[Explod] {
         &self.explods
     }
@@ -3447,11 +4050,17 @@ impl LiveMatch {
             a.move_camera = [true; 2];
             a.turned = false;
             a.pos_freeze = false;
+            a.draw_angle = 0.;
+            a.draw_scale = [1.; 2];
         }
         for i in 0..2 {
             let p = Arc::clone(&self.programs[i]);
             let mut ctx = LiveContext {
-                actors: &mut self.actors,
+                actors: Entities {
+                    roots: &mut self.actors,
+                    helpers: &mut self.helpers,
+                    next: &mut self.next_helper,
+                },
                 programs: &self.programs,
                 commands,
                 scales: self.scales,
@@ -3484,7 +4093,7 @@ impl LiveMatch {
                     &p,
                     &ctx.actors[i],
                     commands[i],
-                    guard_distance(ctx.actors, ctx.programs, ctx.scales, i),
+                    guard_distance(ctx.actors.roots, ctx.programs, ctx.scales, i),
                 )
             {
                 match request_state(&p, &mut ctx, i, id, None, None) {
@@ -3688,13 +4297,23 @@ impl LiveMatch {
             }
         }
         self.resolve_hits(commands, paused);
-        let positions = world_positions(&self.actors, self.scales);
+        self.advance_helpers(commands);
         for effect in &mut self.explods {
             if effect.bindtime != 0
                 && effect.target().is_some()
-                && (!paused[effect.owner] || effect.ignore_pause)
+                && (effect.entity >= 2 || !paused[effect.owner] || effect.ignore_pause)
             {
-                effect.relocate(positions);
+                let target = effect.target().unwrap();
+                let origin = if target < 2 {
+                    self.actors[target]
+                        .position
+                        .map(|v| v * self.scales[target])
+                } else if let Some(h) = self.helpers.get(&target) {
+                    h.actor.position.map(|v| v * self.scales[h.root])
+                } else {
+                    continue;
+                };
+                effect.relocate(origin);
                 if effect.bindtime > 0 {
                     effect.bindtime -= 1;
                 }

@@ -297,3 +297,35 @@ new movement values, alter the character files, or add generic attack friction.
 ### 0.4.25: character-local visual effect entities
 
 Separate per-owner Explod collection with explicit lifetime and bind clocks, queried by owner and optional ID. Finite AIR cycles end the default -2 lifetime; held frames persist; -1 lives until removed. The current match supports P1/P2 and unbound world positions, selected character palettes, and basic transparency. The pool is capped at 64 per root and 128 total, with no reliance on fully decoding the archive. Effects remain visual only (no hitboxes). This is an independent implementation of the documented controller interface, not complete compatibility; common fightfx, screen/edge anchors, 3D angle, random offsets, dynamic palette effects, and global Pause/SuperPause interaction are not implemented.
+
+### 0.4.26: normal visual Helper entities and legacy Explod semantics
+
+Reference audit: MUGEN Unleashed `helper.c` Helper_Create/Helpers_Count/Helper_Find,
+`playerstate.c` special-state gating, `trigger.c` Trigger_RedirectFailed,
+`expr.c` numeric comparisons, `explod.c` creation, acceleration and ownership,
+and `sctrl.c` default controller parameters. Ikemen GO `bytecode.go` Helper
+redirection, numeric Undefined conversions and eq/ne, legacy Explod creation and
+ModifyExplod, and `char.go` actionRun and effect update. Original Rust code
+implements these selected behaviors; no reference-engine code is distributed.
+
+The failed Helper read previously rejected the whole controller. Both consulted
+references produce an absent/undefined numeric payload of zero for ordinary
+comparisons. The current live context uses a numeric approximation for missing
+Helper reads only; assignments to absent entities are still rejected, and a
+complete undefined type (including special interval semantics) remains pending.
+Local Infernox regression: Helpers 9500 and 9501 persist, nested Helper 9498
+executes action 8034, and root Explod 8012 appears without changing scripts or
+forcing a character-specific animation. The old missing-helper idle recovery
+counter is retained for diagnostics but normal authored reads no longer need it.
+
+Normal Helpers use shared script/AIR data, separate variables and state
+persistence, an independent bounded evaluator, creation-order traversal,
+parent/root binding, owner-specific effect counts, and the existing sprite
+stream. Their hitboxes, attacks, player-type semantics, sound channels, custom
+state transfer, target binding, exact pause behavior and advanced palette
+ownership are not implemented. The helper cap is 32 per root, 64 total, and
+dead entities are purged after each traversal; bound effects detach when their
+target disappears. Per-root rendering and stage/camera physics are not changed.
+Root and helper AngleDraw supports a simple 2D transform, not AngleSet or
+complete angle/transparency/palette semantics. Common hit sparks, projectiles,
+BGPalFX, PalFX, AfterImage and screen-space/edge effects remain separate work.
