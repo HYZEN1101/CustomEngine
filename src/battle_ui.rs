@@ -818,6 +818,15 @@ impl<'a> Workbench<'a> {
                             f64::from(s.camera.x),
                             f64::from(a.stage.localcoord().0 * 0.5 / s.camera.zoom.max(0.001)),
                         );
+                        if !s.manual_camera {
+                            let half = a.stage.localcoord().0 * 0.5;
+                            let zoom = s.camera.zoom.max(0.001);
+                            let (left, right) = a.layout.screen_margins;
+                            live.set_gameplay_edges((
+                                f64::from(s.camera.x - (half - left) / zoom),
+                                f64::from(s.camera.x + (half - right) / zoom),
+                            ));
+                        }
                         live.advance(frames);
                         for event in live.drain_sound_events() {
                             if let Some(audio) = &mut self.audio {
@@ -1078,6 +1087,12 @@ impl<'a> Workbench<'a> {
                         pose.scale.1 *= actor.draw_scale[1].abs() as f32;
                         pose.frame.flip_x ^= actor.draw_scale[0] < 0.;
                         pose.frame.flip_y ^= actor.draw_scale[1] < 0.;
+                        if actor.draw_scale[0] < 0. {
+                            pose.frame.x = pose.frame.x.saturating_neg();
+                        }
+                        if actor.draw_scale[1] < 0. {
+                            pose.frame.y = pose.frame.y.saturating_neg();
+                        }
                         pose.angle = actor.draw_angle as f32;
                         return Some((actor.sprpriority, pose));
                     }
@@ -1123,6 +1138,12 @@ impl<'a> Workbench<'a> {
                     pose.scale = (factor * size[0].abs() as f32, factor * size[1].abs() as f32);
                     pose.frame.flip_x ^= size[0] < 0.;
                     pose.frame.flip_y ^= size[1] < 0.;
+                    if size[0] < 0. {
+                        pose.frame.x = pose.frame.x.saturating_neg();
+                    }
+                    if size[1] < 0. {
+                        pose.frame.y = pose.frame.y.saturating_neg();
+                    }
                     pose.angle = actor.draw_angle as f32;
                     ordered.push((actor.sprpriority, pose));
                 }
@@ -1156,17 +1177,28 @@ impl<'a> Workbench<'a> {
                     );
                     pose.frame.flip_x ^= effect.scale[0] < 0.;
                     pose.frame.flip_y ^= (effect.vfacing < 0) ^ (effect.scale[1] < 0.);
+                    if effect.scale[0] < 0. {
+                        pose.frame.x = pose.frame.x.saturating_neg();
+                    }
+                    if (effect.vfacing < 0) ^ (effect.scale[1] < 0.) {
+                        pose.frame.y = pose.frame.y.saturating_neg();
+                    }
                     if let Some(blend) = effect.blend {
                         pose.frame.stage_blend = Some(blend);
                     }
                     pose.ontop = effect.ontop;
-                    pose.angle = effect.angle as f32;
+                    pose.angle = effect.angle as f32 * f32::from(effect.vfacing);
                     ordered.push((effect.priority, pose));
                 }
             }
         }
-        ordered.sort_by_key(|(priority, _)| *priority);
-        let actors: Vec<_> = ordered.into_iter().map(|(_, pose)| pose).collect();
+        // Legacy normal sprite queues insert before an existing equal priority.
+        // Ontop Explods bypass that queue and retain their direct traversal order.
+        let mut ordered: Vec<_> = ordered.into_iter().enumerate().collect();
+        ordered.sort_by_key(|(submitted, (priority, pose))| {
+            sprite_order(*priority, pose.ontop, *submitted)
+        });
+        let actors: Vec<_> = ordered.into_iter().map(|(_, (_, pose))| pose).collect();
         if self.backend.is_empty() {
             // SAFETY: Canvas owns a live renderer on this thread. SDL owns
             // the name pointer; copy immediately.
@@ -1498,9 +1530,34 @@ fn label(canvas: &mut WindowCanvas, x: f32, y: f32, s: &str, max: usize) -> Resu
         .map_err(|e| e.to_string())
 }
 
+// Draw back to front. This key is shared by the CPU and native render plans.
+fn sprite_order(priority: i32, ontop: bool, submitted: usize) -> (bool, i32, usize) {
+    if ontop {
+        (true, 0, submitted)
+    } else {
+        (false, priority, usize::MAX - submitted)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn equal_priority_kick_effect_draws_before_fighter_and_high_priority_after() {
+        // Akuma's state 240 uses body=1, action 231=1 and action 232=10.
+        let mut submitted = [
+            (1, false, 0, "fighter"),
+            (10, false, 1, "front effect"),
+            (1, false, 2, "rear effect"),
+            (-100, true, 3, "ontop"),
+        ];
+        submitted.sort_by_key(|&(priority, ontop, index, _)| sprite_order(priority, ontop, index));
+        assert_eq!(
+            submitted.map(|(_, _, _, label)| label),
+            ["rear effect", "fighter", "front effect", "ontop"]
+        );
+    }
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {

@@ -162,6 +162,7 @@ struct SoundPlan {
 #[derive(Debug)]
 struct HitPlan {
     sounds: [Option<SoundRefPlan>; 2],
+    draw_priority: [Option<Param>; 2],
     attr: Attr,
     id: Option<Param>,
     chain_id: Option<Param>,
@@ -201,6 +202,8 @@ struct HitPlan {
     yaccel: Option<Param>,
     custom: [Option<Param>; 2],
     p2_get_p1_state: Option<Param>,
+    p1_facing: Option<Param>,
+    p2_facing: Option<Param>,
 }
 // Legacy CNS HitDef reaction keywords use their initial letter, not an
 // exact spelling. E.g. "med", "medium" and "M" mean the same reaction.
@@ -640,6 +643,12 @@ enum Op {
     DestroySelf(Option<Param>, Option<Param>),
     Bind(bool, Option<Param>, Option<Param>, [Option<Param>; 2]),
     AngleDraw(Option<Param>, [Option<Param>; 2]),
+    TargetBind(Option<Param>, Option<Param>, [Option<Param>; 2]),
+    TargetState(Param, Option<Param>),
+    TargetLifeAdd(Param, Option<Param>, Option<Param>, Option<Param>),
+    TargetFacing(Param, Option<Param>),
+    TargetVelocity(bool, Option<Param>, [Option<Param>; 2]),
+    TargetDrop(Option<Param>),
     State(Param, Option<Param>, Option<Param>),
     SelfState(Param, Option<Param>, Option<Param>),
     Anim(Param, Option<Param>),
@@ -665,6 +674,7 @@ enum Op {
     HitFallVel,
     HitFallDamage,
     PosFreeze(Option<Param>),
+    Width([Option<Param>; 2], [Option<Param>; 2]),
     PowerAdd(Param),
     MoveHitReset,
     AttackDist(Param),
@@ -1100,6 +1110,31 @@ impl RuntimeProgram {
                             optional("facing")?,
                             hit_pair(get("pos"), &mut p.params)?,
                         ),
+                        "targetbind" => Op::TargetBind(
+                            optional("time")?,
+                            optional("id")?,
+                            hit_pair(get("pos"), &mut p.params)?,
+                        ),
+                        "targetstate" => Op::TargetState(
+                            optional("value")?.ok_or_else(|| err("Missing TargetState value"))?,
+                            optional("id")?,
+                        ),
+                        "targetlifeadd" => Op::TargetLifeAdd(
+                            optional("value")?.ok_or_else(|| err("Missing TargetLifeAdd value"))?,
+                            optional("id")?,
+                            optional("kill")?,
+                            optional("absolute")?,
+                        ),
+                        "targetfacing" => Op::TargetFacing(
+                            optional("value")?.ok_or_else(|| err("Missing TargetFacing value"))?,
+                            optional("id")?,
+                        ),
+                        "targetvelset" | "targetveladd" => Op::TargetVelocity(
+                            ty == "targetveladd",
+                            optional("id")?,
+                            [optional("x")?, optional("y")?],
+                        ),
+                        "targetdrop" => Op::TargetDrop(optional("excludeid")?),
                         "angledraw" => Op::AngleDraw(
                             optional("value")?,
                             hit_pair(get("scale"), &mut p.params)?,
@@ -1117,9 +1152,10 @@ impl RuntimeProgram {
                             optional("value")?.ok_or_else(|| err("Missing SprPriority value"))?,
                         ),
                         "hitdef" => {
-                            let attr =
-                                Attr::parse(get("attr").ok_or_else(|| err("Missing HitDef attr"))?)
-                                    .ok_or_else(|| err("Invalid HitDef attr"))?;
+                            let attr = Attr::parse_hitdef(
+                                get("attr").ok_or_else(|| err("Missing HitDef attr"))?,
+                            )
+                            .ok_or_else(|| err("Invalid HitDef attr"))?;
                             let flags = HitFlags::parse(get("hitflag").unwrap_or("MAF"))
                                 .ok_or_else(|| err("Invalid HitDef hitflag"))?;
                             let [damage, guard_damage] = hit_pair(get("damage"), &mut p.params)?;
@@ -1162,6 +1198,14 @@ impl RuntimeProgram {
                             let ty = hit_type(get("ground.type").unwrap_or("high"))?;
                             Op::HitDef(Box::new(HitPlan {
                                 sounds,
+                                draw_priority: [
+                                    if get("p1sprpriority").is_some() {
+                                        optional("p1sprpriority")?
+                                    } else {
+                                        optional("sprpriority")?
+                                    },
+                                    optional("p2sprpriority")?,
+                                ],
                                 attr,
                                 id: optional("id")?,
                                 chain_id: optional("chainid")?,
@@ -1228,6 +1272,8 @@ impl RuntimeProgram {
                                 yaccel: optional("yaccel")?,
                                 custom: [optional("p1stateno")?, optional("p2stateno")?],
                                 p2_get_p1_state: optional("p2getp1state")?,
+                                p1_facing: optional("p1facing")?,
+                                p2_facing: optional("p2facing")?,
                             }))
                         }
                         "hitby" | "nothitby" => {
@@ -1256,6 +1302,18 @@ impl RuntimeProgram {
                         "hitfallvel" => Op::HitFallVel,
                         "hitfalldamage" => Op::HitFallDamage,
                         "posfreeze" => Op::PosFreeze(optional("value")?),
+                        "width" => {
+                            let (edge, player) = (get("edge"), get("player"));
+                            if edge.is_none() && player.is_none() {
+                                let widths = hit_pair(get("value"), &mut p.params)?;
+                                Op::Width(widths, widths)
+                            } else {
+                                Op::Width(
+                                    hit_pair(edge, &mut p.params)?,
+                                    hit_pair(player, &mut p.params)?,
+                                )
+                            }
+                        }
                         "poweradd" => Op::PowerAdd(
                             optional("value")?.ok_or_else(|| err("Missing power value"))?,
                         ),
@@ -1496,6 +1554,7 @@ pub struct Actor {
     pub screen_bound: bool,
     pub move_camera: [bool; 2],
     pub combat: Combat,
+    target: Option<TargetLink>,
     idle_action: i32,
     idle_recovery_pending: bool,
     turned: bool,
@@ -1505,6 +1564,8 @@ pub struct Actor {
     movement_flags: u16,
     airjumps: u32,
     pos_freeze: bool,
+    width_edge: [f64; 2],
+    width_player: [f64; 2],
 }
 fn int(n: u64) -> Value {
     Value::Int(n.min(i32::MAX as u64) as i32)
@@ -1550,6 +1611,7 @@ impl Actor {
             screen_bound: true,
             move_camera: [true; 2],
             combat: Combat::default(),
+            target: None,
             idle_action: anim,
             idle_recovery_pending: false,
             turned: false,
@@ -1559,6 +1621,8 @@ impl Actor {
             movement_flags: 0,
             airjumps: 0,
             pos_freeze: false,
+            width_edge: [0.; 2],
+            width_player: [0.; 2],
         }
     }
     fn face(&mut self, facing: i8) {
@@ -1600,6 +1664,19 @@ struct Binding {
     time: i32,
     facing: i32,
     pos: [f64; 2],
+}
+/// One accepted direct opponent contact per fighter in the two-root runtime.
+#[derive(Debug, Clone, Copy)]
+struct TargetLink {
+    entity: usize,
+    hit_id: i32,
+    bind_time: i32,
+    offset: [f64; 2],
+}
+impl TargetLink {
+    fn matches(self, id: i32) -> bool {
+        id == -1 || self.hit_id == id
+    }
 }
 pub struct Helper {
     pub actor: Actor,
@@ -1648,6 +1725,11 @@ impl Entities<'_> {
             .filter(|h| !h.dead && h.root == root && (id == 0 || h.id == id))
             .count() as i32
     }
+    fn target(&self, i: usize, id: i32) -> Option<usize> {
+        let link = self.get(i)?.target?;
+        (link.matches(id) && self.get(link.entity).is_some_and(|a| a.move_type == 'h'))
+            .then_some(link.entity)
+    }
     fn bind(&mut self, i: usize) {
         let Some(b) = self.helpers.get(&i).and_then(|h| h.binding) else {
             return;
@@ -1695,6 +1777,7 @@ struct LiveContext<'a> {
     commands: [Option<&'a CommandState>; 2],
     scales: [f64; 2],
     audio_view: (f64, f64),
+    edge_bounds: (f64, f64),
     sound_events: &'a mut Vec<SoundEvent>,
     explods: &'a mut Vec<Explod>,
     tick: u64,
@@ -1869,7 +1952,10 @@ impl Context for LiveContext<'_> {
                 "ishelper" => Ok(Value::Int(
                     (i >= 2 && self.actors.helpers[&i].id == arg.integer()?) as i32,
                 )),
-                "numprojid" | "numtarget" => Ok(Value::Int(0)),
+                "numtarget" => Ok(Value::Int(
+                    self.actors.target(i, arg.integer()?).is_some() as i32
+                )),
+                "numprojid" => Ok(Value::Int(0)),
                 _ => Err(err(format!("Unavailable live query: {name}"))),
             };
         }
@@ -1919,6 +2005,27 @@ impl Context for LiveContext<'_> {
             "pos y" => Value::Float(a.position[1]),
             "vel x" => Value::Float(a.velocity[0]),
             "vel y" => Value::Float(a.velocity[1]),
+            "frontedgedist" | "backedgedist" | "frontedgebodydist" | "backedgebodydist" => {
+                let front = name.starts_with("front");
+                let dir = if front { a.facing } else { -a.facing };
+                let edge = if dir > 0 {
+                    self.edge_bounds.1
+                } else {
+                    self.edge_bounds.0
+                };
+                let distance = (edge / self.scales[root] - a.position[0]) * f64::from(dir);
+                let width = if name.contains("body") {
+                    a.width_edge[usize::from(!front)]
+                        + match a.state_type {
+                            'a' => 1.,
+                            'l' => 2.,
+                            _ => 0.,
+                        } / self.scales[root]
+                } else {
+                    0.
+                };
+                Value::Float(distance - width)
+            }
             "p2dist x" => Value::Float(dx),
             "p2dist y" | "p2bodydist y" => Value::Float(dy),
             "p2bodydist x" => Value::Float(body_gap()),
@@ -1999,7 +2106,8 @@ impl Context for LiveContext<'_> {
                         * if axis == 0 { f64::from(a.facing) } else { 1. },
                 )
             }
-            "ailevel" | "numproj" | "numtarget" | "movereversed" | "inguarddist" => Value::Int(0),
+            "numtarget" => Value::Int(self.actors.target(i, -1).is_some() as i32),
+            "ailevel" | "numproj" | "movereversed" | "inguarddist" => Value::Int(0),
             _ => return Err(err(format!("Unavailable live query: {name}"))),
         })
     }
@@ -2012,6 +2120,7 @@ impl Context for LiveContext<'_> {
         let target = match (selector, index) {
             ("enemy" | "enemynear" | "p2", None | Some(0)) => Some(1 - root),
             ("root", None) => Some(root),
+            ("target", id) => self.actors.target(i, id.unwrap_or(-1)),
             ("parent", None) => self.actors.helpers.get(&i).map(|h| h.parent),
             ("playerid", Some(id)) if id > 0 => Some((id - 1) as usize),
             ("helper", id) => self
@@ -2316,6 +2425,24 @@ fn native_action(
     }
     None
 }
+fn apply_life_add(a: &mut Actor, mut delta: f64, kill: bool, absolute: bool, defence: i32) {
+    if !absolute {
+        delta *= 100. / f64::from(defence.max(1));
+    }
+    if delta < 0. && delta > -1. {
+        delta = -1.;
+    }
+    let before = a.life;
+    let min = if kill || before == 0 { 0 } else { 1 };
+    a.life = a
+        .life
+        .saturating_add(delta.round().clamp(-100000., 100000.) as i32)
+        .clamp(min, a.life_max);
+    a.combat.damage_taken = a
+        .combat
+        .damage_taken
+        .saturating_add((before - a.life).max(0) as u64);
+}
 fn execute(
     p: &RuntimeProgram,
     op: &Op,
@@ -2463,9 +2590,6 @@ fn execute(
             }
         }
         Op::PlaySnd(plan) => {
-            if i >= 2 {
-                return Ok(false);
-            }
             let reference = plan.reference.evaluate(&mut val)?;
             let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
                 Ok(id
@@ -2487,7 +2611,8 @@ fn execute(
                 && !c.initializing
             {
                 let actor = &mut c.actors[i];
-                let mut cue = PlaySound::cue(i, reference);
+                let mut cue = PlaySound::cue(root, reference);
+                cue.emitter = i;
                 cue.channel = u8::try_from(ch).ok().filter(|&ch| ch < CHANNELS_PER_OWNER);
                 cue.volume = (volume
                     * if reference.common {
@@ -2510,9 +2635,6 @@ fn execute(
             }
         }
         Op::StopSnd(channel) => {
-            if i >= 2 {
-                return Ok(false);
-            }
             let ch = val(*channel)?.integer()?;
             if !c.initializing {
                 if ch == -1 {
@@ -2621,32 +2743,44 @@ fn execute(
                 num(plan.no_chain[1], -1.)? as i32,
             ];
             let yaccel = num(plan.yaccel, 0.35)?.clamp(-1000., 1000.);
-            // Direct custom opponent reactions are supported. Attack-side
-            // state changes and throw/projectile entities remain deferred.
+            // Custom victim and attacker destinations are independent.
+            // A throw can detect contact with P2StateNo, then select its own
+            // follow-up through a separate ChangeState controller.
             let p2_state = num(plan.custom[1], -1.)? as i32;
             let p2_owner = if num(plan.p2_get_p1_state, f64::from(p2_state >= 0))? != 0. {
                 state_owner
             } else {
                 1 - i
             };
-            let attacker_state = num(plan.custom[0], -1.)?;
+            let attacker_state = num(plan.custom[0], -1.)? as i32;
+            let p1_facing = num(plan.p1_facing, 0.)? as i32;
+            let p2_facing = num(plan.p2_facing, 0.)? as i32;
+            let draw_priority = [
+                num(plan.draw_priority[0], 1.)? as i32,
+                num(plan.draw_priority[1], 0.)? as i32,
+            ];
             let sounds = plan.sounds.each_ref().map(|sound| {
                 sound
                     .as_ref()
                     .and_then(|p| p.evaluate(&mut val).ok().flatten())
             });
-            if !plan.attr.direct() || attacker_state >= 0. {
+            if !(plan.attr.direct() || (plan.attr.throw() && p2_state >= 0)) {
                 c.actors[i].combat.attack = None;
                 return Err(err(
-                    "HitDef needs deferred throw/projectile/attacker-state runtime",
+                    "HitDef requires unsupported projectile or throw without a victim state",
                 ));
             }
             if guard_dist >= 0. {
                 c.actors[i].combat.guard_dist = Some(guard_dist.min(100000.));
             }
             c.actors[i].combat.attack = Some(Hit {
+                draw_priority,
                 sounds,
                 attr: plan.attr,
+                p1_state: attacker_state,
+                p1_owner: state_owner,
+                p1_facing,
+                p2_facing,
                 p2_state,
                 p2_owner,
                 id,
@@ -2778,8 +2912,88 @@ fn execute(
                 .transpose()?
                 .unwrap_or(true);
         }
-        Op::LifeAdd(value, kill, absolute) => {
-            let mut delta = val(*value)?.number()?;
+        Op::Width(edge, player) => {
+            let mut widths = [[0.; 2]; 2];
+            for (dest, params) in widths.iter_mut().zip([edge, player]) {
+                for (v, param) in dest.iter_mut().zip(params) {
+                    *v = param
+                        .map(&mut val)
+                        .transpose()?
+                        .map(|v| v.integer())
+                        .transpose()?
+                        .unwrap_or(0)
+                        .clamp(-8192, 8192) as f64;
+                }
+            }
+            let ratio = c.scales[state_owner] / c.scales[root];
+            c.actors[i].width_edge = widths[0].map(|v| v * ratio);
+            c.actors[i].width_player = widths[1].map(|v| v * ratio);
+        }
+        Op::TargetBind(time, id, pos) => {
+            let time = time
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(1)
+                .max(-1);
+            let id = id
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(-1);
+            let offset = [
+                pos[0]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+                pos[1]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+            ];
+            if c.actors.target(i, id).is_some() {
+                let link = c.actors[i].target.as_mut().unwrap();
+                link.bind_time = time;
+                for (axis, value) in offset.into_iter().enumerate() {
+                    if let Some(v) = value {
+                        link.offset[axis] = bounded(v);
+                    }
+                }
+            }
+        }
+        Op::TargetState(value, id) => {
+            let state = val(*value)?.integer()?;
+            let id = id
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(-1);
+            if let Some(target) = c.actors.target(i, id) {
+                let program = Arc::clone(&c.programs[state_owner]);
+                request_state_owned(
+                    &program,
+                    c,
+                    target,
+                    state_owner,
+                    state.max(0),
+                    Some(0),
+                    None,
+                )?;
+            }
+        }
+        Op::TargetLifeAdd(value, id, kill, absolute) => {
+            let delta = val(*value)?.number()?;
+            let id = id
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(-1);
             let kill = kill
                 .map(&mut val)
                 .transpose()?
@@ -2792,23 +3006,89 @@ fn execute(
                 .map(|v| v.truth())
                 .transpose()?
                 .unwrap_or(false);
-            if !absolute {
-                delta *= 100. / f64::from(constant(&c.programs[root], "data.defence", 100).max(1));
+            if let Some(target) = c.actors.target(i, id) {
+                let defence = constant(&c.programs[c.actors.root(target)], "data.defence", 100);
+                apply_life_add(&mut c.actors[target], delta, kill, absolute, defence);
             }
-            if delta < 0. && delta > -1. {
-                delta = -1.;
+        }
+        Op::TargetFacing(value, id) => {
+            let dir = val(*value)?.integer()?;
+            let id = id
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(-1);
+            if dir != 0
+                && let Some(target) = c.actors.target(i, id)
+            {
+                let facing = c.actors[i].facing * if dir < 0 { -1 } else { 1 };
+                c.actors[target].face(facing);
             }
-            let a = &mut c.actors[i];
-            let before = a.life;
-            let min = if kill || before == 0 { 0 } else { 1 };
-            a.life = a
-                .life
-                .saturating_add(delta.round().clamp(-100000., 100000.) as i32)
-                .clamp(min, a.life_max);
-            a.combat.damage_taken = a
-                .combat
-                .damage_taken
-                .saturating_add((before - a.life).max(0) as u64);
+        }
+        Op::TargetVelocity(add, id, axes) => {
+            let id = id
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(-1);
+            let values = [
+                axes[0]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+                axes[1]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+            ];
+            if let Some(target) = c.actors.target(i, id) {
+                let ratio = c.scales[root] / c.scales[c.actors.root(target)];
+                for (axis, value) in values.into_iter().enumerate() {
+                    if let Some(value) = value {
+                        let old = if *add {
+                            c.actors[target].velocity[axis]
+                        } else {
+                            0.
+                        };
+                        c.actors[target].velocity[axis] = bounded(old + value * ratio);
+                    }
+                }
+            }
+        }
+        Op::TargetDrop(exclude) => {
+            let exclude = exclude
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?
+                .unwrap_or(-1);
+            if c.actors[i]
+                .target
+                .is_some_and(|link| exclude < 0 || link.hit_id != exclude)
+            {
+                c.actors[i].target = None;
+            }
+        }
+        Op::LifeAdd(value, kill, absolute) => {
+            let delta = val(*value)?.number()?;
+            let kill = kill
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.truth())
+                .transpose()?
+                .unwrap_or(true);
+            let absolute = absolute
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.truth())
+                .transpose()?
+                .unwrap_or(false);
+            let defence = constant(&c.programs[root], "data.defence", 100);
+            apply_life_add(&mut c.actors[i], delta, kill, absolute, defence);
         }
         Op::PowerAdd(id) => {
             if combat_enabled {
@@ -3246,6 +3526,7 @@ pub struct LiveMatch {
     scales: [f64; 2],
     bounds: (f64, f64),
     screen_limits: Option<((f64, f64), f64)>,
+    gameplay_edges: Option<(f64, f64)>,
     audio_view: (f64, f64),
     sound_events: Vec<SoundEvent>,
     explods: Vec<Explod>,
@@ -3351,6 +3632,7 @@ impl LiveMatch {
             scales,
             bounds: (-100_000., 100_000.),
             screen_limits: None,
+            gameplay_edges: None,
             audio_view: (0., 160.),
             sound_events: Vec::new(),
             explods: Vec::new(),
@@ -3377,6 +3659,7 @@ impl LiveMatch {
                 commands: [None, None],
                 scales,
                 audio_view: m.audio_view,
+                edge_bounds: m.bounds,
                 sound_events: &mut m.sound_events,
                 explods: &mut m.explods,
                 tick: 0,
@@ -3487,6 +3770,7 @@ impl LiveMatch {
             }
         }
         if events.release {
+            let edge_bounds = self.trigger_edges();
             for i in 0..2 {
                 let p = Arc::clone(&self.programs[i]);
                 let mut ctx = LiveContext {
@@ -3499,6 +3783,7 @@ impl LiveMatch {
                     commands: [None, None],
                     scales: self.scales,
                     audio_view: self.audio_view,
+                    edge_bounds,
                     sound_events: &mut self.sound_events,
                     explods: &mut self.explods,
                     tick: self.tick,
@@ -3561,12 +3846,33 @@ impl LiveMatch {
             self.clamp_axes();
         }
     }
+    /// Current automatic camera edges (stage coordinates), including screen margins.
+    pub fn set_gameplay_edges(&mut self, edges: (f64, f64)) {
+        if edges.0.is_finite() && edges.1.is_finite() && edges.0 <= edges.1 {
+            self.gameplay_edges = Some(edges);
+        }
+    }
+    fn trigger_edges(&self) -> (f64, f64) {
+        let (left, right) = self.gameplay_edges.unwrap_or(self.bounds);
+        let mut lo = self.bounds.0.max(left);
+        let mut hi = self.bounds.1.min(right);
+        if let Some((screen, _)) = self.screen_limits {
+            lo = lo.max(screen.0);
+            hi = hi.min(screen.1);
+        }
+        if lo <= hi { (lo, hi) } else { self.bounds }
+    }
     fn axis_bounds(&self, i: usize) -> (f64, f64) {
-        if self.actors[i].screen_bound
-            && let Some((screen, _)) = self.screen_limits
-        {
-            let lo = self.bounds.0.max(screen.0);
-            let hi = self.bounds.1.min(screen.1);
+        let a = &self.actors[i];
+        if a.screen_bound {
+            let screen = self
+                .screen_limits
+                .map(|(screen, _)| screen)
+                .unwrap_or(self.bounds);
+            let left = a.width_edge[usize::from(a.facing > 0)] * self.scales[i];
+            let right = a.width_edge[usize::from(a.facing < 0)] * self.scales[i];
+            let lo = self.bounds.0.max(screen.0 + left);
+            let hi = self.bounds.1.min(screen.1 - right);
             if lo <= hi {
                 return (lo, hi);
             }
@@ -3591,8 +3897,12 @@ impl LiveMatch {
             return;
         }
         let [l, r] = order;
-        let width =
-            |i: usize, dir| self.programs[i].physics.width(&self.actors[i], dir) * self.scales[i];
+        let width = |i: usize, dir| {
+            let a = &self.actors[i];
+            (self.programs[i].physics.width(a, dir) + a.width_player[usize::from(a.facing != dir)])
+                .max(0.)
+                * self.scales[i]
+        };
         let (ll, lh) = self.axis_bounds(l);
         let (rl, rh) = self.axis_bounds(r);
         let mut required = (width(l, 1) + width(r, -1)).min((rh - ll).max(0.));
@@ -3683,7 +3993,7 @@ impl LiveMatch {
         }
         let air = b.state_type == 'a';
         let k = usize::from(air);
-        if h.hit_type[k] == 0 || b.state_type == 'l' {
+        if h.hit_type[k] == 0 || (b.state_type == 'l' && h.p2_state < 0) {
             return None;
         }
         // An authored guard state can also be requested by AI/character
@@ -3694,10 +4004,11 @@ impl LiveMatch {
             'a' => 154,
             _ => 150,
         };
-        let guarding = self.programs[1 - i]
-            .states
-            .get(&guard_id)
-            .is_some_and(|s| s.entry.is_ok())
+        let guarding = !h.attr.throw()
+            && self.programs[1 - i]
+                .states
+                .get(&guard_id)
+                .is_some_and(|s| s.entry.is_ok())
             && guard_allowed(b, stance)
             && a.movement_flags & UNGUARDABLE == 0
             && (guard_state(b.state) || (b.move_type == 'i' && b.ctrl && holding_back(b, command)))
@@ -3730,17 +4041,36 @@ impl LiveMatch {
         {
             return None;
         }
+        if !guarding
+            && h.p1_state >= 0
+            && self.programs[h.p1_owner]
+                .states
+                .get(&h.p1_state)
+                .is_none_or(|s| s.entry.is_err())
+        {
+            return None;
+        }
         Some((h, id, air, guarding))
     }
     fn resolve_hits(&mut self, commands: [Option<&CommandState>; 2], paused: [bool; 2]) {
         if !self.combat_enabled() || self.round.phase != RoundPhase::Active {
             return;
         }
-        let candidates = [
+        let mut candidates = [
             self.contact(0, paused[0], commands[1]),
             self.contact(1, paused[1], commands[0]),
         ];
+        // Two simultaneous throws cannot own one another. Prefer the first slot
+        // deterministically, preserving normal strike trades.
+        if candidates
+            .iter()
+            .all(|c| c.as_ref().is_some_and(|(h, _, _, _)| h.attr.throw()))
+        {
+            candidates[1] = None;
+        }
+        let traded = candidates.iter().all(Option::is_some);
         let facing = [self.actors[0].facing, self.actors[1].facing];
+        let edge_bounds = self.trigger_edges();
         // Snapshot both contacts and credit both attackers before applying reactions.
         for (i, candidate) in candidates.iter().enumerate() {
             let Some((h, _, _, guarding)) = candidate else {
@@ -3790,6 +4120,8 @@ impl LiveMatch {
                 continue;
             };
             let j = 1 - i;
+            self.actors[i].sprpriority = h.draw_priority[0];
+            self.actors[j].sprpriority = h.draw_priority[1];
             if !guarding {
                 self.explods
                     .retain(|effect| effect.entity != j || !effect.remove_on_hit);
@@ -3805,6 +4137,7 @@ impl LiveMatch {
                 commands,
                 scales: self.scales,
                 audio_view: self.audio_view,
+                edge_bounds,
                 sound_events: &mut self.sound_events,
                 explods: &mut self.explods,
                 tick: self.tick,
@@ -3821,6 +4154,24 @@ impl LiveMatch {
             {
                 continue;
             }
+            if !guarding && !traded && h.p1_state >= 0 {
+                let program = Arc::clone(&self.programs[h.p1_owner]);
+                if request_state_owned(&program, &mut ctx, i, h.p1_owner, h.p1_state, Some(0), None)
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+            if !guarding && h.p1_facing < 0 {
+                ctx.actors[i].face(-facing[i]);
+            }
+            ctx.actors[i].target = Some(TargetLink {
+                entity: j,
+                hit_id: h.id,
+                bind_time: 0,
+                offset: [0.; 2],
+            });
+            ctx.actors[j].target = None;
             let def = &mut ctx.actors[j];
             let attack = f64::from(constant(&self.programs[i], "data.attack", 100).max(0));
             let defence = f64::from(constant(&self.programs[j], "data.defence", 100).max(1));
@@ -3838,7 +4189,11 @@ impl LiveMatch {
             let power = if guarding { h.guard.power } else { h.power };
             def.power = def.power.saturating_add(power[1]).clamp(0, def.power_max);
             let ratio = self.scales[i] / self.scales[j];
-            def.face(-facing[i]);
+            def.face(if !guarding && h.p2_facing < 0 {
+                facing[i]
+            } else {
+                -facing[i]
+            });
             def.ctrl = false;
             def.move_type = 'h';
             def.velocity = [0.; 2];
@@ -3926,6 +4281,7 @@ impl LiveMatch {
         self.helpers.values().filter(|h| !h.dead)
     }
     fn advance_helpers(&mut self, commands: [Option<&CommandState>; 2]) {
+        let edge_bounds = self.trigger_edges();
         let mut next = 2;
         // Creation-order traversal permits nested helpers in the same tick.
         // Dead entries stay allocated until this pass ends, bounding even
@@ -3950,6 +4306,7 @@ impl LiveMatch {
                 commands,
                 scales: self.scales,
                 audio_view: self.audio_view,
+                edge_bounds,
                 sound_events: &mut self.sound_events,
                 explods: &mut self.explods,
                 tick: self.tick,
@@ -3960,6 +4317,8 @@ impl LiveMatch {
             let a = &mut ctx.actors[i];
             a.movement_flags = 0;
             a.pos_freeze = false;
+            a.width_edge = [0.; 2];
+            a.width_player = [0.; 2];
             a.draw_angle = 0.;
             a.draw_scale = [1.; 2];
             ctx.actors.bind(i);
@@ -4027,8 +4386,44 @@ impl LiveMatch {
     pub fn explods(&self) -> &[Explod] {
         &self.explods
     }
+    // Run the bind after the owner integrates, before the victim executes.
+    // Post-tick rebinding used to erase the victim's own reaction offsets.
+    fn apply_target_bind(&mut self, i: usize) -> bool {
+        let Some(link) = self.actors[i].target else {
+            return false;
+        };
+        let j = link.entity;
+        if j >= 2 || self.actors[j].move_type != 'h' {
+            self.actors[i].target = None;
+            return false;
+        }
+        if link.bind_time == 0 {
+            return false;
+        }
+        let (lo, hi) = self.axis_bounds(i);
+        self.actors[i].position[0] = self.x_world(i).clamp(lo, hi) / self.scales[i];
+        let ratio = self.scales[i] / self.scales[j];
+        let facing = self.actors[i].facing;
+        let pos = self.actors[i].position;
+        let vel = self.actors[i].velocity;
+        let target = &mut self.actors[j];
+        target.position = [
+            bounded((pos[0] + link.offset[0] * f64::from(facing)) * ratio),
+            bounded((pos[1] + link.offset[1]) * ratio),
+        ];
+        target.velocity = [
+            vel[0] * f64::from(facing * target.facing) * ratio,
+            vel[1] * ratio,
+        ];
+        target.pos_freeze = true;
+        if link.bind_time > 0 {
+            self.actors[i].target.as_mut().unwrap().bind_time -= 1;
+        }
+        true
+    }
     pub fn advance(&mut self, commands: [Option<&CommandState>; 2]) {
         self.begin_round_tick();
+        let edge_bounds = self.trigger_edges();
         let paused = std::array::from_fn(|i| self.actors[i].combat.pause > 0);
         advance_explods(&mut self.explods, &self.programs, paused);
         let previous = [self.x_world(0), self.x_world(1)];
@@ -4050,10 +4445,22 @@ impl LiveMatch {
             a.move_camera = [true; 2];
             a.turned = false;
             a.pos_freeze = false;
+            a.width_edge = [0.; 2];
+            a.width_player = [0.; 2];
             a.draw_angle = 0.;
             a.draw_scale = [1.; 2];
         }
-        for i in 0..2 {
+        // Attackers execute before defenders. In particular a P2 throw
+        // must issue TargetState/TargetBind before the P1 victim runs.
+        let root_order = if (self.actors[1].target.is_some() && self.actors[0].move_type == 'h')
+            || (self.actors[1].move_type == 'a' && self.actors[0].move_type != 'a')
+        {
+            [1, 0]
+        } else {
+            [0, 1]
+        };
+        let mut bound = false;
+        for i in root_order {
             let p = Arc::clone(&self.programs[i]);
             let mut ctx = LiveContext {
                 actors: Entities {
@@ -4065,6 +4472,7 @@ impl LiveMatch {
                 commands,
                 scales: self.scales,
                 audio_view: self.audio_view,
+                edge_bounds,
                 sound_events: &mut self.sound_events,
                 explods: &mut self.explods,
                 tick: self.tick,
@@ -4123,6 +4531,7 @@ impl LiveMatch {
             if paused {
                 ctx.actors[i].combat.pause = ctx.actors[i].combat.pause.saturating_sub(1);
                 e.end_tick();
+                bound |= self.apply_target_bind(i);
                 continue;
             }
             // Common-state housekeeping is engine-owned in the legacy runtime.
@@ -4258,9 +4667,11 @@ impl LiveMatch {
                 a.combat.incoming.damage = 0;
             }
             e.end_tick();
+            bound |= self.apply_target_bind(i);
         }
         self.clamp_axes();
-        if self.actors.iter().all(|a| a.screen_bound)
+        if !bound
+            && self.actors.iter().all(|a| a.screen_bound)
             && let Some((_, gap)) = self.screen_limits
         {
             let mut next = [self.x_world(0), self.x_world(1)];
@@ -4279,7 +4690,7 @@ impl LiveMatch {
         } else {
             [1, 0]
         };
-        if !paused.iter().any(|p| *p) {
+        if !bound && !paused.iter().any(|p| *p) {
             self.push_grounded(order);
         }
         for i in 0..2 {

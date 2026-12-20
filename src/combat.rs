@@ -1,5 +1,5 @@
 //! Original bounded two-root combat data. AIR overlap alone is not a hit.
-//! No projectiles, helpers, or throw entities yet.
+//! No projectile or Helper combat entities yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attr {
     states: u8,
@@ -47,6 +47,20 @@ impl Attr {
             attacks |= attack_mask(part)?;
         }
         Some(Self { states, attacks })
+    }
+    /// Legacy HitDefs allow an omitted state prefix (e.g. ", NT").
+    /// Current StateType supplies those bits at contact; filters still use strict parse.
+    pub fn parse_hitdef(raw: &str) -> Option<Self> {
+        if raw.trim_start().starts_with(',') {
+            let mut attr = Self::parse(&format!("S{raw}"))?;
+            attr.states = 0;
+            Some(attr)
+        } else {
+            Self::parse(raw)
+        }
+    }
+    pub fn throw(self) -> bool {
+        self.attacks != 0 && self.attacks & !0b111000 == 0
     }
     pub fn matches(self, other: Self) -> bool {
         self.states & other.states != 0 && self.attacks & other.attacks != 0
@@ -148,8 +162,13 @@ pub struct GuardData {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
+    pub draw_priority: [i32; 2],
     pub sounds: [Option<crate::audio::SoundRef>; 2],
     pub attr: Attr,
+    pub p1_state: i32,
+    pub p1_owner: usize,
+    pub p1_facing: i32,
+    pub p2_facing: i32,
     pub p2_state: i32,
     pub p2_owner: usize,
     pub id: i32,

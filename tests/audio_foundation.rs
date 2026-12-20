@@ -190,6 +190,7 @@ fn channels_bounded_and_independent() {
     let mut mixer = SoundMixer::default();
     let mut p = PlaySound {
         owner: 0,
+        emitter: 0,
         id: (1, 1),
         channel: Some(0),
         volume: 100,
@@ -208,6 +209,7 @@ fn channels_bounded_and_independent() {
     p.channel = None;
     for owner in 0..2 {
         p.owner = owner;
+        p.emitter = owner;
         for _ in 0..40 {
             mixer.play(p, clip.clone()).unwrap();
         }
@@ -330,5 +332,42 @@ fn common_sound_bank_shares_cache_and_frequencies_and_priority_are_bounded() {
     let mut out = [[0.; 2]; 4];
     mixer.mix(&mut out, 100);
     assert!(out.iter().all(|s| s[0] > 0.24));
+    assert_eq!(mixer.count(), 0);
+}
+
+#[test]
+fn helper_sound_channels_use_entity_identity_and_bounded_voices() {
+    use custom_engine::audio::{MAX_VOICES, SoundRef};
+    let clip: Arc<[[i16; 2]]> = Arc::from([[16384, 16384]; 2]);
+    let mut mixer = SoundMixer::default();
+    let mut root = PlaySound::cue(
+        0,
+        SoundRef {
+            common: false,
+            id: (0, 1),
+        },
+    );
+    root.channel = Some(3);
+    root.looped = true;
+    let mut helper = root;
+    helper.emitter = 42;
+    mixer.play(root, clip.clone()).unwrap();
+    mixer.play(helper, clip.clone()).unwrap();
+    assert_eq!(mixer.count(), 2);
+    assert!(mixer.has_channel(0, 3) && mixer.has_channel(42, 3));
+    mixer.stop(42, Some(3));
+    assert!(mixer.has_channel(0, 3) && !mixer.has_channel(42, 3));
+    helper.channel = None;
+    for id in 2..(MAX_VOICES * 3) {
+        helper.emitter = id;
+        mixer.play(helper, clip.clone()).unwrap();
+        assert!(mixer.count() <= MAX_VOICES);
+    }
+    assert_eq!(mixer.count(), MAX_VOICES);
+    assert!(mixer.has_channel(0, 3));
+    mixer.clear();
+    helper.looped = false;
+    mixer.play(helper, clip).unwrap();
+    mixer.mix(&mut [[0.; 2]; 4], 100);
     assert_eq!(mixer.count(), 0);
 }

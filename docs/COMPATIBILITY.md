@@ -329,3 +329,66 @@ target disappears. Per-root rendering and stage/camera physics are not changed.
 Root and helper AngleDraw supports a simple 2D transform, not AngleSet or
 complete angle/transparency/palette semantics. Common hit sparks, projectiles,
 BGPalFX, PalFX, AfterImage and screen-space/edge effects remain separate work.
+
+### 0.4.27: Helper sound ownership and equal-priority sprites
+
+Reference audit: MUGEN Unleashed `sctrl.c` PlaySnd_Run and
+Sound_PlayerChannel, `sound.c` Sound_Stop, `helper.c` Helper_Remove,
+`gameloop.c` Game_Draw, `anim.c` SpriteQueue_Add, and `playerstate.c`
+HitDef contact. IKEMEN GO `char.go` getOwnChannels/playSound and
+`anim.go` DrawList.draw. Legacy insertion actually places new items
+**before** existing equal-priority items; the decompilation's adjacent
+comment says otherwise, but the executable comparison is strict greater-than.
+Ordinary sprites therefore sort by ascending priority and descending
+submission index; the same sorted list is forwarded to both drawing backends.
+Ontop sprites are drawn separately above foreground.
+
+Helper sound playback uses the owning fighter's lazily loaded character bank,
+or the common bank, but the emitting entity's independent channel identity.
+Helper removal does not cancel an already issued one-shot. Named StopSnd
+affects the emitter only, and legacy StopSnd -1 silences all effects (not BGM).
+Pending requests track only outstanding loader replies; there is no unbounded
+per-entity map. Automatic channels remain bounded per entity and the match
+has a 128-voice cap that preferentially evicts the oldest Helper voice.
+HitDef priorities are evaluated with the other parameters and applied upon
+accepted hit or guard contact before entering the receiver's reaction state.
+This is still an approximation of legacy slot reuse, exact mixer timing,
+and channel inheritance/stop-on-state-change extensions. Full helper combat,
+SndPan, palette effects, global pause, and other deferred controllers remain
+outside this patch.
+
+## 0.4.28 paired throws and rotated effects
+
+Behavior references (local source trees): Unleashed `cnsparse.c` HitDef
+attribute handling, `sctrl.c` run_targets, `playerstate.c` contact and
+target binding, `playerrel.c` screen-edge queries, `anim.c` Anim_Draw and
+`video.c` DrawParams_Combine; IKEMEN GO `char.go` targetBind/targetState,
+hit facing and front/back edge distances, `anim.go` Animation.Draw.
+Original Rust implementation; no character scripts or assets are copied.
+
+A paired throw must overlap a valid opponent and supplies both state
+destinations; an unguardable throw can acquire one root target. The target
+link survives state transitions until the target leaves hit state, the link
+is replaced, or it is dropped. Bind offset and velocity use facing and
+local-coordinate conversion. TargetLifeAdd uses the recipient's defence.
+This is not a general multi-entity target list or full hit-priority system.
+Simultaneous paired throws use deterministic slot order rather than a
+legacy random tie; Width, HitDef snap and global pause effects remain
+incomplete. Screen distances use the last automatic view edges and
+character widths; they are not pixel- or frame-exact across every stage.
+The translated AIR frame axis is the rotation pivot in both rendering paths.
+
+### 0.4.29 — Throw contact and alignment
+
+Behavioral references: MUGEN Unleashed `round.c` attacker-first update,
+`playerstate.c` Player_Update / Player_ScreenBound / SCTRL_WIDTH,
+`sctrl.c` Width parameter parsing; Ikemen GO `char.go` target binding,
+widthEdge/widthPlayer and front/back edge-body distance. A throw with only
+P2StateNo may connect and let its own author choose the follow-up; it need not
+declare P1StateNo. P2's authored state entry and offsets now execute after
+the binding owner updates, rather than being overwritten by a late bind pass.
+Width values reset each unpaused tick; value applies both reservations while
+edge/player can be set separately. Edge reservations use reachable camera
+limits rather than pulling fighters along with actual view movement, so
+exact moving-screen corner timing remains approximate. Unsupported helper
+targets, general hit priority, HitDef snap and global pause remain deferred.

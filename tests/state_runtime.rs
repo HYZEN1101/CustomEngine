@@ -1926,6 +1926,31 @@ fn direct_hit_uses_authored_boxes_reaction_and_independent_hitpause() {
 }
 
 #[test]
+fn hitdef_draw_priorities_apply_only_on_contact_and_support_alias() {
+    for (fields, expected) in [
+        ("", [1, 0]),
+        ("p1sprpriority=7\np2sprpriority=-3", [7, -3]),
+        ("sprpriority=4\np2sprpriority=2", [4, 2]),
+        ("sprpriority=9\np1sprpriority=5", [5, 0]),
+    ] {
+        let source = COMBAT_CNS.replace("damage=100,0", &format!("damage=100,0\n{fields}"));
+        let f = Fixture::new(&source, COMBAT_COMMON);
+        for contact in [true, false] {
+            let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+            m.set_combat(true);
+            m.actors[0].sprpriority = -8;
+            m.actors[1].sprpriority = 8;
+            if !contact {
+                m.actors[1].position[0] = 200.;
+            }
+            tick(&mut m, &mut c, [button_bit('a'), 0]);
+            let actual = [m.actors[0].sprpriority, m.actors[1].sprpriority];
+            assert_eq!(actual, if contact { expected } else { [-8, 8] });
+        }
+    }
+}
+
+#[test]
 fn collision_only_disabled_whiff_and_invulnerability_do_not_damage() {
     let f = Fixture::new(COMBAT_CNS, COMBAT_COMMON);
     let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
@@ -2433,8 +2458,20 @@ fn local_akuma_normals_and_recovery() {
         m.advance([Some(&c[0]), Some(&c[1])]);
         let mut history = vec![m.actors[0].state];
         let mut defender = vec![m.actors[1].state];
+        let mut kick_layers = false;
         for _ in 0..240 {
             tick(&mut m, &mut c, [0, 0]);
+            if expected == 240 && m.actors[0].state == 240 {
+                let front = m
+                    .explods()
+                    .iter()
+                    .any(|e| e.owner == 0 && e.action == 232 && e.priority == 10);
+                let back = m
+                    .explods()
+                    .iter()
+                    .any(|e| e.owner == 0 && e.action == 231 && e.priority == 1);
+                kick_layers |= front && back && m.actors[0].sprpriority == 1;
+            }
             if history.last() != Some(&m.actors[0].state) {
                 history.push(m.actors[0].state);
             }
@@ -2460,6 +2497,12 @@ fn local_akuma_normals_and_recovery() {
             "{:?}",
             m.diagnostics
         );
+        if expected == 240 {
+            assert!(
+                kick_layers,
+                "Akuma state 240 must retain its authored rear/body/front priorities"
+            );
+        }
         if button == 'c' {
             assert!(defender.contains(&5110) && defender.contains(&5120));
         }
@@ -3907,8 +3950,10 @@ fn local_infernox_visual_helpers() {
     let mut c = [CommandState::new(bank.clone()), CommandState::new(bank)];
     let mut states = std::collections::BTreeSet::new();
     let mut effects = std::collections::BTreeSet::new();
+    let mut sounds = Vec::new();
     for _ in 0..360 {
         tick(&mut m, &mut c, [0, 0]);
+        sounds.extend(m.drain_sound_events());
         states.extend(
             m.helpers()
                 .filter(|h| h.root == 0)
@@ -3933,6 +3978,29 @@ fn local_infernox_visual_helpers() {
             .any(|&(id, _, anim)| id == 9498 && anim == 8034)
     );
     assert!(effects.contains(&8012), "authored idle aura must spawn");
+    let helper_cues: Vec<_> = sounds
+        .iter()
+        .filter_map(|event| match event {
+            custom_engine::audio::SoundEvent::Play(cue) if cue.owner == 0 && cue.emitter >= 2 => {
+                Some(*cue)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        helper_cues.iter().any(|c| c.id == (0, 48) && !c.common),
+        "{helper_cues:?}"
+    );
+    assert!(
+        helper_cues
+            .iter()
+            .any(|c| c.id.0 == 901 && (0..=4).contains(&c.id.1) && !c.common),
+        "{helper_cues:?}"
+    );
+    eprintln!(
+        "Infernox helper audio: {} cues, breath 0,48 and 901,0..4 confirmed",
+        helper_cues.len()
+    );
 }
 
 #[test]
@@ -4002,5 +4070,351 @@ removetime=-1
         let (mut m, mut c) = f.build();
         tick(&mut m, &mut c, [0, 0]);
         assert_eq!(m.explods()[0].position, [x, -4.]);
+    }
+}
+
+#[test]
+fn paired_throw_binds_damages_and_releases_either_player() {
+    let cns = COMBAT_CNS.replace(
+        "attr=S,NA\ndamage=100,0\npausetime=3,4",
+        "attr=,NT\ndamage=45,0\npausetime=0,0\nid=8\np1stateno=801\np2stateno=803\np2facing=1",
+    ) + r#"
+[Statedef 801]
+type=S
+movetype=A
+physics=N
+anim=200
+ctrl=0
+[State 801, bind]
+type=TargetBind
+trigger1=Time<3
+id=8
+pos=18,-10
+[State 801, count]
+type=VarSet
+trigger1=NumTarget(8)=1
+v=4
+value=1
+[State 801, damage]
+type=TargetLifeAdd
+trigger1=Time=2
+id=8
+value=-100
+[State 801, release]
+type=TargetState
+trigger1=Time=3
+id=8
+value=804
+[State 801, finish]
+type=ChangeState
+trigger1=Time=4
+value=0
+ctrl=1
+[Statedef 803]
+type=S
+movetype=H
+physics=N
+ctrl=0
+[Statedef 804]
+type=S
+movetype=H
+physics=N
+[State 804, own state]
+type=SelfState
+trigger1=Time=2
+value=0
+ctrl=1
+"#;
+    let f = Fixture::new(&cns, COMBAT_COMMON);
+    for i in 0..2 {
+        let j = 1 - i;
+        let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+        m.set_combat(true);
+        let mut keys = [0, 0];
+        keys[i] = button_bit('a');
+        tick(&mut m, &mut c, keys);
+        assert_eq!(m.actors[i].state, 801, "{:?}", m.diagnostics);
+        assert_eq!(m.actors[j].state, 803);
+        assert_eq!(m.actors[j].life, 955);
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(var(&m, i, 4), 1);
+        assert!(
+            (m.actors[j].position[0]
+                - m.actors[i].position[0]
+                - 18. * f64::from(m.actors[i].facing))
+            .abs()
+                < 0.001
+        );
+        assert_eq!(m.actors[j].position[1], -10.);
+        for _ in 0..20 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        assert_eq!(m.actors[j].life, 855);
+        assert_eq!(m.actors[j].state, 0);
+        assert_eq!(m.actors[j].state_owner, j);
+        assert_eq!(m.actors[i].state, 0);
+        assert_eq!(
+            [m.stats[0].errors, m.stats[1].errors],
+            [0, 0],
+            "{:?}",
+            m.diagnostics
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires authorized Akuma HY files in CE_COMPAT_ROOT"]
+fn local_akuma_grab_800_and_900() {
+    for (button, start, release) in [('y', 801, 805), ('b', 901, 905)] {
+        for i in 0..2 {
+            let (mut m, mut c) = roster_pair("chars/AkumaHY/AkumaHY.def");
+            m.set_stage_bounds((-300., 300.));
+            m.actors[0].position = [-17., 0.];
+            m.actors[1].position = [17., 0.];
+            m.set_combat(true);
+            for _ in 0..15 {
+                tick(&mut m, &mut c, [0, 0]);
+            }
+            let j = 1 - i;
+            let before = m.actors[j].life;
+            c[i].advance(
+                InputFrame {
+                    x: m.actors[i].facing,
+                    buttons: button_bit(button),
+                    ..Default::default()
+                },
+                m.actors[i].facing,
+            );
+            c[j].advance(InputFrame::default(), m.actors[j].facing);
+            m.advance([Some(&c[0]), Some(&c[1])]);
+            let mut attacker = std::collections::BTreeSet::new();
+            let mut defender = std::collections::BTreeSet::new();
+            for _ in 0..500 {
+                attacker.insert(m.actors[i].state);
+                defender.insert(m.actors[j].state);
+                tick(&mut m, &mut c, [0, 0]);
+            }
+            eprintln!(
+                "grab {button} P{}: {attacker:?}, victim {defender:?}; life {} -> {}; diagnostics {:?}",
+                i + 1,
+                before,
+                m.actors[j].life,
+                m.diagnostics
+            );
+            assert!(attacker.contains(&start));
+            assert!(defender.contains(&release));
+            assert!(m.actors[j].life < before - 45);
+            assert_eq!(m.actors[j].state_owner, j);
+            assert_eq!(m.actors[j].state, 0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires authorized Akuma HY files in CE_COMPAT_ROOT"]
+fn local_akuma_spinning_custom_reaction() {
+    for i in 0..2 {
+        let (mut m, mut c) = roster_pair("chars/AkumaHY/AkumaHY.def");
+        m.set_stage_bounds((-160., 160.));
+        m.set_gameplay_edges((-150., 150.));
+        m.actors[0].position = [-17., 0.];
+        m.actors[1].position = [17., 0.];
+        m.set_combat(true);
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        // Start at the third authored knee attack to isolate contact and
+        // foreign-state recovery from the earlier command-chain timing.
+        let a = &mut m.actors[i];
+        a.state = 1102;
+        a.anim = 1102;
+        a.anim_elapsed = 0;
+        a.time = 0;
+        a.ctrl = false;
+        a.move_type = 'a';
+        a.velocity = [0., 0.];
+        let j = 1 - i;
+        let mut states = std::collections::BTreeSet::new();
+        let mut rotated = false;
+        for _ in 0..400 {
+            tick(&mut m, &mut c, [0, 0]);
+            states.insert(m.actors[j].state);
+            if m.actors[j].state == 1110 && m.actors[j].draw_angle != 0. {
+                rotated = true;
+            }
+        }
+        eprintln!(
+            "spin P{}: {states:?}; rotated={rotated}; diagnostics {:?}",
+            i + 1,
+            m.diagnostics
+        );
+        assert!(states.contains(&1110) && states.contains(&1111) && rotated);
+        assert_eq!(m.actors[j].state_owner, j);
+        assert_eq!(m.actors[j].state, 0);
+    }
+}
+
+#[test]
+fn victim_only_throw_and_pre_update_bind_are_symmetric() {
+    let cns = COMBAT_CNS.replace(
+        "attr=S,NA\ndamage=100,0\npausetime=3,4",
+        "attr=,ST\ndamage=0,0\npausetime=0,0\np2stateno=803",
+    ).replace("[State 200, confirmed]", "[State 200, followup]\ntype=ChangeState\ntrigger1=P2StateNo=803\nvalue=801\n[State 200, confirmed]") + r#"
+[Statedef 801]
+type=S
+movetype=A
+physics=N
+anim=200
+[State 801, width]
+type=Width
+trigger1=1
+edge=30,0
+[State 801, bind]
+type=TargetBind
+trigger1=1
+pos=28,-10
+[State 801, change victim]
+type=TargetState
+trigger1=Time=0
+value=804
+[Statedef 803]
+type=S
+movetype=H
+physics=N
+ctrl=0
+[Statedef 804]
+type=S
+movetype=H
+physics=N
+[State 804, foreign animation]
+type=ChangeAnim2
+trigger1=Time=0
+value=200
+[State 804, authored offset]
+type=PosAdd
+trigger1=1
+y=-2
+[State 804, damage]
+type=LifeAdd
+trigger1=Time=0
+value=-20
+absolute=1
+"#;
+    let f = Fixture::new(&cns, COMBAT_COMMON);
+    for i in 0..2 {
+        let j = 1 - i;
+        let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+        m.set_combat(true);
+        let mut keys = [0, 0];
+        keys[i] = button_bit('a');
+        tick(&mut m, &mut c, keys);
+        assert_eq!(m.actors[j].state, 803, "{:?}", m.diagnostics);
+        assert_eq!(m.actors[i].state, 200);
+        // Set up a corner after contact, before the throw follow-up.
+        let face = f64::from(m.actors[i].facing);
+        m.set_stage_bounds((-100., 100.));
+        m.set_screen_limits((-100., 100.), 200.);
+        m.actors[i].position[0] = 90. * face;
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(m.actors[i].state, 801, "{:?}", m.diagnostics);
+        assert_eq!(m.actors[j].state, 804);
+        assert_eq!(m.actors[j].anim_owner, i);
+        assert_eq!(m.actors[j].anim, 200);
+        assert_eq!(m.actors[i].position[0], 70. * face);
+        assert_eq!(m.actors[j].position, [98. * face, -12.]);
+        assert_eq!(m.actors[j].life, m.actors[j].life_max - 20);
+    }
+}
+
+#[test]
+#[ignore = "requires authorized Akuma HY and Infernox files in CE_COMPAT_ROOT"]
+fn local_mixed_grabs() {
+    let base = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let load = |folder: &str, relative: &str| {
+        let root = base.join(folder);
+        let def = root.join(relative);
+        let manifest = Def::load(&def).unwrap();
+        let air = custom_engine::catalog::resolve(
+            &root,
+            def.parent().unwrap(),
+            manifest.get("files", "anim").unwrap(),
+        )
+        .unwrap();
+        let scripts = CharacterScripts::load(&root, &def, &|| false).unwrap();
+        let cmds = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+        let trig = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+        let program = Arc::new(
+            RuntimeProgram::build(
+                &scripts,
+                trig,
+                animations(&Def::load(&air).unwrap()),
+                &|| false,
+            )
+            .unwrap(),
+        );
+        (program, cmds)
+    };
+    let chars = [
+        load(
+            "infernox-cd-diagnostic",
+            "chars/Infernox-CKOFM/Infernox-CKOFM.def",
+        ),
+        load("akuma-diagnostic", "chars/AkumaHY/AkumaHY.def"),
+    ];
+    for (attacker, button, state, victim_state) in [
+        (0, 'y', 801, 812),
+        (0, 'b', 801, 812),
+        (1, 'y', 801, 805),
+        (1, 'b', 901, 905),
+    ] {
+        for i in 0..2 {
+            let j = 1 - i;
+            let slots = if i == 0 {
+                [attacker, 1 - attacker]
+            } else {
+                [1 - attacker, attacker]
+            };
+            let mut m = LiveMatch::new(
+                slots.map(|s| chars[s].0.clone()),
+                [(-17., 0.), (17., 0.)],
+                [1, -1],
+                [1., 1.],
+                [0, 0],
+            );
+            let mut c = slots.map(|s| CommandState::new(chars[s].1.clone()));
+            m.set_stage_bounds((-300., 300.));
+            m.set_combat(true);
+            for _ in 0..15 {
+                tick(&mut m, &mut c, [0, 0]);
+            }
+            let before = m.actors[j].life;
+            c[i].advance(
+                InputFrame {
+                    x: m.actors[i].facing,
+                    buttons: button_bit(button),
+                    ..Default::default()
+                },
+                m.actors[i].facing,
+            );
+            c[j].advance(InputFrame::default(), m.actors[j].facing);
+            m.advance([Some(&c[0]), Some(&c[1])]);
+            let mut attack_states = std::collections::BTreeSet::new();
+            let mut victim_states = std::collections::BTreeSet::new();
+            for _ in 0..500 {
+                attack_states.insert(m.actors[i].state);
+                victim_states.insert(m.actors[j].state);
+                tick(&mut m, &mut c, [0, 0]);
+            }
+            eprintln!(
+                "character {attacker} P{} {button}: {attack_states:?} / {victim_states:?}; life {before} -> {}; diagnostics {:?}",
+                i + 1,
+                m.actors[j].life,
+                m.diagnostics
+            );
+            assert!(attack_states.contains(&state));
+            assert!(victim_states.contains(&victim_state));
+            assert!(m.actors[j].life < before);
+            assert_eq!(m.actors[j].state_owner, j);
+        }
     }
 }

@@ -23,6 +23,8 @@ pub const RATE: u32 = 48_000;
 pub const SOUND_CACHE_BYTES: usize = 24 * 1024 * 1024;
 pub const CHANNELS_PER_OWNER: u8 = 32;
 pub const AUTO_CHANNELS_PER_OWNER: u8 = 16;
+// Helper entities share the same bounded match-wide voice budget.
+pub const MAX_VOICES: usize = 128;
 const MAX_SOUNDS: usize = 65_536;
 const MAX_CLIP_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_CLIP_FRAMES: usize = RATE as usize * 30;
@@ -725,7 +727,8 @@ pub enum SoundEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlaySound {
-    pub owner: usize, // P1/P2 in current workbench; entity IDs can follow
+    pub owner: usize,   // root P1/P2: selects the shared SND bank
+    pub emitter: usize, // root or stable Helper entity: channel identity
     pub id: SoundId,
     pub channel: Option<u8>, // None = automatic channel
     pub volume: u8,          // 0..100
@@ -739,6 +742,7 @@ impl PlaySound {
     pub fn cue(owner: usize, sound: SoundRef) -> Self {
         Self {
             owner,
+            emitter: owner,
             id: sound.id,
             common: sound.common,
             channel: None,
@@ -751,7 +755,7 @@ impl PlaySound {
     }
 }
 struct Voice {
-    owner: usize,
+    emitter: usize,
     channel: u8,
     automatic: bool,
     clip: Clip,
@@ -771,13 +775,14 @@ impl SoundMixer {
         self.voices.len()
     }
     pub fn stop(&mut self, owner: usize, channel: Option<u8>) {
-        self.voices
-            .retain(|v| v.owner != owner || channel.is_some_and(|c| v.automatic || c != v.channel));
+        self.voices.retain(|v| {
+            v.emitter != owner || channel.is_some_and(|c| v.automatic || c != v.channel)
+        });
     }
     pub fn has_channel(&self, owner: usize, channel: u8) -> bool {
         self.voices
             .iter()
-            .any(|v| v.owner == owner && !v.automatic && v.channel == channel)
+            .any(|v| v.emitter == owner && !v.automatic && v.channel == channel)
     }
     pub fn clear(&mut self) {
         self.voices.clear();
@@ -797,12 +802,12 @@ impl SoundMixer {
                     !self
                         .voices
                         .iter()
-                        .any(|v| v.owner == request.owner && v.automatic && v.channel == c)
+                        .any(|v| v.emitter == request.emitter && v.automatic && v.channel == c)
                 })
                 .or_else(|| {
                     self.voices
                         .iter()
-                        .filter(|v| v.owner == request.owner && v.automatic)
+                        .filter(|v| v.emitter == request.emitter && v.automatic)
                         .min_by_key(|v| v.serial)
                         .map(|v| v.channel)
                 })
@@ -810,19 +815,31 @@ impl SoundMixer {
         };
         if request.low_priority
             && request.channel.is_some()
-            && self.has_channel(request.owner, channel)
+            && self.has_channel(request.emitter, channel)
         {
             return Ok(channel);
         }
         let automatic = request.channel.is_none();
         self.voices.retain(|v| {
-            v.owner != request.owner || v.automatic != automatic || v.channel != channel
+            v.emitter != request.emitter || v.automatic != automatic || v.channel != channel
         });
+        if self.voices.len() >= MAX_VOICES {
+            // Do not allow a Helper storm to evict a root fighter's sounds.
+            let victim = self
+                .voices
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.emitter >= 2)
+                .min_by_key(|(_, v)| v.serial)
+                .map(|(i, _)| i)
+                .ok_or("Match sound voice limit")?;
+            self.voices.swap_remove(victim);
+        }
         self.serial = self.serial.wrapping_add(1);
         let vol = f32::from(request.volume.min(100)) / 100.;
         let pan = f32::from(request.pan.clamp(-100, 100)) / 100.;
         self.voices.push(Voice {
-            owner: request.owner,
+            emitter: request.emitter,
             channel,
             automatic,
             clip,

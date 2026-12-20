@@ -1,11 +1,11 @@
-# Custom Engine — Phase 4H2 helper-driven visual effects
-Version 0.4.26. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4H3 Helper audio and draw ordering
+Version 0.4.29. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The battle workbench automatically executes a bounded subset of character scripts and direct combat. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
 See [the compatibility audit](docs/COMPATIBILITY-AUDIT.md) for verified legacy behavior and remaining gaps.
 
-## Current battle controls (0.4.26)
+## Current battle controls (0.4.29)
 
 Scripted attack, hit and guard sound cues are enabled automatically when audio is available.
 Character-local Explod animations, including effect-specific lifetime, movement,
@@ -16,7 +16,10 @@ now run their own StateDefs, variables, nested spawns, position binding and
 sprite/effect playback. A maximum of 32 Helpers per root / 64 per match shares
 the existing artwork and script programs; no additional controls are required.
 Explod random offsets and legacy failed Helper read comparisons are supported.
-Common fightfx, palette effects, helper combat/sound, player-type Helpers,
+Helpers now execute PlaySnd/StopSnd with separate entity channels and shared SND banks.
+Normal sprites at equal priority draw the later submission first; HitDef sprite
+priorities apply on contact, and ontop effects remain above stage foreground.
+Common fightfx, palette effects, helper combat, player-type Helpers,
 projectiles, screen-space effects, 3D rotation, and global pause remain deferred.
 
 Opening a battle now starts authored round initialization and enables direct
@@ -46,7 +49,7 @@ opponent to guard; hold down-away to crouch guard. Air guard depends on the
 attack's guardflag and character states. Guarding uses authored common states,
 chip damage, guard hitpause, pushback, blockstun and power gain. Releasing
 guard returns through the authored guard-end animation. Helpers, projectiles,
-throws, full KO/round results and custom hit-state ownership remain deferred.
+full KO/round results and multi-target combat remain deferred. Direct throws now support victim-only state destinations as well as paired states. Target updates follow the throw owner, and Width reserves edge/push space without tying movement to the camera.
 
 Scalar StateDef velset parameters now update only X; missing optional common
 state recovery constants use MUGEN-compatible defaults in character-local units.

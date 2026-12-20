@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.29 — Throw contact and alignment
+
+- Accept a throw HitDef with only P2StateNo (Infernox state 800), allowing its separate authored ChangeState to select the follow-up.
+- Run attacking roots before defenders and apply target binds before the victim state update. Preserve victim PosAdd/VelSet and initialize TargetState on the same tick regardless of slot.
+- Implement per-tick Width edge/player reservations and legacy edge-body distance calculations; retain independent camera/framing limits.
+- Regression tests for victim-only throws, corner reservation, and both authorized characters in mixed matches.
+
+## 0.4.28 — Paired throws, screen edges and rotated effects
+
+- Accept legacy omitted HitDef state prefix and paired P1/P2 throw state destinations. Root target ownership, TargetBind, TargetState, TargetLifeAdd, TargetFacing, TargetVelSet/Add, TargetDrop and target queries support the authored throw chain.
+- Front/BackEdgeDist and Front/BackEdgeBodyDist use automatic camera edges, stage bounds and character width in local coordinates.
+- Rotate effects around the translated sprite axis; mirror signed scaling and outer vertical facing consistently in both rendering backends.
+- Bounded two-root implementation: simultaneous throw tie chooses P1; Helper/projectile targets, Width, snap, advanced pause, and full priority rules remain incomplete.
+
+## 0.4.27 — Phase 4H3 Helper audio and equal-priority visual ordering
+
+- Helpers issue authored PlaySnd/StopSnd requests using shared root banks and independent entity channel identity; Infernox state 9498 breath cues 0,48 and 901,0–4 are no longer suppressed. Bounded asynchronous requests survive normal Helper removal but are cancelled by matching StopSnd, global StopSnd, or round reset. Match-wide cap of 128 voices protects root channels.
+- Legacy normal draw queue sorts lower priority first and later submissions first on ties (MUGEN Unleashed SpriteQueue_Add; Ikemen GO DrawList.draw). Ontop Explods use the separate direct pass. Akuma state 240 rear action 231 shares the body priority 1 and must draw behind it; action 232 priority 10 remains in front.
+- Apply HitDef p1sprpriority (legacy sprpriority alias) and p2sprpriority on accepted hits and guards, with defaults 1 and 0. No character-specific script or asset changes.
+
 ## 0.4.26 — Phase 4H2 source-audited visual Helpers and effect compatibility
 
 - Independent normal Helper state, animation, variables, parent/root redirections, root-wide NumHelper and owner-specific NumExplod. Nested spawns, BindToRoot/Parent, ParentVarSet/Add, DestroySelf, AngleDraw and invisible flags use the existing bounded scheduler and sprite streamer.

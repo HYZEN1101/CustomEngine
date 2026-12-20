@@ -938,7 +938,24 @@ impl WorldSprite<'_> {
 
 fn rotation(actor: &WorldSprite<'_>, p: SpriteProjection) -> Option<[f32; 3]> {
     let angle = -actor.angle * f32::from(actor.facing);
-    (angle != 0. && angle.is_finite()).then_some([p.origin.0, p.origin.1, angle.to_radians()])
+    // The outer rotation is around the translated SFF axis, not the
+    // character anchor. AIR offsets are already mirrored and scaled in rect.
+    let b = actor.bitmap;
+    let ax = if p.flip_x {
+        b.w as f32 - b.axis.0 as f32
+    } else {
+        b.axis.0 as f32
+    };
+    let ay = if p.flip_y {
+        b.h as f32 - b.axis.1 as f32
+    } else {
+        b.axis.1 as f32
+    };
+    let pivot = [
+        p.rect.0 + ax * p.rect.2 / b.w.max(1) as f32,
+        p.rect.1 + ay * p.rect.3 / b.h.max(1) as f32,
+    ];
+    (angle != 0. && angle.is_finite()).then_some([pivot[0], pivot[1], angle.to_radians()])
 }
 pub fn rotate_point(x: f32, y: f32, rotation: [f32; 3]) -> (f32, f32) {
     let [ox, oy, radians] = rotation;

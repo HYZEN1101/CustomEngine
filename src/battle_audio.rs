@@ -229,6 +229,37 @@ impl Drop for Loader {
         }
     }
 }
+/// Outstanding decode requests only; never retain a tombstone per destroyed Helper.
+#[derive(Default)]
+struct PendingSounds {
+    jobs: Vec<Job>,
+}
+impl PendingSounds {
+    fn has_channel(&self, emitter: usize, channel: u8) -> bool {
+        self.jobs
+            .iter()
+            .any(|j| j.sound.emitter == emitter && j.sound.channel == Some(channel))
+    }
+    fn insert(&mut self, job: Job) {
+        if let Some(ch) = job.sound.channel {
+            self.stop(job.sound.emitter, Some(ch));
+        }
+        self.jobs.push(job);
+    }
+    fn stop(&mut self, emitter: usize, channel: Option<u8>) {
+        self.jobs.retain(|j| {
+            j.sound.emitter != emitter || channel.is_some_and(|ch| j.sound.channel != Some(ch))
+        });
+    }
+    fn complete(&mut self, serial: u64) -> bool {
+        if let Some(i) = self.jobs.iter().position(|j| j.serial == serial) {
+            self.jobs.swap_remove(i);
+            true
+        } else {
+            false
+        }
+    }
+}
 struct Engine {
     music: Option<MusicStream>,
     loader: Loader,
@@ -239,9 +270,7 @@ struct Engine {
     settings: AudioSettings,
     paused: bool,
     serial: u64,
-    owner_cutoff: [u64; 2],
-    channel_cutoff: [[u64; CHANNELS_PER_OWNER as usize]; 2],
-    pending_channels: [[Option<u64>; CHANNELS_PER_OWNER as usize]; 2],
+    pending: PendingSounds,
     played: u64,
     failed: u64,
     cached_entries: usize,
@@ -254,8 +283,8 @@ impl Engine {
         }
         if sound.low_priority
             && let Some(ch) = sound.channel
-            && (self.pending_channels[sound.owner][ch as usize].is_some()
-                || self.mixer.has_channel(sound.owner, ch))
+            && (self.pending.has_channel(sound.emitter, ch)
+                || self.mixer.has_channel(sound.emitter, ch))
         {
             return;
         }
@@ -269,27 +298,15 @@ impl Engine {
             status(events, "Sound loader busy");
             return;
         }
-        if let Some(ch) = sound.channel {
-            self.channel_cutoff[sound.owner][ch as usize] = job.serial;
-            self.pending_channels[sound.owner][ch as usize] = Some(job.serial);
-        }
+        self.pending.insert(job);
     }
     fn stop(&mut self, owner: usize, channel: Option<u8>) {
-        if owner >= 2 {
-            return;
-        }
-        self.serial += 1;
-        if let Some(ch) = channel {
-            if ch >= CHANNELS_PER_OWNER {
-                return;
-            }
-            self.channel_cutoff[owner][ch as usize] = self.serial;
-            self.pending_channels[owner][ch as usize] = None;
-        } else {
-            self.owner_cutoff[owner] = self.serial;
-            self.pending_channels[owner].fill(None);
-        }
+        self.pending.stop(owner, channel);
         self.mixer.stop(owner, channel);
+    }
+    fn stop_all(&mut self) {
+        self.pending.jobs.clear();
+        self.mixer.clear();
     }
     fn collect(&mut self, events: &SyncSender<Event>) {
         for _ in 0..4 {
@@ -313,15 +330,7 @@ impl Engine {
                     self.cached_entries = entries;
                     self.cached_bytes = bytes;
                     let s = job.sound;
-                    if let Some(ch) = s.channel
-                        && self.pending_channels[s.owner][ch as usize] == Some(job.serial)
-                    {
-                        self.pending_channels[s.owner][ch as usize] = None;
-                    }
-                    let cutoff = s
-                        .channel
-                        .map_or_else(|| 0, |ch| self.channel_cutoff[s.owner][ch as usize]);
-                    if job.serial < self.owner_cutoff[s.owner] || job.serial < cutoff {
+                    if !self.pending.complete(job.serial) {
                         continue;
                     }
                     match clip.and_then(|clip| self.mixer.play(s, clip)) {
@@ -361,8 +370,9 @@ impl Engine {
                                 log(
                                     events,
                                     format!(
-                                        "PlaySound P{} {} {:?}: {e}",
+                                        "PlaySound P{} entity {} {} {:?}: {e}",
                                         s.owner + 1,
+                                        s.emitter,
                                         if s.common { "common" } else { "character" },
                                         s.id
                                     ),
@@ -393,15 +403,13 @@ impl Engine {
             Command::Reset => {
                 device.pause()?;
                 device.clear()?;
-                self.stop(0, None);
-                self.stop(1, None);
+                self.stop_all();
                 self.music = music_open(plan, events);
                 self.next = [0; 2];
             }
             Command::Play(s) => self.play(s, false, events),
             Command::StopAll => {
-                self.stop(0, None);
-                self.stop(1, None);
+                self.stop_all();
             }
             Command::Stop { owner, channel } => self.stop(owner, channel),
             Command::Audition(owner) => {
@@ -424,6 +432,7 @@ impl Engine {
                 let id = self.ids[owner][i];
                 let request = PlaySound {
                     owner,
+                    emitter: owner,
                     id,
                     channel: None,
                     volume: 100,
@@ -459,9 +468,7 @@ fn worker(
         settings,
         paused,
         serial: 0,
-        owner_cutoff: [0; 2],
-        channel_cutoff: [[0; CHANNELS_PER_OWNER as usize]; 2],
-        pending_channels: [[None; CHANNELS_PER_OWNER as usize]; 2],
+        pending: PendingSounds::default(),
         played: 0,
         failed: 0,
         cached_entries: 0,
@@ -621,6 +628,40 @@ mod tests {
     use super::*;
     use custom_engine::audio::MusicSpec;
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn pending_helper_channels_are_isolated_and_stale_replies_are_discarded() {
+        use custom_engine::audio::SoundRef;
+        let mut pending = PendingSounds::default();
+        let mut cue = PlaySound::cue(
+            0,
+            SoundRef {
+                common: false,
+                id: (0, 1),
+            },
+        );
+        cue.channel = Some(3);
+        let job = |sound, serial| Job {
+            sound,
+            serial,
+            audition: false,
+        };
+        pending.insert(job(cue, 1));
+        cue.emitter = 42;
+        pending.insert(job(cue, 2));
+        pending.insert(job(cue, 3));
+        assert!(pending.has_channel(0, 3));
+        assert!(pending.has_channel(42, 3));
+        assert!(!pending.complete(2));
+        pending.stop(42, Some(3));
+        assert!(!pending.complete(3));
+        assert!(pending.complete(1));
+        cue.channel = None;
+        pending.insert(job(cue, 4));
+        pending.insert(job(cue, 5));
+        assert!(pending.complete(4) && pending.complete(5));
+        assert!(pending.jobs.is_empty());
+    }
 
     fn wait_for(a: &BattleAudio, predicate: impl Fn(&str) -> bool) {
         let start = Instant::now();

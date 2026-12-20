@@ -592,3 +592,32 @@ fn rotated_effect_uses_axis_and_native_rotation_matches_cpu() {
     let p = custom_engine::stage_scene::rotate_point(q.rect[2], q.rect[1], q.rotation.unwrap());
     assert!((p.0 - 160.).abs() < 0.001 && (p.1 - 198.).abs() < 0.001);
 }
+
+#[test]
+fn rotated_air_offset_stays_at_translated_axis_for_both_facings() {
+    let d = Def::parse("[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[BG base]\nspriteno=0,0");
+    let s = scene(&d, |_| Ok(solid(320, 240, (160, 0), [0, 0, 0, 255])));
+    let bitmap = solid(8, 4, (2, 1), [255, 0, 0, 255]);
+    let state = StageInstance::new(&s);
+    for facing in [-1, 1] {
+        let mut f = frame();
+        f.x = 12;
+        f.y = -5;
+        f.flip_x = true;
+        let effect = WorldSprite {
+            bitmap: &bitmap,
+            frame: f,
+            position: (0., 0.),
+            scale: (2., 3.),
+            facing,
+            palette: None,
+            ontop: true,
+            angle: 45.,
+        };
+        let draws = s.native_draws(&state, s.camera(), &[effect]).unwrap();
+        let rot = draws.last().unwrap().quads[0].rotation.unwrap();
+        assert!((rot[0] - (160. + 24. * f32::from(facing))).abs() < 0.001);
+        assert!((rot[1] - 185.).abs() < 0.001);
+        assert!((rot[2] + 45f32.to_radians() * f32::from(facing)).abs() < 0.001);
+    }
+}
