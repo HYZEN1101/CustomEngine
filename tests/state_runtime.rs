@@ -3320,3 +3320,161 @@ fn guard_sound_uses_common_bank_and_does_not_play_hit_sound() {
     assert_eq!((sound.owner, sound.common, sound.id), (0, true, (4, 5)));
     assert_eq!(m.stats[0].blocks, 1);
 }
+
+#[test]
+#[ignore = "requires local authorized King HY CNS/CMD/AIR and common CNS"]
+fn local_king_normals_hit_and_hard_kick_stops() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").expect("CE_COMPAT_ROOT"));
+    let path = root.join("chars/King-HY/King-HY.def");
+    let manifest = Def::load(&path).unwrap();
+    let air = custom_engine::catalog::resolve(
+        &root,
+        path.parent().unwrap(),
+        manifest.get("files", "anim").unwrap(),
+    )
+    .unwrap();
+    let scripts = CharacterScripts::load(&root, &path, &|| false).unwrap();
+    let bank = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+    let triggers = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+    let p = Arc::new(
+        RuntimeProgram::build(
+            &scripts,
+            triggers,
+            animations(&Def::load(&air).unwrap()),
+            &|| false,
+        )
+        .unwrap(),
+    );
+
+    let run = |button: char, distance: f32, state: i32| {
+        let mut m = LiveMatch::new(
+            [p.clone(), p.clone()],
+            [(-distance / 2., 0.), (distance / 2., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        );
+        m.set_combat(true);
+        let mut c = [
+            CommandState::new(bank.clone()),
+            CommandState::new(bank.clone()),
+        ];
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        let start = m.actors[0].position[0];
+        tick(&mut m, &mut c, [button_bit(button), 0]);
+        let mut entered = m.actors[0].state == state;
+        let mut overlap = m.attack_overlap(0);
+        let mut displacement = (m.actors[0].position[0] - start).abs();
+        let mut poses = Vec::new();
+        for _ in 0..120 {
+            tick(&mut m, &mut c, [0, 0]);
+            entered |= m.actors[0].state == state;
+            overlap |= m.attack_overlap(0);
+            displacement = displacement.max((m.actors[0].position[0] - start).abs());
+            if m.actors[0].state == state
+                && poses.last() != Some(&(m.actors[0].render_elapsed(), m.actors[0].velocity[0]))
+            {
+                poses.push((m.actors[0].render_elapsed(), m.actors[0].velocity[0]));
+            }
+        }
+        eprintln!(
+            "King {state} distance {distance}: entered {entered}, overlap {overlap}, hits {}, P2 life {}, displacement {displacement}, pose/velocity {poses:?}, diagnostics {:?}",
+            m.stats[0].hits, m.actors[1].life, m.diagnostics
+        );
+        (
+            entered,
+            overlap,
+            m.stats[0].hits,
+            m.actors[1].life,
+            displacement,
+            m.actors[0].state,
+        )
+    };
+    let punch = run('y', 60., 210);
+    let kick = run('b', 60., 240);
+    let whiff = run('b', 600., 240);
+    assert!(
+        punch.0 && punch.1 && kick.0 && kick.1 && whiff.0,
+        "moves never entered or contact unavailable"
+    );
+    assert_eq!(punch.2, 1);
+    assert_eq!(kick.2, 1);
+    assert!(punch.3 < 1000 && kick.3 < 1000);
+    assert_eq!(whiff.2, 0);
+    assert!(
+        whiff.4 < 1.,
+        "invalid-element stop must prevent the unbounded slide"
+    );
+    assert_eq!([punch.5, kick.5, whiff.5], [0; 3]);
+}
+
+#[test]
+fn legacy_hit_reaction_words_accept_initial_letter_aliases() {
+    let cns = COMBAT_CNS.replace("damage=100,0", "damage=100,0\nanimtype=med\nair.animtype=heavy\nfall.animtype=Med\nground.type=hi\nair.type=lo");
+    let f = Fixture::new(&cns, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.stats[0].hits, 1);
+    assert_eq!(m.actors[1].life, 900);
+    assert_eq!(m.actors[1].combat.incoming.anim, 1);
+    assert_eq!(m.actors[1].combat.incoming.ground_type, 1);
+    assert_eq!(m.actors[1].combat.incoming.air_type, 2);
+}
+
+#[test]
+fn missing_animation_element_numeric_zero_does_not_skip_velocity_stop() {
+    let cns = r#"
+[Statedef 0]
+type=S
+movetype=I
+physics=N
+anim=0
+ctrl=1
+[Statedef 200]
+type=S
+movetype=A
+physics=N
+anim=200
+ctrl=0
+velset=0,0
+[State 200, before second element]
+type=VarSet
+trigger1=Animelemtime(2)<0
+v=4
+value=1
+[State 200, second element]
+type=VarAdd
+trigger1=Animelemtime(2)=0
+v=5
+value=1
+[State 200, start movement]
+type=VelSet
+trigger1=Animelemtime(2)=0
+x=10
+[State 200, stop]
+type=VelSet
+trigger1=Animelemtime(35)=0
+x=0
+[State 200, end]
+type=ChangeState
+trigger1=AnimTime=0
+value=0
+ctrl=1
+"#;
+    let f = Fixture::new(cns, "");
+    let (mut m, mut c) = f.build();
+    let start = m.actors[0].position[0];
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    for _ in 0..15 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(var(&m, 0, 4), 1);
+    assert_eq!(var(&m, 0, 5), 1);
+    assert_eq!(m.actors[0].position[0], start);
+    assert_eq!(m.actors[0].velocity[0], 0.);
+    assert_eq!(m.actors[0].state, 0);
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+}

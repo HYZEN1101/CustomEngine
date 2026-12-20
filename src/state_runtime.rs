@@ -198,23 +198,25 @@ struct HitPlan {
     custom: [Option<Param>; 2],
     p2_get_p1_state: Option<Param>,
 }
+// Legacy CNS HitDef reaction keywords use their initial letter, not an
+// exact spelling. E.g. "med", "medium" and "M" mean the same reaction.
 fn hit_anim(raw: &str) -> Result<i32> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "light" | "l" => Ok(0),
-        "medium" | "m" => Ok(1),
-        "hard" | "h" => Ok(2),
-        "back" | "b" => Ok(3),
-        "up" | "u" => Ok(4),
-        "diagup" | "d" => Ok(5),
+    match raw.trim().as_bytes().first().map(u8::to_ascii_lowercase) {
+        Some(b'l') => Ok(0),
+        Some(b'm') => Ok(1),
+        Some(b'h') => Ok(2),
+        Some(b'b') => Ok(3),
+        Some(b'u') => Ok(4),
+        Some(b'd') => Ok(5),
         _ => Err(err("Invalid HitDef animtype")),
     }
 }
 fn hit_type(raw: &str) -> Result<i32> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" | "n" => Ok(0),
-        "high" | "h" => Ok(1),
-        "low" | "l" => Ok(2),
-        "trip" | "t" => Ok(3),
+    match raw.trim().as_bytes().first().map(u8::to_ascii_lowercase) {
+        Some(b'n') => Ok(0),
+        Some(b'h') => Ok(1),
+        Some(b'l') => Ok(2),
+        Some(b't') => Ok(3),
         _ => Err(err("Invalid HitDef hit type")),
     }
 }
@@ -1202,16 +1204,21 @@ impl Context for LiveContext<'_> {
                         + 1,
                 )),
                 "animelemtime" => {
-                    let idx = arg
-                        .integer()?
+                    let element = arg.integer()?;
+                    let action = action.ok_or_else(|| err("Animation unavailable"))?;
+                    let start = element
                         .checked_sub(1)
                         .and_then(|n| usize::try_from(n).ok())
-                        .ok_or_else(|| err("Invalid animation element"))?;
-                    let action = action.ok_or_else(|| err("Animation unavailable"))?;
-                    let start = *action
-                        .starts
-                        .get(idx)
-                        .ok_or_else(|| err("Element unavailable"))?;
+                        .and_then(|idx| action.starts.get(idx))
+                        .copied();
+                    // The legacy query returns bottom with a zero payload
+                    // for an absent element. Numeric comparisons (including
+                    // explicit AnimelemTime(n) = 0) use that zero. Keep
+                    // unavailable animation and unrelated evaluator failures
+                    // separate; do not mask them with a generic zero fallback.
+                    let Some(start) = start else {
+                        return Ok(Value::Int(0));
+                    };
                     let t = action.timeline.trigger_tick(a.anim_elapsed);
                     Ok(Value::Int(
                         (t as i128 - start as i128).clamp(i32::MIN as i128, i32::MAX as i128)

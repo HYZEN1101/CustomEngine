@@ -1,4 +1,4 @@
-Custom Engine v0.4.23 — third-party notices
+Custom Engine v0.4.24 — third-party notices
 
 This independently implemented engine bundles SDL 3 and uses Rust libraries. No legacy MUGEN executable, code or assets are distributed. The list below includes applicable library licenses and the Rust toolchain's standard-library notices (which cover components beyond those linked for a particular target). Build-only dependencies are pinned in Cargo.lock; audit these again before any public release. SDL HIDAPI is used under its permissive BSD option.
 

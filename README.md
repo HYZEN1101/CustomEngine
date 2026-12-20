@@ -1,11 +1,11 @@
 # Custom Engine — Phase 4G scripted combat audio
-Version 0.4.23. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+Version 0.4.24. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The battle workbench automatically executes a bounded subset of character scripts and direct combat. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
 See [the compatibility audit](docs/COMPATIBILITY-AUDIT.md) for verified legacy behavior and remaining gaps.
 
-## Current battle controls (0.4.23)
+## Current battle controls (0.4.24)
 
 Scripted attack, hit and guard sound cues are now enabled automatically when audio is available.
 

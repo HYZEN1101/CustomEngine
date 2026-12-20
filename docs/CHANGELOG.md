@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.24 — Legacy HitDef aliases and animation-element queries
+
+- Recognize CNS HitDef reaction and hit types by their initial letter, including med/heavy and mixed-case abbreviations. This restores King HY states 210 and 240 without changing character assets or damage.
+- Out-of-range AnimelemTime indices on a known animation produce the legacy numeric zero rather than aborting the controller. This restores the authored velocity-stop comparison in King HY state 240; valid element timing and unrelated errors remain unchanged.
+- Synthetic and optional local character regressions cover both attacks, their normal hit reactions, and a missed hard kick that no longer slides forward indefinitely.
+
 ## 0.4.23 — Phase 4G scripted battle audio
 
 - Author-driven PlaySnd and StopSnd, including own/common SND references, 32 channels per root, low priority, loops, volume scale, initial stereo panning, and bounded frequency playback.

@@ -280,3 +280,16 @@ does not set gain (volumescale does), and gain is capped at 100% for safety.
 Sound playback after a state transition is not yet affected by helper
 ownership or time-freeze controllers. SndPan, SoundVar, lifebar/system
 announcer cues, KO echoes and helper/projectile sounds are not implemented.
+
+### 0.4.24: legacy reaction aliases and absent animation elements
+
+CNS HitDef reaction types and ground/air hit types accept legacy first-letter
+keywords, in line with both reference engines. Out-of-range AnimelemTime
+indices in an otherwise available animation now supply numeric zero to the
+expression evaluator, matching the explicit numeric comparisons in the
+reference engines. This is a bounded numeric approximation of the legacy
+bottom value, not a global undefined-value implementation. Missing animations
+and invalid ChangeAnim elements still fail instead of becoming zero. King HY
+uses an out-of-range element 35 for a velocity stop in action 240 (10 elements).
+The compatibility behavior executes its authored stop; it does not invent
+new movement values, alter the character files, or add generic attack friction.
