@@ -1,6 +1,6 @@
 use custom_engine::{
     audio::{
-        AudioSettings, CHANNELS_PER_OWNER, MusicSpec, MusicStream, PlaySound, RATE,
+        AUTO_CHANNELS_PER_OWNER, AudioSettings, MusicSpec, MusicStream, PlaySound, RATE,
         SOUND_CACHE_BYTES, SoundArchive, SoundCache, SoundMixer, decode_clip,
     },
     catalog::Def,
@@ -195,6 +195,9 @@ fn channels_bounded_and_independent() {
         volume: 100,
         pan: -100,
         looped: true,
+        common: false,
+        low_priority: false,
+        frequency: 1.,
     };
     mixer.play(p, clip.clone()).unwrap();
     let mut out = [[0.; 2]; 5];
@@ -209,9 +212,11 @@ fn channels_bounded_and_independent() {
             mixer.play(p, clip.clone()).unwrap();
         }
     }
-    assert_eq!(mixer.count(), 2 * CHANNELS_PER_OWNER as usize);
+    assert_eq!(mixer.count(), 1 + 2 * AUTO_CHANNELS_PER_OWNER as usize);
+    mixer.stop(0, Some(0));
+    assert_eq!(mixer.count(), 2 * AUTO_CHANNELS_PER_OWNER as usize);
     mixer.stop(0, None);
-    assert_eq!(mixer.count(), CHANNELS_PER_OWNER as usize);
+    assert_eq!(mixer.count(), AUTO_CHANNELS_PER_OWNER as usize);
     mixer.clear();
     p.looped = false;
     mixer.play(p, clip).unwrap();
@@ -282,4 +287,48 @@ fn local_audio_files() {
             assert!(decoded > 100);
         }
     }
+}
+
+#[test]
+fn common_sound_bank_shares_cache_and_frequencies_and_priority_are_bounded() {
+    use custom_engine::audio::SoundRef;
+    let t = Temp::new();
+    let path = t.0.join("common.snd");
+    snd(&path, 4096, &wav(48_000, &[8192; 8]));
+    let fight = t.0.join("fight.def");
+    fs::write(&fight, "[Files]\ncommon.snd=common.snd").unwrap();
+    let mut plan = custom_engine::audio::AudioPlan::default();
+    plan.load_common(&t.0, &fight);
+    assert_eq!(
+        plan.common_bank.as_deref(),
+        Some(path.canonicalize().unwrap().as_path())
+    );
+    let (mut cache, warnings) =
+        SoundCache::open_with_common(&[Some(path.clone()), None], Some(&path), || false);
+    assert!(warnings.is_empty());
+    assert_eq!(cache.bank_count(), 1);
+    let common = cache.get_source(1, true, (100, 1), || false).unwrap();
+    assert!(Arc::ptr_eq(
+        &common,
+        &cache.get(0, (100, 1), || false).unwrap()
+    ));
+    assert!(cache.get(1, (100, 1), || false).is_err());
+    let mut cue = PlaySound::cue(
+        0,
+        SoundRef {
+            common: true,
+            id: (100, 1),
+        },
+    );
+    cue.channel = Some(31);
+    cue.frequency = 2.;
+    let mut mixer = SoundMixer::default();
+    mixer.play(cue, common.clone()).unwrap();
+    cue.low_priority = true;
+    cue.volume = 0;
+    mixer.play(cue, common.clone()).unwrap();
+    let mut out = [[0.; 2]; 4];
+    mixer.mix(&mut out, 100);
+    assert!(out.iter().all(|s| s[0] > 0.24));
+    assert_eq!(mixer.count(), 0);
 }

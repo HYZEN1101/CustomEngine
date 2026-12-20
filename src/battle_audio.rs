@@ -35,10 +35,9 @@ pub enum Command {
     Settings(AudioSettings),
     #[allow(dead_code)] // test-only diagnostic audition
     Audition(usize),
-    // Future CNS controllers can issue the same typed channel commands.
-    #[allow(dead_code)]
+    // CNS controllers issue typed requests without blocking the render thread.
     Play(PlaySound),
-    #[allow(dead_code)] // pending scripted StopSnd controller
+    StopAll,
     Stop {
         owner: usize,
         channel: Option<u8>,
@@ -163,7 +162,7 @@ struct Job {
     audition: bool,
 }
 enum Loaded {
-    Banks([Vec<SoundId>; 2]),
+    Banks([Vec<SoundId>; 2], usize, usize),
     Cue(Job, Result<Clip, String>, usize, usize),
 }
 struct Loader {
@@ -175,25 +174,23 @@ struct Loader {
 impl Loader {
     fn start(plan: &AudioPlan, cancel: Arc<AtomicBool>, events: SyncSender<Event>) -> Self {
         let paths = plan.banks.clone();
+        let common = plan.common_bank.clone();
         let (jobs, requests) = mpsc::sync_channel::<Job>(16);
         let (reply, results) = mpsc::sync_channel(4);
         let token = Arc::clone(&cancel);
         let join = thread::spawn(move || {
-            let (mut cache, warnings) = SoundCache::open(&paths, || token.load(Ordering::Acquire));
+            let (mut cache, warnings) =
+                SoundCache::open_with_common(&paths, common.as_deref(), || {
+                    token.load(Ordering::Acquire)
+                });
             for w in warnings {
                 log(&events, w);
             }
             let ids = std::array::from_fn(|i| cache.ids(i));
-            log(
-                &events,
-                format!(
-                    "Battle sound banks: {} unique, P1 {} cues, P2 {} cues (payloads lazy)",
-                    cache.bank_count(),
-                    ids[0].len(),
-                    ids[1].len()
-                ),
-            );
-            if reply.send(Loaded::Banks(ids)).is_err() {
+            if reply
+                .send(Loaded::Banks(ids, cache.bank_count(), cache.ids(2).len()))
+                .is_err()
+            {
                 return;
             }
             while !token.load(Ordering::Acquire) {
@@ -202,9 +199,10 @@ impl Loader {
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
-                let clip = cache.get(job.sound.owner, job.sound.id, || {
-                    token.load(Ordering::Acquire)
-                });
+                let clip =
+                    cache.get_source(job.sound.owner, job.sound.common, job.sound.id, || {
+                        token.load(Ordering::Acquire)
+                    });
                 if reply
                     .send(Loaded::Cue(job, clip, cache.entries(), cache.bytes()))
                     .is_err()
@@ -242,14 +240,23 @@ struct Engine {
     paused: bool,
     serial: u64,
     owner_cutoff: [u64; 2],
-    auto_cutoff: [u64; 2],
     channel_cutoff: [[u64; CHANNELS_PER_OWNER as usize]; 2],
+    pending_channels: [[Option<u64>; CHANNELS_PER_OWNER as usize]; 2],
+    played: u64,
+    failed: u64,
     cached_entries: usize,
     cached_bytes: usize,
 }
 impl Engine {
     fn play(&mut self, sound: PlaySound, audition: bool, events: &SyncSender<Event>) {
         if sound.owner >= 2 || sound.channel.is_some_and(|ch| ch >= CHANNELS_PER_OWNER) {
+            return;
+        }
+        if sound.low_priority
+            && let Some(ch) = sound.channel
+            && (self.pending_channels[sound.owner][ch as usize].is_some()
+                || self.mixer.has_channel(sound.owner, ch))
+        {
             return;
         }
         self.serial += 1;
@@ -264,6 +271,7 @@ impl Engine {
         }
         if let Some(ch) = sound.channel {
             self.channel_cutoff[sound.owner][ch as usize] = job.serial;
+            self.pending_channels[sound.owner][ch as usize] = Some(job.serial);
         }
     }
     fn stop(&mut self, owner: usize, channel: Option<u8>) {
@@ -276,11 +284,10 @@ impl Engine {
                 return;
             }
             self.channel_cutoff[owner][ch as usize] = self.serial;
-            self.auto_cutoff[owner] = self.serial;
-            // Auto-channel requests have no assigned channel before decode;
-            // conservatively cancel earlier unassigned requests for this owner.
+            self.pending_channels[owner][ch as usize] = None;
         } else {
             self.owner_cutoff[owner] = self.serial;
+            self.pending_channels[owner].fill(None);
         }
         self.mixer.stop(owner, channel);
     }
@@ -290,23 +297,36 @@ impl Engine {
                 break;
             };
             match result {
-                Loaded::Banks(ids) => {
+                Loaded::Banks(ids, banks, common) => {
                     self.ids = ids;
                     self.indexed = true;
+                    log(
+                        events,
+                        format!(
+                            "Battle sound banks: {banks} unique, P1 {} cues, P2 {} cues, common {common} cues (payloads lazy)",
+                            self.ids[0].len(),
+                            self.ids[1].len()
+                        ),
+                    );
                 }
                 Loaded::Cue(job, clip, entries, bytes) => {
                     self.cached_entries = entries;
                     self.cached_bytes = bytes;
                     let s = job.sound;
-                    let cutoff = s.channel.map_or_else(
-                        || self.auto_cutoff[s.owner],
-                        |ch| self.channel_cutoff[s.owner][ch as usize],
-                    );
+                    if let Some(ch) = s.channel
+                        && self.pending_channels[s.owner][ch as usize] == Some(job.serial)
+                    {
+                        self.pending_channels[s.owner][ch as usize] = None;
+                    }
+                    let cutoff = s
+                        .channel
+                        .map_or_else(|| 0, |ch| self.channel_cutoff[s.owner][ch as usize]);
                     if job.serial < self.owner_cutoff[s.owner] || job.serial < cutoff {
                         continue;
                     }
                     match clip.and_then(|clip| self.mixer.play(s, clip)) {
                         Ok(ch) if job.audition => {
+                            self.played += 1;
                             status(
                                 events,
                                 format!("P{} SND {},{} ch {}", s.owner + 1, s.id.0, s.id.1, ch),
@@ -321,8 +341,11 @@ impl Engine {
                                 ),
                             );
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            self.played += 1;
+                        }
                         Err(e) => {
+                            self.failed += 1;
                             if job.audition {
                                 status(
                                     events,
@@ -334,10 +357,17 @@ impl Engine {
                                     ),
                                 );
                             }
-                            log(
-                                events,
-                                format!("PlaySound P{} {:?}: {e}", s.owner + 1, s.id),
-                            );
+                            if self.failed <= 16 || job.audition {
+                                log(
+                                    events,
+                                    format!(
+                                        "PlaySound P{} {} {:?}: {e}",
+                                        s.owner + 1,
+                                        if s.common { "common" } else { "character" },
+                                        s.id
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -369,6 +399,10 @@ impl Engine {
                 self.next = [0; 2];
             }
             Command::Play(s) => self.play(s, false, events),
+            Command::StopAll => {
+                self.stop(0, None);
+                self.stop(1, None);
+            }
             Command::Stop { owner, channel } => self.stop(owner, channel),
             Command::Audition(owner) => {
                 if owner >= 2 {
@@ -395,6 +429,9 @@ impl Engine {
                     volume: 100,
                     pan: 0,
                     looped: false,
+                    common: false,
+                    frequency: 1.,
+                    low_priority: false,
                 };
                 self.play(request, true, events);
             }
@@ -423,8 +460,10 @@ fn worker(
         paused,
         serial: 0,
         owner_cutoff: [0; 2],
-        auto_cutoff: [0; 2],
         channel_cutoff: [[0; CHANNELS_PER_OWNER as usize]; 2],
+        pending_channels: [[None; CHANNELS_PER_OWNER as usize]; 2],
+        played: 0,
+        failed: 0,
         cached_entries: 0,
         cached_bytes: 0,
     };
@@ -497,8 +536,10 @@ fn worker(
             log(
                 &events,
                 format!(
-                    "Battle audio: {} active channels, {} cached clips {:.2} MiB, {} music loops, {} output frames, max queue {} KiB, empty queue observations {}",
+                    "Battle audio: {} active channels, {} accepted cues, {} unavailable cues, {} cached clips {:.2} MiB, {} music loops, {} output frames, max queue {} KiB, empty queue observations {}",
                     e.mixer.count(),
+                    e.played,
+                    e.failed,
                     e.cached_entries,
                     e.cached_bytes as f64 / 1048576.,
                     e.music.as_ref().map_or(0, MusicStream::loops),
@@ -621,6 +662,7 @@ mod tests {
                 loop_end: None,
             }),
             banks: [Some(bank.clone()), Some(bank.clone())],
+            common_bank: Some(bank.clone()),
             warnings: vec![],
         };
         for _ in 0..2 {

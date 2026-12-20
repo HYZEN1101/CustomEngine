@@ -409,6 +409,7 @@ pub struct CommandState {
     bank: Arc<CommandBank>,
     prefixes: Vec<Progress>,
     until: Vec<u64>,
+    held: Vec<bool>,
     matched: Vec<u64>,
     fresh: Vec<usize>,
     recent: Vec<usize>,
@@ -430,6 +431,7 @@ impl CommandState {
         Self {
             bank,
             prefixes,
+            held: vec![false; until.len()],
             until,
             matched,
             fresh,
@@ -446,6 +448,7 @@ impl CommandState {
     pub fn reset(&mut self) {
         self.prefixes.fill(Progress::default());
         self.until.fill(0);
+        self.held.fill(false);
         self.matched.fill(0);
         self.fresh.clear();
         self.recent.clear();
@@ -482,15 +485,15 @@ impl CommandState {
                 .bank
                 .lookup
                 .get(name)
-                .is_some_and(|&i| self.until[i] >= self.tick)
+                .is_some_and(|&i| self.held[i] || self.until[i] >= self.tick)
     }
     pub fn active_names(&self) -> impl Iterator<Item = &str> {
         self.bank
             .names
             .iter()
-            .zip(&self.until)
-            .filter(move |(_, until)| self.tick != 0 && **until >= self.tick)
-            .map(|(s, _)| s.as_str())
+            .enumerate()
+            .filter(move |(i, _)| self.tick != 0 && (self.held[*i] || self.until[*i] >= self.tick))
+            .map(|(_, s)| s.as_str())
     }
     pub fn new_names(&self) -> impl Iterator<Item = &str> {
         self.fresh.iter().map(|&i| self.bank.names[i].as_str())
@@ -502,6 +505,20 @@ impl CommandState {
         (self.last_tick != 0).then(|| self.tick - self.last_tick)
     }
     pub fn advance(&mut self, input: InputFrame, facing: i8) {
+        self.advance_with_hitpause(input, facing, false);
+    }
+    /// Input history still records physical frames during hitpause, while
+    /// a completed tap/motion's buffer is frozen. Held-only predicates
+    /// remain live and expire on release even if rendering is frozen.
+    pub fn advance_with_hitpause(&mut self, input: InputFrame, facing: i8, hitpause: bool) {
+        self.held.fill(false);
+        if hitpause {
+            for expiry in &mut self.until {
+                if *expiry != 0 && *expiry >= self.tick {
+                    *expiry = expiry.saturating_add(1);
+                }
+            }
+        }
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
         let facing = if facing < 0 { -1 } else { 1 };
@@ -588,7 +605,13 @@ impl CommandState {
                         self.fresh.push(pat.name);
                     }
                     *last = tick;
-                    *until = (*until).max(tick.saturating_add(u64::from(pat.buffer) - 1));
+                    if pat.steps.len() == 1 && step.hold_only() {
+                        self.held[pat.name] = true;
+                    } else {
+                        *until = (*until).max(
+                            tick.saturating_add(u64::from(pat.buffer) - 1 + u64::from(hitpause)),
+                        );
+                    }
                     // Do not recycle an already completed final step as a new prefix.
                     *slot = Progress::default();
                 }

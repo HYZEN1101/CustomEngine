@@ -21,7 +21,8 @@ use symphonia::core::{
 
 pub const RATE: u32 = 48_000;
 pub const SOUND_CACHE_BYTES: usize = 24 * 1024 * 1024;
-pub const CHANNELS_PER_OWNER: u8 = 16;
+pub const CHANNELS_PER_OWNER: u8 = 32;
+pub const AUTO_CHANNELS_PER_OWNER: u8 = 16;
 const MAX_SOUNDS: usize = 65_536;
 const MAX_CLIP_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_CLIP_FRAMES: usize = RATE as usize * 30;
@@ -149,6 +150,7 @@ impl MusicSpec {
 pub struct AudioPlan {
     pub music: Option<MusicSpec>,
     pub banks: [Option<PathBuf>; 2],
+    pub common_bank: Option<PathBuf>,
     pub warnings: Vec<String>,
 }
 impl AudioPlan {
@@ -175,6 +177,19 @@ impl AudioPlan {
             }
         }
         out
+    }
+
+    pub fn load_common(&mut self, root: &Path, fight: &Path) {
+        match Def::load(fight).and_then(|def| {
+            def.get("files", "common.snd")
+                .map(unquote)
+                .filter(|s| !s.is_empty())
+                .map(|s| find_file(root, fight, s, false))
+                .transpose()
+        }) {
+            Ok(path) => self.common_bank = path,
+            Err(e) => self.warnings.push(format!("Common SND: {e}")),
+        }
     }
 }
 
@@ -577,24 +592,29 @@ struct CachedClip {
 /// eviction cannot allow untracked live sample allocations to grow.
 pub struct SoundCache {
     archives: Vec<SoundArchive>,
-    banks: [Option<usize>; 2],
+    banks: [Option<usize>; 3],
     clips: BTreeMap<(usize, SoundId), CachedClip>,
     bytes: usize,
     clock: u64,
 }
 impl SoundCache {
-    pub fn open(
+    pub fn open(paths: &[Option<PathBuf>; 2], cancel: impl FnMut() -> bool) -> (Self, Vec<String>) {
+        Self::open_with_common(paths, None, cancel)
+    }
+    pub fn open_with_common(
         paths: &[Option<PathBuf>; 2],
+        common: Option<&Path>,
         mut cancel: impl FnMut() -> bool,
     ) -> (Self, Vec<String>) {
         let mut s = Self {
             archives: Vec::new(),
-            banks: [None; 2],
+            banks: [None; 3],
             clips: BTreeMap::new(),
             bytes: 0,
             clock: 0,
         };
         let mut warnings = Vec::new();
+        let paths = [paths[0].as_deref(), paths[1].as_deref(), common];
         for (owner, p) in paths.iter().enumerate() {
             if cancel() {
                 break;
@@ -602,8 +622,8 @@ impl SoundCache {
             let Some(path) = p else {
                 continue;
             };
-            if owner == 1 && paths[0].as_ref() == Some(path) {
-                s.banks[1] = s.banks[0];
+            if let Some(prior) = paths[..owner].iter().position(|p| p == &Some(*path)) {
+                s.banks[owner] = s.banks[prior];
                 continue;
             }
             match SoundArchive::open(path, &mut cancel) {
@@ -611,7 +631,11 @@ impl SoundCache {
                     s.banks[owner] = Some(s.archives.len());
                     s.archives.push(bank);
                 }
-                Err(e) => warnings.push(format!("P{} SND: {e}", owner + 1)),
+                Err(e) => warnings.push(if owner == 2 {
+                    format!("Common SND: {e}")
+                } else {
+                    format!("P{} SND: {e}", owner + 1)
+                }),
             }
         }
         (s, warnings)
@@ -638,9 +662,21 @@ impl SoundCache {
         id: SoundId,
         cancel: impl FnMut() -> bool,
     ) -> Result<Clip, String> {
+        self.get_source(owner, false, id, cancel)
+    }
+    pub fn get_source(
+        &mut self,
+        owner: usize,
+        common: bool,
+        id: SoundId,
+        cancel: impl FnMut() -> bool,
+    ) -> Result<Clip, String> {
+        if owner >= 2 {
+            return Err("Invalid sound owner".into());
+        }
         let bank = self
             .banks
-            .get(owner)
+            .get(if common { 2 } else { owner })
             .copied()
             .flatten()
             .ok_or("No character sound bank")?;
@@ -674,7 +710,20 @@ impl SoundCache {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoundRef {
+    pub common: bool,
+    pub id: SoundId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SoundEvent {
+    Play(PlaySound),
+    StopAll,
+    Stop { owner: usize, channel: Option<u8> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlaySound {
     pub owner: usize, // P1/P2 in current workbench; entity IDs can follow
     pub id: SoundId,
@@ -682,12 +731,32 @@ pub struct PlaySound {
     pub volume: u8,          // 0..100
     pub pan: i8,             // -100 left, +100 right
     pub looped: bool,
+    pub common: bool,
+    pub low_priority: bool,
+    pub frequency: f32,
+}
+impl PlaySound {
+    pub fn cue(owner: usize, sound: SoundRef) -> Self {
+        Self {
+            owner,
+            id: sound.id,
+            common: sound.common,
+            channel: None,
+            volume: 100,
+            pan: 0,
+            looped: false,
+            low_priority: false,
+            frequency: 1.,
+        }
+    }
 }
 struct Voice {
     owner: usize,
     channel: u8,
+    automatic: bool,
     clip: Clip,
-    frame: usize,
+    frame: f64,
+    frequency: f64,
     gain: Stereo,
     looped: bool,
     serial: u64,
@@ -703,7 +772,12 @@ impl SoundMixer {
     }
     pub fn stop(&mut self, owner: usize, channel: Option<u8>) {
         self.voices
-            .retain(|v| v.owner != owner || channel.is_some_and(|c| c != v.channel));
+            .retain(|v| v.owner != owner || channel.is_some_and(|c| v.automatic || c != v.channel));
+    }
+    pub fn has_channel(&self, owner: usize, channel: u8) -> bool {
+        self.voices
+            .iter()
+            .any(|v| v.owner == owner && !v.automatic && v.channel == channel)
     }
     pub fn clear(&mut self) {
         self.voices.clear();
@@ -718,31 +792,46 @@ impl SoundMixer {
             }
             c
         } else {
-            (0..CHANNELS_PER_OWNER)
+            (0..AUTO_CHANNELS_PER_OWNER)
                 .find(|&c| {
                     !self
                         .voices
                         .iter()
-                        .any(|v| v.owner == request.owner && v.channel == c)
+                        .any(|v| v.owner == request.owner && v.automatic && v.channel == c)
                 })
                 .or_else(|| {
                     self.voices
                         .iter()
-                        .filter(|v| v.owner == request.owner)
+                        .filter(|v| v.owner == request.owner && v.automatic)
                         .min_by_key(|v| v.serial)
                         .map(|v| v.channel)
                 })
                 .ok_or("No sound channel")?
         };
-        self.stop(request.owner, Some(channel));
+        if request.low_priority
+            && request.channel.is_some()
+            && self.has_channel(request.owner, channel)
+        {
+            return Ok(channel);
+        }
+        let automatic = request.channel.is_none();
+        self.voices.retain(|v| {
+            v.owner != request.owner || v.automatic != automatic || v.channel != channel
+        });
         self.serial = self.serial.wrapping_add(1);
         let vol = f32::from(request.volume.min(100)) / 100.;
         let pan = f32::from(request.pan.clamp(-100, 100)) / 100.;
         self.voices.push(Voice {
             owner: request.owner,
             channel,
+            automatic,
             clip,
-            frame: 0,
+            frame: 0.,
+            frequency: if request.frequency.is_finite() && request.frequency > 0. {
+                f64::from(request.frequency.clamp(0.01, 8.))
+            } else {
+                1.
+            },
             gain: [vol * (1. - pan.max(0.)), vol * (1. + pan.min(0.))],
             looped: request.looped,
             serial: self.serial,
@@ -753,19 +842,20 @@ impl SoundMixer {
         let vol = f32::from(effects.min(100)) / 100.;
         for voice in &mut self.voices {
             for f in &mut *out {
-                if voice.frame >= voice.clip.len() {
+                if voice.frame >= voice.clip.len() as f64 {
                     if voice.looped {
-                        voice.frame = 0;
+                        voice.frame %= voice.clip.len() as f64;
                     } else {
                         break;
                     }
                 }
-                let s = voice.clip[voice.frame];
+                let s = voice.clip[voice.frame as usize];
                 f[0] += f32::from(s[0]) / 32768. * voice.gain[0] * vol;
                 f[1] += f32::from(s[1]) / 32768. * voice.gain[1] * vol;
-                voice.frame += 1;
+                voice.frame += voice.frequency;
             }
         }
-        self.voices.retain(|v| v.looped || v.frame < v.clip.len());
+        self.voices
+            .retain(|v| v.looped || v.frame < v.clip.len() as f64);
     }
 }

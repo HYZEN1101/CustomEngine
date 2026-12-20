@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.4.23 — Phase 4G scripted battle audio
+
+- Author-driven PlaySnd and StopSnd, including own/common SND references, 32 channels per root, low priority, loops, volume scale, initial stereo panning, and bounded frequency playback.
+- HitDef hit and guard cues fire at accepted contact, not on arming. Missing or invalid sound references never suppress an attack. Common SND comes from the selected motif fight definition.
+- Existing lazy SND cache, bounded mixer, worker thread and reset behavior are retained. Global StopSnd -1 stops both roots without stopping BGM. Helpers, SndPan, lifebar cues, and exact legacy mixer parity remain deferred.
+
+## 0.4.22 — Phase 4F3 direct custom opponent reactions
+
+- Direct HitDef p2stateno and p2getp1state can select the attacker or defender state program; guarded contacts remain ordinary guard states.
+- Separate state ownership and AIR ownership, ChangeAnim2 with the actor’s own SFF, and SelfState return to the actor’s own program. Foreign state execution has separate bounded persistence storage; own -2 remains active while -3/-1 are suspended.
+- LifeAdd uses the actor’s life and defence, including absolute and kill options.
+- Infernox CD (state 500) can actually hit and execute the custom reaction chain. Helpers, Pause, EnvShake, full throw ownership, and mixed-localcoord foreign state parity remain deferred.
+
+## 0.4.21 — Phase 4F3 legacy hires stage scrolling
+
+- Correct background camera and clip displacement in legacy high-resolution stages. A hires layer with delta=2,2 moves with world axes, rather than twice as fast.
+- CPU previews and native battle rendering use the same corrected projection. Non-hires scrolling remains unchanged.
+- Regressions cover world-aligned terrain, distant parallax motion, clipping, camera elevation and zoom. The reported stage DEF was inspected; its SFF was not supplied for visual comparison.
+
+## 0.4.20 — Phase 4F3 camera and recovery verification
+
+- Support legacy Const240p/480p/720p coordinate conversions using character localcoord, including the shared fall-animation condition.
+- Separate startzoom from the automatic zoom limit; account for horizontal tension and vertical tension mode, ease viewport motion, retain hard fighter visibility limits without translating world positions.
+- Restore authored vertical bounds in automatic view while retaining the old manual diagnostic floor limit.
+- Optional real King/Happy Balrog CD knockdown recovery regression: no live script diagnostics in this trace. Stage-specific projection/parallax still requires the actual stage DEF and comparison.
+
+## 0.4.19 — Phase 4F3 SelfState recovery fix
+
+- Execute root-owned SelfState transitions with authored value, ctrl and anim parameters; retain a separate operation for future external state ownership.
+- Regression: finish an authored get-up animation in state 5120 via SelfState, returning to controllable idle. The shared local screenpack CNS uses this controller.
+- No character modifications or forced idle timeout; full custom/throw state ownership remains pending.
+
+## 0.4.18 — Phase 4F3 compatibility audit
+
+- Infinite AIR AnimTime, controller persistence and hitpause scheduling aligned to legacy reference behavior.
+- Correct signed P2BodyDist X, including overlapping and crossed-up opponents.
+- Hit flags, vulnerability masks, hit IDs/chains, incoming damage lifetime, force-stand defaults and guard posture corrected for supported direct combat.
+- Preserve completed command buffers through hitpause while held-input queries honor release.
+- Document source references, remaining differences and regression strategy. No new dependencies or asset changes.
+
+## 0.4.17 — Phase 4F3 guard and blockstun
+
+- Hold away/down-away for standing/crouching guard; air guard respects authored guard flags. AttackDist and InGuardDist control native guard readiness.
+- Evaluate chip damage, guard pause, recoil, blockstun, control time, power and guard.kill independently from direct hits; expose MoveGuarded and GetHitVar(guarded).
+- Use existing common guard reactions (120–155) and engine-owned guard-end exit. No substitute animations or asset changes.
+- Log BLOCK separately from HIT, preserving existing controls. Synthetic regression and optional real Akuma HY guards; projectile and helper guards, full KO/round lifecycle and priority remain deferred.
+
 ## 0.4.16 — Phase 4F2 state-entry compatibility
 
 - Accept one-component StateDef velset expressions, preserving the unspecified Y velocity.

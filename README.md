@@ -1,9 +1,13 @@
-# Custom Engine — Phase 4F2 state-entry compatibility hotfix
-Version 0.4.16. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4G scripted combat audio
+Version 0.4.23. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The battle workbench automatically executes a bounded subset of character scripts and direct combat. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
-## Current battle controls (0.4.16)
+See [the compatibility audit](docs/COMPATIBILITY-AUDIT.md) for verified legacy behavior and remaining gaps.
+
+## Current battle controls (0.4.23)
+
+Scripted attack, hit and guard sound cues are now enabled automatically when audio is available.
 
 Opening a battle now starts authored round initialization and enables direct
 combat automatically. **Enter** skips the unfinished intro sequence and
@@ -22,13 +26,17 @@ camera and manual CPU renderer shortcuts have been retired from the battle
 screen. CPU fallback still works automatically; audio settings remain in the
 menu. The debug panel's DEF field shows whether a direct HitDef is armed,
 consumed (USED), or absent. TOUCH is geometric overlap only. Every actual
-contact is written as a HIT log entry with damage, remaining life and target
-state. This is still experimental combat, not a completed fight engine.
+contact is written as a HIT or BLOCK log entry with damage, remaining life
+and target state. H/B are successful hits/blocks, respectively. This is still experimental combat, not a completed fight engine.
 
 Knockdown recovery now observes the character's declared lie-down time and
 executes its own get-up state and animation. Fall velocity, recovery queries
-and landing damage are supported for direct root hits. Full guard, helpers,
-projectiles, throws and custom hit-state ownership remain deferred.
+and landing damage are supported for direct root hits. Hold away from the
+opponent to guard; hold down-away to crouch guard. Air guard depends on the
+attack's guardflag and character states. Guarding uses authored common states,
+chip damage, guard hitpause, pushback, blockstun and power gain. Releasing
+guard returns through the authored guard-end animation. Helpers, projectiles,
+throws, full KO/round results and custom hit-state ownership remain deferred.
 
 Scalar StateDef velset parameters now update only X; missing optional common
 state recovery constants use MUGEN-compatible defaults in character-local units.
@@ -492,19 +500,18 @@ are logged without stopping the visual scene. Audio uses the native device
 via SDL's conversion stream; the mixer runs at 48 kHz stereo on a dedicated
 worker with a 60 ms input queue limit. The separate SND loader reads only
 headers until a cue is requested. A 24 MiB/256-entry decoded clip cache
-shares mirror-match data and pins live samples; up to 16 channels per side,
+shares mirror-match data and pins live samples; up to 32 explicit plus 16 automatic channels per side,
 30 seconds per clip. Music is packet-decoded rather than loaded as a whole.
 The SND loader and mixer are torn down on leaving the workbench.
 
-During the visual workbench: F5/F6 audition the next actual cue in each
+Historical Phase 3C diagnostic controls (removed from the current battle UI): F5/F6 audition the next actual cue in each
 fighter's SND bank; F7 stops both sides' channels; -/= adjusts battle music,
 comma/period adjusts battle effects. F2 shows current audio status. Space
 pauses/resumes audio and visual ticks; R resets cues and restarts BGM.
 Options provides independent session-only battle music/effects volume;
 menu cues are unchanged. Music and sound volumes are not persisted yet.
 
-This is audio infrastructure, not execution of CNS PlaySnd, StopSnd,
-hit triggers, common sounds, or character AI. Stage DEF music only;
+As of 0.4.23 the battle runtime also sends authored PlaySnd, StopSnd, and HitDef hit/guard cues to this mixer, with the selected fight.def common.snd. Stage DEF music only;
 select.def music overrides and menu BGM remain future work. Compressed loop
 seek accuracy depends on codec; driver and hardware output latency vary.
 Symphonia is a statically linked Rust dependency; no codec DLLs needed.
@@ -977,7 +984,7 @@ Space pauses, N advances a tick, and R resets the current mode.
 - Root-only experiment: no guard, priority contest, reversal, throw,
   projectile, helper, hit override, custom state ownership, juggle system,
   complete falling/KO/round end, sparks, or authored hit sound playback.
-  Unsupported custom-state and non-direct attacks do not simulate hits.
+  Direct custom opponent states are now supported (0.4.22); attacker-state, throw and projectile attacks remain unsupported.
   Simultaneous supported contacts trade. The reaction state's entry executes
   on the following tick. Some existing scripts will require additional
   controllers and fields before their moves can behave correctly.

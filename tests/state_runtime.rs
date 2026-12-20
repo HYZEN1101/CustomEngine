@@ -362,22 +362,34 @@ fn order_persistence_and_atomic_invalid_destination() {
     let f = Fixture::new(
         r#"
 [Statedef -3]
-[State -3, once]
+[State -3, negative persistence ignored]
+type=VarAdd
+trigger1=1
+persistent=0
+v=5
+value=1
+[Statedef -2]
+[State -2, negative persistence ignored]
+type=VarAdd
+trigger1=1
+persistent=3
+v=6
+value=1
+[Statedef 0]
+anim=0
+ctrl=1
+[State 0, once]
 type=VarAdd
 trigger1=1
 persistent=0
 v=1
 value=1
-[Statedef -2]
-[State -2, every third tick]
+[State 0, every third tick]
 type=VarAdd
 trigger1=var(1)=1
 persistent=3
 v=2
 value=1
-[Statedef 0]
-anim=0
-ctrl=1
 [State 0, change invalid]
 type=ChangeState
 trigger1=1
@@ -405,6 +417,8 @@ trigger1=var(4):=5
     assert_eq!(m.actors[0].state, 0);
     assert_eq!(var(&m, 0, 1), 1);
     assert_eq!(var(&m, 0, 2), 3);
+    assert_eq!(var(&m, 0, 5), 8);
+    assert_eq!(var(&m, 0, 6), 8);
     assert_eq!(var(&m, 0, 3), 0);
     assert_eq!(var(&m, 0, 4), 5);
     assert_eq!(m.stats[0].errors, 16);
@@ -655,6 +669,33 @@ value=p2bodydist x
     assert!(m.attack_overlap(1));
     assert_eq!(m.actors[0].life, 1000);
     assert_eq!(m.actors[1].life, 1000);
+}
+
+#[test]
+fn body_distance_is_signed_at_overlap_and_measures_subject_front_even_behind() {
+    let f = Fixture::new(
+        "[Size]\nground.front=10\nground.back=5\n[Statedef 0]\nanim=0\nctrl=0\nphysics=N\n[State 0, distance]\ntype=VarSet\ntrigger1=1\nfv=0\nvalue=p2bodydist x",
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    m.actors[0].position[0] = 0.;
+    m.actors[0].facing = 1;
+    m.actors[1].position[0] = 8.;
+    m.actors[1].facing = -1;
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(
+        m.actors[0].vars.read("fvar", 0).unwrap().number().unwrap(),
+        -12.
+    );
+    m.actors[0].position[0] = 0.;
+    m.actors[0].facing = 1;
+    m.actors[1].position[0] = -30.;
+    m.actors[1].facing = -1;
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(
+        m.actors[0].vars.read("fvar", 0).unwrap().number().unwrap(),
+        -35.
+    );
 }
 
 #[test]
@@ -2171,6 +2212,80 @@ fn fall_air() -> String {
 }
 
 #[test]
+fn resolution_constant_triggers_use_authored_localcoord() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+anim=0
+ctrl=0
+[State 0, conversion]
+type=VarSet
+trigger1=1
+fv=0
+value=const240p(4)+const480p(-8)+const720p(4)
+[State 0, conversion2]
+type=VarSet
+trigger1=1
+fv=1
+value=const720p(-8)
+"#,
+        "",
+    );
+    let path = f.0.join("test.def");
+    let def = fs::read_to_string(&path)
+        .unwrap()
+        .replace("[Info]\n", "[Info]\nlocalcoord=640,480\n");
+    fs::write(path, def).unwrap();
+    let (mut m, mut c) = f.build();
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(
+        m.actors[0].vars.read("fvar", 0).unwrap().number().unwrap(),
+        2.
+    );
+    assert_eq!(
+        m.actors[0].vars.read("fvar", 1).unwrap().number().unwrap(),
+        -4.
+    );
+    assert_eq!(m.stats[0].errors, 0);
+}
+
+#[test]
+fn selfstate_exits_authored_getup_and_returns_control() {
+    let original = fall_fixture("");
+    let common = fs::read_to_string(original.0.join("common.cns")).unwrap();
+    // A separate regression: keep the normal authored knockdown path,
+    // but use SelfState for the recovery exit as shared common CNS files do.
+    let common = common.replace(
+        "[State 5120, completed]\ntype=ChangeState",
+        "[State 5120, completed]\ntype=SelfState",
+    );
+    let cns = fs::read_to_string(original.0.join("test.cns")).unwrap();
+    let f = Fixture::new(&cns, &common);
+    let (mut m, mut c) = f.build_with(&fall_air(), [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    let mut entered_getup = false;
+    let mut left_getup = false;
+    for _ in 0..180 {
+        tick(&mut m, &mut c, [0, 0]);
+        let a = &m.actors[1];
+        if a.state == 5120 {
+            entered_getup = true;
+            assert!(!a.ctrl);
+        } else if entered_getup && a.state == 0 && a.ctrl {
+            left_getup = true;
+            break;
+        }
+    }
+    assert!(
+        entered_getup && left_getup,
+        "SelfState must restore idle and control"
+    );
+    assert_eq!(m.actors[1].anim, 0);
+    assert_eq!(m.stats[1].errors, 0, "{:?}", m.diagnostics);
+}
+
+#[test]
 fn knockdown_bounce_uses_authored_getup_and_character_liedown_time() {
     let f = fall_fixture("");
     let (mut m, mut c) = f.build_with(&fall_air(), [1., 1.]);
@@ -2353,4 +2468,855 @@ fn local_akuma_normals_and_recovery() {
             assert!(defender.contains(&5110) && defender.contains(&5120));
         }
     }
+}
+
+fn guard_fixture(flag: &str, extra: &str) -> Fixture {
+    let cns = COMBAT_CNS.replace(
+        "damage=100,0",
+        &format!("damage=100,7\n{flag}\nguard.pausetime=2,3\nguard.velocity=-1\nairguard.velocity=-1,-2\nguard.hittime=4\nguard.slidetime=3\nguard.ctrltime=2\nairguard.ctrltime=3\ngetpower=75,12\ngivepower=25,8\n{extra}"),
+    ).replace("getpower=75\ngivepower=25\n", "").replace(
+        "[State 200, finish]",
+        "[State 200, block]\ntype=VarSet\ntrigger1=MoveGuarded=1 && MoveContact=1 && !MoveHit\nv=3\nvalue=1\n[State 200, finish]",
+    );
+    let mut common = format!(
+        r#"{COMBAT_COMMON}
+[Statedef 20]
+type=S
+movetype=I
+physics=N
+ctrl=1
+anim=0
+[Statedef 10]
+type=C
+movetype=I
+physics=N
+ctrl=1
+anim=0
+[Statedef 11]
+type=C
+movetype=I
+physics=N
+ctrl=1
+anim=0
+[Statedef 12]
+type=S
+movetype=I
+physics=N
+ctrl=1
+anim=0
+[Statedef 51]
+type=A
+movetype=I
+physics=N
+ctrl=1
+anim=0
+[Statedef 120]
+type=U
+movetype=I
+physics=N
+ctrl=0
+anim=0
+[State 120, crouch]
+type=StateTypeSet
+trigger1=command="holddown" && StateType != A
+statetype=C
+[Statedef 140]
+type=U
+movetype=I
+physics=N
+ctrl=1
+anim=140
+"#
+    );
+    for (state, next, stance) in [(150, 151, 'S'), (152, 153, 'C'), (154, 155, 'A')] {
+        common.push_str(&format!(
+            r#"
+[Statedef {state}]
+type={stance}
+movetype=H
+physics=N
+anim=0
+ctrl=0
+[State reaction, inspect]
+type=VarSet
+trigger1=Time=0
+v=4
+value=GetHitVar(guarded)
+[State reaction, leave]
+type=ChangeState
+trigger1=HitShakeOver
+value={next}
+[Statedef {next}]
+type={stance}
+movetype=H
+physics=N
+anim=0
+ctrl=0
+[State push, recoil]
+type=HitVelSet
+trigger1=Time=0
+x=1
+y=1
+[State push, release]
+type=ChangeState
+trigger1=HitOver
+value=140
+"#
+        ));
+    }
+    common.push_str(
+        &COMBAT_COMMON
+            .replace("5000", "5010")
+            .replace("type=S", "type=C")
+            .replace("anim=5010", "anim=5000"),
+    );
+    common.push_str(
+        &COMBAT_COMMON
+            .replace("5000", "5020")
+            .replace("type=S", "type=A")
+            .replace("anim=5020", "anim=5000"),
+    );
+    let f = Fixture::new(&cns, &common);
+    let cmd = f.0.join("test.cmd");
+    let old = fs::read_to_string(&cmd).unwrap();
+    fs::write(
+        cmd,
+        format!("[Command]\nname=\"holddown\"\ncommand=/$D\n{old}"),
+    )
+    .unwrap();
+    f
+}
+
+fn guard_tick(m: &mut LiveMatch, c: &mut [CommandState; 2], attack: bool, x: i8, y: i8) {
+    c[0].advance(
+        InputFrame {
+            buttons: if attack { button_bit('a') } else { 0 },
+            ..Default::default()
+        },
+        m.actors[0].facing,
+    );
+    c[1].advance(
+        InputFrame {
+            x,
+            y,
+            ..Default::default()
+        },
+        m.actors[1].facing,
+    );
+    m.advance([Some(&c[0]), Some(&c[1])]);
+}
+
+#[test]
+fn guard_uses_chip_reaction_pause_and_contact_without_counting_hits() {
+    let f = guard_fixture("guardflag=MA", "");
+    let air = format!("{COMBAT_AIR}\n[Begin Action 140]\n0,0,0,0,2");
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    guard_tick(&mut m, &mut c, true, 1, 0);
+    assert_eq!(m.actors[1].state, 150, "{:?}", m.diagnostics);
+    assert_eq!(m.actors[1].life, 993);
+    assert_eq!(m.actors[0].combat.pause, 2);
+    assert_eq!(m.actors[1].combat.incoming.shake, 3);
+    assert_eq!(m.actors[1].combat.incoming.ctrl_time, 2);
+    assert_eq!(m.actors[1].combat.incoming.slide, 3);
+    assert_eq!(m.actors[1].combat.incoming.velocity, [-1., 0.]);
+    assert_eq!(m.actors[0].power, 12);
+    assert_eq!(m.actors[1].power, 8);
+    assert_eq!(m.actors[0].combat.count, 0);
+    assert_eq!(m.stats[0].hits, 0);
+    assert_eq!(m.stats[0].blocks, 1);
+    for _ in 0..35 {
+        guard_tick(&mut m, &mut c, false, 0, 0);
+    }
+    assert_eq!(var(&m, 0, 3), 1);
+    assert_eq!(var(&m, 0, 1), 0);
+    assert_eq!(var(&m, 1, 4), 1);
+    assert_eq!(m.actors[1].life, 993);
+    assert_eq!(m.actors[1].state, 0, "{:?}", m.diagnostics);
+    assert!(m.actors[1].position[0] > 20.);
+    assert_eq!(
+        [m.stats[0].errors, m.stats[1].errors],
+        [0, 0],
+        "{:?}",
+        m.diagnostics
+    );
+}
+
+#[test]
+fn guard_flags_match_stance_and_do_not_automatically_block() {
+    let air = format!("{COMBAT_AIR}\n[Begin Action 140]\n0,0,0,0,2");
+    for (flags, x, y, airborne, expect) in [
+        ("H", 1, 0, false, true),
+        ("H", 1, 1, false, false),
+        ("L", 1, 1, false, true),
+        ("L", 1, 0, false, false),
+        ("MA", 1, 0, true, true),
+        ("M", 1, 0, true, false),
+        ("", 1, 0, false, false),
+        ("MA", -1, 0, false, false),
+        ("MA", 0, 0, false, false),
+    ] {
+        let flag = if flags.is_empty() {
+            String::new()
+        } else {
+            format!("guardflag={flags}")
+        };
+        let f = guard_fixture(&flag, "");
+        let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+        m.set_combat(true);
+        if airborne {
+            m.actors[1].state_type = 'a';
+            m.actors[1].position[1] = -10.;
+        }
+        guard_tick(&mut m, &mut c, true, x, y);
+        assert_eq!(
+            m.stats[0].blocks,
+            u64::from(expect),
+            "{flags} {x} {y} {airborne} states {:?}, diagnostics {:?}",
+            m.actors.each_ref().map(|a| a.state),
+            m.diagnostics
+        );
+        assert_eq!(m.stats[0].hits, u64::from(!expect));
+        if expect {
+            assert_eq!(
+                m.actors[1].state,
+                if airborne {
+                    154
+                } else if y > 0 {
+                    152
+                } else {
+                    150
+                }
+            );
+        }
+        assert_eq!(m.actors[1].life, if expect { 993 } else { 900 });
+    }
+}
+
+#[test]
+fn nonlethal_guard_chip_preserves_one_hp() {
+    let f = guard_fixture("guardflag=M", "guard.kill=0");
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    m.actors[1].life = 3;
+    guard_tick(&mut m, &mut c, true, 1, 0);
+    assert_eq!(m.actors[1].life, 1);
+    assert_eq!(m.stats[0].blocks, 1);
+}
+
+#[test]
+#[ignore = "requires authorized Akuma HY DEF/CNS/CMD/AIR via CE_COMPAT_ROOT and CE_COMPAT_DEF"]
+fn local_akuma_guard_and_release() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let def = root.join(std::env::var_os("CE_COMPAT_DEF").unwrap());
+    let manifest = Def::load(&def).unwrap();
+    let air = custom_engine::catalog::resolve(
+        &root,
+        def.parent().unwrap(),
+        manifest.get("files", "anim").unwrap(),
+    )
+    .unwrap();
+    let scripts = CharacterScripts::load(&root, &def, &|| false).unwrap();
+    let bank = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+    let trig = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+    let p = Arc::new(
+        RuntimeProgram::build(
+            &scripts,
+            trig,
+            animations(&Def::load(&air).unwrap()),
+            &|| false,
+        )
+        .unwrap(),
+    );
+    for down in [false, true] {
+        let mut m = LiveMatch::new(
+            [p.clone(), p.clone()],
+            [(-17., 0.), (17., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        );
+        m.set_combat(true);
+        let mut c = [
+            CommandState::new(bank.clone()),
+            CommandState::new(bank.clone()),
+        ];
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        let life = m.actors[1].life;
+        let mut history = vec![];
+        for frame in 0..240 {
+            c[0].advance(
+                InputFrame {
+                    buttons: if frame == 0 { button_bit('x') } else { 0 },
+                    ..Default::default()
+                },
+                m.actors[0].facing,
+            );
+            c[1].advance(
+                InputFrame {
+                    x: if frame < 24 { 1 } else { 0 },
+                    y: i8::from(down && frame < 24),
+                    ..Default::default()
+                },
+                m.actors[1].facing,
+            );
+            m.advance([Some(&c[0]), Some(&c[1])]);
+            if history.last() != Some(&m.actors[1].state) {
+                history.push(m.actors[1].state);
+            }
+        }
+        eprintln!(
+            "Akuma down={down}: defender {history:?}, hits {}, blocks {}, HP {} -> {}, diagnostics {:?}",
+            m.stats[0].hits, m.stats[0].blocks, life, m.actors[1].life, m.diagnostics
+        );
+        assert_eq!(m.stats[0].hits, 0);
+        assert_eq!(m.stats[0].blocks, 1);
+        assert!(history.contains(&if down { 152 } else { 150 }));
+        assert_eq!(m.actors[1].state, 0);
+        assert!(m.actors[1].life > life - 20);
+    }
+}
+
+#[test]
+fn attack_distance_changes_guard_readiness_without_touching_collision() {
+    for (extra, expected) in [("", true), ("guard.dist=10", false)] {
+        let f = guard_fixture("guardflag=M", extra);
+        let p = f.0.join("test.cns");
+        let cns = fs::read_to_string(&p).unwrap();
+        fs::write(&p, format!("{cns}\n[Statedef -2]\n[State -2, proximity]\ntype=VarSet\ntrigger1=1\nv=5\nvalue=InGuardDist")).unwrap();
+        let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+        m.set_combat(true);
+        m.actors[0].position[0] = -60.;
+        m.actors[1].position[0] = 60.;
+        guard_tick(&mut m, &mut c, true, 1, 0);
+        assert_eq!(var(&m, 1, 5), i32::from(expected));
+        assert_eq!(m.actors[1].state, if expected { 120 } else { 20 });
+        assert_eq!(m.actors[1].life, 1000);
+    }
+}
+
+#[test]
+fn asserted_unguardable_and_missing_guard_reactions_do_not_swallow_hits() {
+    for missing in [false, true] {
+        let f = guard_fixture("guardflag=M", "");
+        let cns = f.0.join("test.cns");
+        let common = f.0.join("common.cns");
+        if missing {
+            let text = fs::read_to_string(&common)
+                .unwrap()
+                .replace("[Statedef 150]", "[Statedef 9150]");
+            fs::write(&common, text).unwrap();
+        } else {
+            let text = fs::read_to_string(&cns).unwrap();
+            fs::write(&cns,text.replace("[State 200, strike]","[State 200, no guard]\ntype=AssertSpecial\ntrigger1=1\nflag=unguardable\n[State 200, strike]")).unwrap();
+        }
+        let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+        m.set_combat(true);
+        guard_tick(&mut m, &mut c, true, 1, 0);
+        assert_eq!(m.stats[0].hits, 1, "{:?}", m.diagnostics);
+        assert_eq!(m.stats[0].blocks, 0);
+        assert_eq!(m.actors[1].life, 900);
+    }
+}
+
+#[test]
+fn positive_state_persistence_freezes_during_hitpause() {
+    let cns = COMBAT_CNS.replace(
+        "[State 200, finish]",
+        r#"
+[State 200, ordinary]
+type=VarAdd
+trigger1=1
+v=4
+value=1
+persistent=4
+[State 200, during hitpause]
+type=VarAdd
+trigger1=1
+v=5
+value=1
+persistent=2
+ignorehitpause=1
+[State 200, finish]"#,
+    );
+    let f = Fixture::new(&cns, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(var(&m, 0, 4), 1);
+    assert_eq!(var(&m, 0, 5), 1);
+    for _ in 0..3 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(var(&m, 0, 4), 1);
+    assert_eq!(var(&m, 0, 5), 2);
+    for _ in 0..3 {
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(var(&m, 0, 4), 1);
+    }
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(var(&m, 0, 4), 2);
+}
+
+#[test]
+fn direct_hit_id_chain_and_damage_query_are_not_fabricated() {
+    for (restriction, second_hits) in [
+        ("chainid=42", true),
+        ("chainid=41", false),
+        ("nochainid=42", false),
+        ("affectteam=F", false),
+    ] {
+        let cns = COMBAT_CNS
+            .replace("damage=100,0", "damage=100,0\nid=42")
+            .replace(
+                "[State 200, finish]",
+                &format!(
+                    r#"
+[State 200, follow-up]
+type=HitDef
+trigger1=MoveHit=1
+persistent=0
+attr=S,NA
+id=43
+damage=20,0
+{restriction}
+ground.hittime=5
+[State 200, finish]"#
+                ),
+            );
+        let common = COMBAT_COMMON.replace("[State 5000, recoil]", "[State 5000, id]\ntype=VarSet\ntrigger1=Time=0\nv=7\nvalue=GetHitVar(hitid)\n[State 5000, recoil]");
+        let f = Fixture::new(&cns, &common);
+        let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+        m.set_combat(true);
+        tick(&mut m, &mut c, [button_bit('a'), 0]);
+        assert_eq!(m.actors[1].combat.incoming.id, 42);
+        assert_eq!(m.actors[1].combat.incoming.damage, 100);
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(var(&m, 1, 7), 42);
+        assert_eq!(m.actors[1].combat.incoming.damage, 0);
+        for _ in 0..8 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        assert_eq!(
+            m.actors[1].life,
+            if second_hits { 880 } else { 900 },
+            "{restriction}: {:?}",
+            m.diagnostics
+        );
+        assert_eq!(m.stats[0].hits, if second_hits { 2 } else { 1 });
+    }
+}
+
+#[test]
+#[ignore = "requires local authorized King and Happy Balrog CNS/CMD/AIR and shared common CNS"]
+fn local_happy_balrog_cd_against_king_recovers() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").expect("CE_COMPAT_ROOT"));
+    let load = |relative: &str| {
+        let path = root.join(relative);
+        let manifest = Def::load(&path).unwrap();
+        let air = custom_engine::catalog::resolve(
+            &root,
+            path.parent().unwrap(),
+            manifest.get("files", "anim").unwrap(),
+        )
+        .unwrap();
+        let scripts = CharacterScripts::load(&root, &path, &|| false).unwrap();
+        let bank = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+        let triggers = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+        let program = Arc::new(
+            RuntimeProgram::build(
+                &scripts,
+                triggers,
+                animations(&Def::load(&air).unwrap()),
+                &|| false,
+            )
+            .unwrap(),
+        );
+        (program, bank)
+    };
+    let (king, king_cmd) = load("chars/King-HY/King-HY.def");
+    let (balrog, balrog_cmd) = load("chars/HappyBalrog/HappyBalrog.def");
+    let mut m = LiveMatch::new(
+        [king, balrog],
+        [(-17., 0.), (17., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+    );
+    m.set_combat(true);
+    let mut c = [CommandState::new(king_cmd), CommandState::new(balrog_cmd)];
+    for _ in 0..15 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    tick(&mut m, &mut c, [0, button_bit('c')]);
+    let mut history = Vec::new();
+    let mut attack = Vec::new();
+    for _ in 0..300 {
+        tick(&mut m, &mut c, [0, 0]);
+        if history.last() != Some(&m.actors[0].state) {
+            history.push(m.actors[0].state);
+        }
+        if attack.last() != Some(&m.actors[1].state) {
+            attack.push(m.actors[1].state);
+        }
+    }
+    eprintln!(
+        "Balrog: {attack:?}; King: {history:?}; life {}; ctrl {}; diagnostics {:?}",
+        m.actors[0].life, m.actors[0].ctrl, m.diagnostics
+    );
+    assert!(attack.contains(&300));
+    assert!(m.stats[1].hits > 0);
+    assert!(history.contains(&5120));
+    assert_eq!(m.actors[0].state, 0);
+    assert!(m.actors[0].ctrl);
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+}
+
+#[test]
+fn direct_custom_hit_uses_attacker_states_then_selfstate_returns_to_defender() {
+    let attacker = Fixture::new(
+        &format!(
+            "{}\n{}",
+            COMBAT_CNS.replace("damage=100,0", "damage=100,0\np2stateno=510"),
+            r#"
+[Statedef 510]
+type=A
+movetype=H
+physics=N
+ctrl=0
+[State 510, foreign timeline]
+type=ChangeAnim2
+trigger1=Time=0
+value=8501
+[State 510, extra damage]
+type=LifeAdd
+trigger1=Time=0
+value=-10
+absolute=1
+[State 510, prove timeline]
+type=VarSet
+trigger1=AnimTime=0
+v=6
+value=123
+[State 510, next]
+type=ChangeState
+trigger1=AnimTime=0
+value=8002
+[Statedef 8002]
+type=L
+movetype=H
+physics=N
+[State 8002, return]
+type=SelfState
+trigger1=Time=2
+value=0
+ctrl=1
+anim=0
+"#
+        ),
+        COMBAT_COMMON,
+    );
+    let defender = Fixture::new(
+        &format!(
+            "{COMBAT_CNS}\n{}",
+            r#"
+[Statedef 510]
+[State 510, wrong owner]
+type=VarSet
+trigger1=1
+v=6
+value=-1
+[Statedef -3]
+[State -3, must skip foreign state]
+type=VarAdd
+trigger1=StateNo=510
+v=7
+value=1
+[Statedef -2]
+[State -2, still runs own global state]
+type=VarAdd
+trigger1=StateNo=510
+v=8
+value=1
+"#
+        ),
+        COMBAT_COMMON,
+    );
+    // Deliberately different animation IDs and timing in the two AIR files.
+    let (a, [ca, _]) = attacker.build_with(
+        &format!(
+            "{COMBAT_AIR}\n[Begin Action 8501]\nClsn2Default: 1\nClsn2[0]=-8,-35,8,0\n42,0,0,0,4"
+        ),
+        [1., 1.],
+    );
+    let (b, [_, cb]) = defender.build_with(
+        &format!("{COMBAT_AIR}\n[Begin Action 8501]\n99,0,0,0,-1"),
+        [1., 1.],
+    );
+    let mut m = LiveMatch::new(
+        [a.programs[0].clone(), b.programs[1].clone()],
+        [(-20., 0.), (20., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+    );
+    let mut c = [ca, cb];
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[1].state, 510);
+    assert_eq!(m.actors[1].state_owner, 0);
+    assert_eq!(m.actors[1].life, 900);
+    let (mut foreign_anim, mut followup) = (false, false);
+    for _ in 0..40 {
+        tick(&mut m, &mut c, [0, 0]);
+        let d = &m.actors[1];
+        if d.anim == 8501 {
+            foreign_anim = true;
+            assert_eq!(d.anim_owner, 0);
+            assert_eq!(m.collision_boxes(1, false).count(), 1);
+        }
+        if d.state == 8002 {
+            followup = true;
+            assert_eq!(d.state_owner, 0);
+        }
+    }
+    assert!(foreign_anim && followup);
+    assert_eq!(m.actors[1].life, 890);
+    assert_eq!(
+        (
+            m.actors[1].state,
+            m.actors[1].state_owner,
+            m.actors[1].anim_owner
+        ),
+        (0, 1, 1)
+    );
+    assert!(m.actors[1].ctrl);
+    assert_eq!(var(&m, 1, 6), 123);
+    assert_eq!(var(&m, 1, 7), 0);
+    assert!(var(&m, 1, 8) > 0);
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+}
+
+#[test]
+#[ignore = "requires authorized Infernox and King character scripts and AIR"]
+fn local_infernox_cd_custom_reaction() {
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let load = |relative: &str| {
+        let path = root.join(relative);
+        let manifest = Def::load(&path).unwrap();
+        let air = custom_engine::catalog::resolve(
+            &root,
+            path.parent().unwrap(),
+            manifest.get("files", "anim").unwrap(),
+        )
+        .unwrap();
+        let scripts = CharacterScripts::load(&root, &path, &|| false).unwrap();
+        let bank = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+        let trig = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+        let p = Arc::new(
+            RuntimeProgram::build(
+                &scripts,
+                trig,
+                animations(&Def::load(&air).unwrap()),
+                &|| false,
+            )
+            .unwrap(),
+        );
+        (p, bank)
+    };
+    let (infernox, ic) = load("chars/Infernox-CKOFM/Infernox-CKOFM.def");
+    let (king, kc) = load("chars/King-HY/King-HY.def");
+    let mut m = LiveMatch::new(
+        [infernox, king],
+        [(-17., 0.), (17., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+    );
+    m.set_combat(true);
+    let mut c = [CommandState::new(ic), CommandState::new(kc)];
+    for _ in 0..15 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    m.drain_sound_events().for_each(drop);
+    tick(&mut m, &mut c, [button_bit('c'), 0]);
+    let mut sounds = m.drain_sound_events().collect::<Vec<_>>();
+    let mut attack = Vec::new();
+    let mut reaction = Vec::new();
+    let mut anims = Vec::new();
+    for _ in 0..300 {
+        tick(&mut m, &mut c, [0, 0]);
+        sounds.extend(m.drain_sound_events());
+        let a = &m.actors[0];
+        let b = &m.actors[1];
+        if attack.last() != Some(&a.state) {
+            attack.push(a.state);
+        }
+        if reaction.last() != Some(&(b.state, b.state_owner)) {
+            reaction.push((b.state, b.state_owner));
+        }
+        if anims.last() != Some(&(b.anim, b.anim_owner)) {
+            anims.push((b.anim, b.anim_owner));
+        }
+    }
+    eprintln!(
+        "Infernox {attack:?}, King {reaction:?}, animations {anims:?}, life {}, ctrl {}, diagnostics {:?}",
+        m.actors[1].life, m.actors[1].ctrl, m.diagnostics
+    );
+    assert!(sounds.iter().any(|e| matches!(e, custom_engine::audio::SoundEvent::Play(cue) if cue.owner == 0 && !cue.common && cue.id == (900, 0))), "{sounds:?}");
+    assert!(sounds.iter().any(|e| matches!(e, custom_engine::audio::SoundEvent::Play(cue) if cue.owner == 0 && !cue.common && cue.id == (0, 14))), "{sounds:?}");
+    assert!(attack.contains(&500));
+    assert!(m.stats[0].hits > 0);
+    assert!(reaction.contains(&(510, 0)));
+    assert!(reaction.contains(&(8002, 0)));
+    assert!(anims.contains(&(8501, 0)));
+    assert!(
+        reaction
+            .iter()
+            .any(|&(n, owner)| owner == 1 && matches!(n, 5110 | 5111))
+    );
+    assert!(reaction.contains(&(5120, 1)));
+    assert_eq!(m.actors[1].state, 0);
+    assert!(m.actors[1].ctrl);
+    assert_eq!(m.actors[1].life, m.actors[1].life_max - 20);
+}
+
+#[test]
+fn custom_hit_guard_uses_defender_guard_not_foreign_state() {
+    let f = guard_fixture("guardflag=MA", "p2stateno=510");
+    let air = format!("{COMBAT_AIR}\n[Begin Action 140]\n0,0,0,0,2");
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    // P2's facing is -1; holding right is back.
+    guard_tick(&mut m, &mut c, true, 1, 0);
+    assert_eq!(m.actors[1].state, 150);
+    assert_eq!(m.actors[1].state_owner, 1);
+    assert_eq!(m.actors[1].life, 993);
+    assert_eq!(m.stats[0].blocks, 1);
+    assert_eq!(m.stats[0].hits, 0);
+}
+
+#[test]
+fn custom_hit_can_explicitly_choose_defenders_own_state_program() {
+    let a = Fixture::new(
+        &COMBAT_CNS.replace(
+            "damage=100,0",
+            "damage=100,0\np2stateno=510\np2getp1state=0",
+        ),
+        COMBAT_COMMON,
+    );
+    let b = Fixture::new(
+        &format!(
+            "{COMBAT_CNS}\n[Statedef 510]\ntype=S\nmovetype=H\nphysics=N\n[State 510, proof]\ntype=VarSet\ntrigger1=1\nv=6\nvalue=52"
+        ),
+        COMBAT_COMMON,
+    );
+    let (a, [ca, _]) = a.build_with(COMBAT_AIR, [1., 1.]);
+    let (b, [_, cb]) = b.build_with(COMBAT_AIR, [1., 1.]);
+    let mut m = LiveMatch::new(
+        [a.programs[0].clone(), b.programs[1].clone()],
+        [(-20., 0.), (20., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+    );
+    let mut c = [ca, cb];
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    for _ in 0..5 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!((m.actors[1].state, m.actors[1].state_owner), (510, 1));
+    assert_eq!(var(&m, 1, 6), 52);
+    assert_eq!(m.stats[0].hits, 1);
+}
+
+#[test]
+fn script_play_and_stop_sound_preserve_contact_and_scheduler_order() {
+    use custom_engine::audio::SoundEvent;
+    let cns = COMBAT_CNS
+        .replace(
+            "damage=100,0",
+            "damage=100,0\nhitsound=S2,3\nguardsound=4,5",
+        )
+        .replace(
+            "[State 200, strike]",
+            r#"[State 200, swing]
+type=PlaySnd
+trigger1=time=0
+value=S(1+2),4+5
+channel=31
+volumescale=80
+freqmul=1.5
+pan=10
+loop=1
+lowpriority=1
+[State 200, stop]
+type=StopSnd
+trigger1=time=1
+channel=31
+[State 200, global stop]
+type=StopSnd
+trigger1=time=2
+channel=-1
+[State 200, strike]"#,
+        );
+    let f = Fixture::new(&format!("[Data]\nvolumescale=50\n{cns}"), COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    m.set_audio_view(0., 100.);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    let events = m.drain_sound_events().collect::<Vec<_>>();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let SoundEvent::Play(swing) = events[0] else {
+        panic!()
+    };
+    assert_eq!(
+        (swing.owner, swing.id, swing.channel),
+        (0, (3, 9), Some(31))
+    );
+    assert_eq!((swing.volume, swing.pan, swing.frequency), (40, -10, 1.5));
+    assert!(swing.looped && swing.low_priority && !swing.common);
+    let SoundEvent::Play(hit) = events[1] else {
+        panic!()
+    };
+    assert_eq!(
+        (hit.id, hit.common, hit.volume, hit.pan),
+        ((2, 3), false, 50, 20)
+    );
+    assert_eq!(m.actors[1].life, 900);
+    let mut later = Vec::new();
+    for _ in 0..15 {
+        tick(&mut m, &mut c, [0, 0]);
+        later.extend(m.drain_sound_events());
+    }
+    assert_eq!(
+        later,
+        [
+            SoundEvent::Stop {
+                owner: 0,
+                channel: Some(31)
+            },
+            SoundEvent::StopAll
+        ]
+    );
+}
+
+#[test]
+fn guard_sound_uses_common_bank_and_does_not_play_hit_sound() {
+    use custom_engine::audio::SoundEvent;
+    let f = guard_fixture("guardflag=MA", "hitsound=S1,2\nguardsound=4,5");
+    let air = format!("{COMBAT_AIR}\n[Begin Action 140]\n0,0,0,0,2");
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    guard_tick(&mut m, &mut c, true, 1, 0);
+    let events = m.drain_sound_events().collect::<Vec<_>>();
+    assert_eq!(events.len(), 1);
+    let SoundEvent::Play(sound) = events[0] else {
+        panic!()
+    };
+    assert_eq!((sound.owner, sound.common, sound.id), (0, true, (4, 5)));
+    assert_eq!(m.stats[0].blocks, 1);
 }

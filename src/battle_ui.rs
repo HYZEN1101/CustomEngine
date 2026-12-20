@@ -7,7 +7,7 @@ use crate::{
     preview_ui::sprite_bitmap,
 };
 use custom_engine::{
-    audio::{AudioPlan, AudioSettings},
+    audio::{AudioPlan, AudioSettings, SoundEvent},
     battle::{
         ActionVisuals, BattleLayout, BattleState, FighterAsset, FighterGeometry, Stance,
         VisualInput,
@@ -184,7 +184,7 @@ fn load(
         )?)
     };
     let layout = BattleLayout::parse(prepared.definition(), &stage);
-    let audio = AudioPlan::load(
+    let mut audio = AudioPlan::load(
         &request.root,
         &request.fighters,
         &request.stage,
@@ -282,6 +282,9 @@ fn load(
                 })
         })
         .or_else(|| resolve(&request.root, &request.root, "data/fight.def").ok());
+    if let Some(path) = &fight_path {
+        audio.load_common(&request.root, path);
+    }
     let (round_timing, round_source) = fight_path
         .as_ref()
         .and_then(|path| {
@@ -780,7 +783,11 @@ impl<'a> Workbench<'a> {
                             if let Some(c) = commands {
                                 let mut frame = self.command_frames[i];
                                 frame.buttons |= std::mem::take(&mut self.pending_buttons[i]);
-                                c.advance(frame, s.facing[i]);
+                                let hitpause = self
+                                    .live
+                                    .as_ref()
+                                    .is_some_and(|m| m.actors[i].combat.pause > 0);
+                                c.advance_with_hitpause(frame, s.facing[i], hitpause);
                                 if self.debug && c.new_names().next().is_some() {
                                     let names =
                                         c.new_names().take(8).collect::<Vec<_>>().join(", ");
@@ -804,13 +811,32 @@ impl<'a> Workbench<'a> {
                         let frames = std::array::from_fn(|i| self.command_states[i].as_ref());
                         let old_phase = live.round_phase();
                         let previous_hits = live.actors.each_ref().map(|actor| actor.combat.hits);
+                        let previous_blocks =
+                            live.actors.each_ref().map(|actor| actor.combat.blocks);
                         let previous_life = live.actors.each_ref().map(|actor| actor.life);
+                        live.set_audio_view(
+                            f64::from(s.camera.x),
+                            f64::from(a.stage.localcoord().0 * 0.5 / s.camera.zoom.max(0.001)),
+                        );
                         live.advance(frames);
+                        for event in live.drain_sound_events() {
+                            if let Some(audio) = &mut self.audio {
+                                audio.send(match event {
+                                    SoundEvent::StopAll => AudioCommand::StopAll,
+                                    SoundEvent::Play(cue) => AudioCommand::Play(cue),
+                                    SoundEvent::Stop { owner, channel } => {
+                                        AudioCommand::Stop { owner, channel }
+                                    }
+                                });
+                            }
+                        }
                         for i in 0..2 {
-                            if live.actors[i].combat.hits != previous_hits[i] {
+                            let blocked = live.actors[i].combat.blocks != previous_blocks[i];
+                            if blocked || live.actors[i].combat.hits != previous_hits[i] {
                                 let j = 1 - i;
                                 log.info(format!(
-                                    "HIT P{} -> P{} tick {} damage {} HP {} state {}",
+                                    "{} P{} -> P{} tick {} damage {} HP {} state {}",
+                                    if blocked { "BLOCK" } else { "HIT" },
                                     i + 1,
                                     j + 1,
                                     live.tick,
@@ -891,11 +917,12 @@ impl<'a> Workbench<'a> {
             for offset in 0..=12 {
                 for i in 0..2 {
                     let actor = &live.actors[i];
-                    let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i])
+                    let (Some(program), Some(visuals)) =
+                        (&a.runtime[actor.anim_owner], &a.action_visuals[i])
                     else {
                         continue;
                     };
-                    if visuals.has(actor.anim) {
+                    if actor.anim_owner == i && visuals.has(actor.anim) {
                         continue;
                     }
                     let Some(animation) = program.action(actor.anim) else {
@@ -943,7 +970,8 @@ impl<'a> Workbench<'a> {
             return "";
         };
         let actor = &live.actors[i];
-        let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i]) else {
+        let (Some(program), Some(visuals)) = (&a.runtime[actor.anim_owner], &a.action_visuals[i])
+        else {
             return "ART MISSING";
         };
         let Some(animation) = program.action(actor.anim) else {
@@ -983,8 +1011,8 @@ impl<'a> Workbench<'a> {
             .iter()
             .enumerate()
             .filter_map(|(i, f)| {
-                if let (Some(live), Some(visuals), Some(program)) =
-                    (&self.live, &a.action_visuals[i], &a.runtime[i])
+                if let (Some(live), Some(visuals)) = (&self.live, &a.action_visuals[i])
+                    && let Some(program) = &a.runtime[live.actors[i].anim_owner]
                 {
                     let actor = &live.actors[i];
                     if let Some(animation) = program.action(actor.anim) {
@@ -1246,7 +1274,7 @@ impl<'a> Workbench<'a> {
                         12.,
                         y,
                         &format!(
-                            "P{} ST{} T{} A{} C{} PH{} Y{:.1} V{:.1},{:.1} H{} P{} {}",
+                            "P{} ST{} T{} A{} C{} PH{} Y{:.1} V{:.1},{:.1} H{} B{} P{} {}",
                             i + 1,
                             actor.state,
                             actor.time,
@@ -1257,6 +1285,7 @@ impl<'a> Workbench<'a> {
                             actor.velocity[0],
                             actor.velocity[1],
                             actor.combat.hits,
+                            actor.combat.blocks,
                             actor.combat.pause + actor.combat.incoming.shake,
                             self.artwork_status(i)
                         ),

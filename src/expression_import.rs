@@ -454,6 +454,7 @@ impl ConstantBank {
         // units, not the stage width or sprite size. Unknown names still fail.
         let unit = f64::from(package.local_width) / 320.;
         for (key, value) in [
+            ("size.attack.dist", 160.),
             ("movement.stand.friction.threshold", 2.),
             ("movement.crouch.friction.threshold", 0.),
             ("movement.air.gethit.groundlevel", 10.),

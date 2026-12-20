@@ -496,3 +496,39 @@ fn held_predicates_expire_on_release_even_with_large_default_buffer() {
     run(&mut c, "F+b,N");
     assert!(c.active("motion"));
 }
+
+#[test]
+fn completed_attack_buffer_survives_hitpause_but_held_predicates_follow_release() {
+    let mut c = state(&[
+        ("tap", "a", 15, 1),
+        ("held", "/$B", 1, 1),
+        ("motion", "D,DF,F,b", 12, 2),
+    ]);
+    let back_a = InputFrame {
+        x: -1,
+        buttons: custom_engine::command::button_bit('a'),
+        ..Default::default()
+    };
+    c.advance_with_hitpause(back_a, 1, true);
+    assert!(c.active("tap") && c.active("held"));
+    for _ in 0..8 {
+        c.advance_with_hitpause(InputFrame::default(), 1, true);
+        assert!(c.active("tap"));
+        assert!(!c.active("held"));
+    }
+    c.advance(InputFrame::default(), 1);
+    assert!(
+        c.active("tap"),
+        "one-frame input remains visible on first actionable tick"
+    );
+    c.advance(InputFrame::default(), 1);
+    assert!(!c.active("tap"));
+    c.reset();
+    for (frame, _) in parse_trace("D,DF,F+b").unwrap() {
+        c.advance_with_hitpause(frame, 1, true);
+    }
+    assert!(c.active("motion"));
+    c.advance_with_hitpause(InputFrame::default(), 1, true);
+    c.advance(InputFrame::default(), 1);
+    assert!(c.active("motion"));
+}

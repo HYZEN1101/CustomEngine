@@ -350,6 +350,9 @@ pub struct BattleLayout {
     pub tension: f32,
     pub floor_tension: f32,
     pub vertical_follow: f32,
+    vertical_tension: Option<(f32, f32)>,
+    height: f32,
+    ground: f32,
     width: f32,
     step: f32,
 }
@@ -386,11 +389,19 @@ impl BattleLayout {
         let x2 = player("rightbound", 160. * unit);
         let c1 = bound("boundleft", camera.x);
         let c2 = bound("boundright", camera.x);
-        let y1 = bound("boundhigh", camera.y);
-        let y2 = bound("boundlow", camera.y);
-        let width = stage.localcoord().0;
-        let zoom_out = bound("zoomout", camera.zoom).clamp(0.25, 4.);
-        let zoom_in = bound("zoomin", camera.zoom).clamp(0.25, 4.);
+        let y1 = bound("boundhigh", -25.);
+        let y2 = bound("boundlow", 0.);
+        let (width, height) = stage.localcoord();
+        let zoom_out = bound("zoomout", 1.).clamp(0.25, 4.);
+        let zoom_in = bound("zoomin", 1.).clamp(zoom_out, 4.);
+        let vertical_follow = bound("verticalfollow", 0.2).clamp(-1., 1.);
+        let vertical_tension = (vertical_follow < 0. || def.get("camera", "tensionlow").is_some())
+            .then(|| {
+                (
+                    bound("tensionhigh", 0.).max(0.),
+                    bound("tensionlow", 0.).max(0.),
+                )
+            });
         let margin = |key| finite(def.get("bound", key), 20. * unit).clamp(0., width * 0.24);
         Self {
             spawn: [
@@ -403,16 +414,15 @@ impl BattleLayout {
             ],
             movement_bounds: (x1.min(x2), x1.max(x2)),
             camera_bounds: (c1.min(c2).min(camera.x), c1.max(c2).max(camera.x)),
-            // Grounded workbench never pans below the initial authored floor.
-            camera_y_bounds: (y1.min(y2).min(camera.y), camera.y),
-            zoom_bounds: (
-                zoom_out.min(zoom_in).min(camera.zoom),
-                zoom_out.max(zoom_in).max(camera.zoom),
-            ),
+            camera_y_bounds: (y1.min(y2), y1.max(y2)),
+            zoom_bounds: (zoom_out, zoom_in),
             screen_margins: (margin("screenleft"), margin("screenright")),
             tension: bound("tension", 50. * unit).max(0.),
             floor_tension: bound("floortension", 0.).max(0.),
-            vertical_follow: bound("verticalfollow", 0.2).clamp(0., 1.),
+            vertical_follow,
+            vertical_tension,
+            height,
+            ground: stage.ground(),
             width,
             camera,
             step: 2. * unit,
@@ -451,6 +461,8 @@ impl BattleState {
         state.limit_visual_motion(layout, state.positions);
         state.follow(layout);
         state.camera.y = layout.camera.y;
+        // startzoom is the initial view, not the maximum automatic zoom.
+        state.requested_zoom = layout.zoom_bounds.1;
         state
     }
     /// The requested zoom is clamped to the stage's authored range. Automatic
@@ -469,6 +481,21 @@ impl BattleState {
     pub fn follow(&mut self, layout: BattleLayout) {
         let half = layout.width * 0.5;
         let (ml, mr) = layout.screen_margins;
+        let vertical = self
+            .positions
+            .iter()
+            .zip(self.tracking)
+            .filter(|(_, flags)| flags[1])
+            .fold(
+                (f32::INFINITY, f32::NEG_INFINITY),
+                |(top, bottom), (p, _)| (top.min(p.1), bottom.max(p.1)),
+            );
+        let vertical_fit = match (layout.vertical_tension, vertical) {
+            (Some((top_margin, bottom_margin)), (top, bottom)) if top <= bottom => {
+                layout.height / (bottom - top + top_margin + bottom_margin).max(0.001)
+            }
+            _ => f32::INFINITY,
+        };
         let tracked = self
             .positions
             .iter()
@@ -490,12 +517,29 @@ impl BattleState {
                 } else {
                     f32::INFINITY
                 });
+            // Tension is an authored world-space margin around the tracked
+            // span. It determines when to zoom out, even before an axis is
+            // about to hit the physical screen margin.
+            let tension_fit = layout.width / (gap + 2. * layout.tension).max(0.001);
             let target = self
                 .requested_zoom
+                .min(tension_fit)
+                .min(vertical_fit)
                 .min(fit)
                 .clamp(layout.zoom_bounds.0, layout.zoom_bounds.1);
-            // Open as required to keep tracked roots visible; ease closing.
-            let zoom = target.min(self.camera.zoom + 0.015);
+            // Ease in viewport-width units rather than applying a sudden scale
+            // jump. Keep a hard visibility limit as a safety constraint.
+            let current_width = layout.width / self.camera.zoom;
+            let desired_width = layout.width / target;
+            let next_width = approach_view(
+                current_width,
+                desired_width,
+                layout.width / 320. * 0.2,
+                0.05,
+            );
+            let zoom = (layout.width / next_width)
+                .min(fit)
+                .clamp(layout.zoom_bounds.0, layout.zoom_bounds.1);
             let lower = (b - (half - mr) / zoom).max(layout.camera_bounds.0);
             let upper = (a + (half - ml) / zoom).min(layout.camera_bounds.1);
             let left_reach = ((half - ml) / zoom).min((half / zoom - layout.tension).max(0.));
@@ -509,7 +553,7 @@ impl BattleState {
             };
             // Ease ordinary scrolling, but never let easing clip a root
             // which can be framed within the actual screen margins.
-            let eased = self.camera.x + (desired - self.camera.x) * 0.25;
+            let eased = approach_view(self.camera.x, desired, layout.width / 320. * 0.1, 0.05);
             self.camera.x = if lower <= upper {
                 eased.clamp(lower, upper)
             } else {
@@ -517,23 +561,15 @@ impl BattleState {
             };
             self.camera.zoom = zoom;
         }
-        let highest = self
-            .positions
-            .iter()
-            .zip(self.tracking)
-            .filter(|(_, flags)| flags[1])
-            .map(|(p, _)| p.1)
-            .reduce(f32::min);
-        if let Some(y) = highest {
-            let lift = (-y - layout.floor_tension).max(0.) * layout.vertical_follow;
-            let target =
-                (layout.camera.y - lift).clamp(layout.camera_y_bounds.0, layout.camera_y_bounds.1);
-            let diff = target - self.camera.y;
-            self.camera.y = if diff.abs() < 0.01 {
-                target
+        let (highest, lowest) = vertical;
+        if highest <= lowest {
+            let target = if let Some((top_margin, _)) = layout.vertical_tension {
+                highest - top_margin + layout.ground / self.camera.zoom
             } else {
-                self.camera.y + diff * 0.25
-            };
+                (highest + layout.floor_tension) * layout.vertical_follow.max(0.)
+            }
+            .clamp(layout.camera_y_bounds.0, layout.camera_y_bounds.1);
+            self.camera.y = approach_view(self.camera.y, target, layout.width / 320. * 0.5, 0.05);
         }
     }
     fn limit_visual_motion(&mut self, layout: BattleLayout, previous: [(f32, f32); 2]) {
@@ -561,7 +597,14 @@ impl BattleState {
             self.camera.x = (self.camera.x + f32::from(input.camera_x.clamp(-1, 1)) * layout.step)
                 .clamp(layout.camera_bounds.0, layout.camera_bounds.1);
             self.camera.y = (self.camera.y + f32::from(input.camera_y.clamp(-1, 1)) * layout.step)
-                .clamp(layout.camera_y_bounds.0, layout.camera_y_bounds.1);
+                .clamp(
+                    layout.camera_y_bounds.0,
+                    layout
+                        .camera_y_bounds
+                        .1
+                        .min(layout.camera.y)
+                        .max(layout.camera_y_bounds.0),
+                );
         } else {
             self.follow(layout);
         }
@@ -599,6 +642,14 @@ impl BattleState {
             self.advance_view(scene, layout, input, [[true; 2]; 2]);
         }
     }
+}
+
+/// Approach a view target smoothly without overshooting. The small linear
+/// component avoids an indefinitely decaying subpixel tail.
+fn approach_view(current: f32, target: f32, minimum: f32, factor: f32) -> f32 {
+    let distance = target - current;
+    let step = (distance.abs() * factor + minimum).min(distance.abs());
+    current + step.copysign(distance)
 }
 
 /// A screen-separation constraint is physics, not camera feedback. Trim

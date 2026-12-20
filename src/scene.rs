@@ -124,7 +124,8 @@ impl Animation {
 
     pub fn anim_time(&self, tick: u64) -> i32 {
         if self.held {
-            return -(self.duration.saturating_sub(tick).clamp(1, i32::MAX as u64) as i32);
+            // Infinite actions have a legacy total time of -1.
+            return tick.saturating_add(1).min(i32::MAX as u64) as i32;
         }
         -(self
             .duration
@@ -575,6 +576,8 @@ mod tests {
         assert_eq!(full_loop.trigger_tick(3), 1);
         let held = &actions[&3];
         assert_eq!(held.trigger_tick(100), 100);
+        assert_eq!(held.anim_time(0), 1);
+        assert_eq!(held.anim_time(100), 101);
         assert_eq!(held.frame_index_at(100), 1);
     }
 

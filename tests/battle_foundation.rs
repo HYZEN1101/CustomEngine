@@ -408,7 +408,7 @@ fn camera_tension_and_vertical_follow_never_rewrite_world_axes() {
     assert_eq!(s.camera.x, 0., "no center tracking within tension");
     s.positions = [(-20., -70.), (140., 0.)];
     let positions = s.positions;
-    for _ in 0..30 {
+    for _ in 0..180 {
         s.advance_view(&scene, layout, VisualInput::default(), [[true; 2]; 2]);
     }
     assert!((s.camera.x - 30.).abs() < 0.01);
@@ -444,6 +444,60 @@ fn camera_tension_and_vertical_follow_never_rewrite_world_axes() {
     s.zoom_by(layout, 0.5);
     assert_eq!(s.positions, before);
     assert_ne!(s.positions, positions);
+}
+
+#[test]
+fn automatic_zoom_uses_tension_and_can_close_beyond_start_zoom() {
+    let d = Def::parse(
+        "[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[PlayerInfo]\np1startx=-30\np2startx=30\nleftbound=-500\nrightbound=500\n[Camera]\nboundleft=-200\nboundright=200\nboundhigh=-200\nstartzoom=0.8\nzoomin=1.25\nzoomout=0.6\ntension=50\n[BG back]\nspriteno=0,0",
+    );
+    let scene = scene(&d, |_| Ok(solid(1, 1, (0, 0), [0, 0, 0, 255])));
+    let layout = BattleLayout::parse(&d, &scene);
+    let mut state = BattleState::new(&scene, layout);
+    assert!((state.camera.zoom - 0.8).abs() < 0.001);
+    for _ in 0..180 {
+        state.advance_view(&scene, layout, VisualInput::default(), [[true; 2]; 2]);
+    }
+    assert!((state.camera.zoom - 1.25).abs() < 0.001);
+    state.positions = [(-150., 0.), (150., 0.)];
+    let before = state.positions;
+    for _ in 0..180 {
+        state.advance_view(&scene, layout, VisualInput::default(), [[true; 2]; 2]);
+    }
+    assert!((state.camera.zoom - 0.8).abs() < 0.001);
+    assert_eq!(state.positions, before);
+}
+
+#[test]
+fn vertical_tension_can_zoom_to_track_high_and_low_roots() {
+    let d = Def::parse(
+        "[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[PlayerInfo]\np1startx=-30\np2startx=30\nleftbound=-500\nrightbound=500\n[Camera]\nboundleft=-200\nboundright=200\nboundhigh=-250\nboundlow=0\nzoomin=1\nzoomout=0.5\ntensionhigh=40\ntensionlow=20\n[BG back]\nspriteno=0,0",
+    );
+    let scene = scene(&d, |_| Ok(solid(1, 1, (0, 0), [0, 0, 0, 255])));
+    let layout = BattleLayout::parse(&d, &scene);
+    let mut state = BattleState::new(&scene, layout);
+    state.positions[0].1 = -300.;
+    let positions = state.positions;
+    for _ in 0..240 {
+        state.advance_view(&scene, layout, VisualInput::default(), [[true; 2]; 2]);
+    }
+    assert!(
+        (state.camera.zoom - 2. / 3.).abs() < 0.001,
+        "{:?}",
+        state.camera
+    );
+    assert!((state.camera.y + 40.).abs() < 0.01, "{:?}", state.camera);
+    assert_eq!(state.positions, positions);
+    for _ in 0..240 {
+        state.advance_view(
+            &scene,
+            layout,
+            VisualInput::default(),
+            [[true, false], [true, true]],
+        );
+    }
+    assert!((state.camera.zoom - 1.).abs() < 0.001);
+    assert_eq!(state.positions, positions);
 }
 
 #[test]

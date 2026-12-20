@@ -231,3 +231,52 @@ character values still take precedence. The user-provided Akuma HY script
 regression confirms five standing attacks, roll, four crouching attacks, and
 authored CD/sweep recovery. This does not implement special-move projectiles,
 helpers, throws, audiovisual effects, or all other missing controllers.
+
+### Phase 4F3 guarding (0.4.17)
+
+Behavior was cross-checked against both local reference engines: attack
+proximity and guard readiness are separate; ordinary hit feedback is distinct
+from guard contact. The engine requests existing authored guard states, stores
+independent guard reaction fields, and automatically leaves state 140 once
+its finite animation completes. Guarded direct strikes do not trigger fall
+or increment normal hit counts. Default guard distance follows the character's
+local coordinate scale. Character content is read-only. This phase covers
+two-root direct strikes, not projectile/helper attacks, guard-impact effects,
+complete KO handling, reversal/priority or custom hit-state ownership.
+
+### 0.4.19: root-owned SelfState
+
+The King/Happy Balrog test recording showed King stuck in state 5120 with control disabled. The supplied common CNS uses SelfState for its animation-complete exit. Previously this controller was classified as unsupported. Both reference engines implement SelfState as a return to the actor’s own state definitions (Unleashed sctrl.c, Ikemen bytecode.go and char.go). Our two-root runtime now executes it through the same validated state-request path as ChangeState, with a distinct operation for future custom-state ownership. The regression uses an independent authored knockdown/get-up fixture; King’s own DEF and AIR were not supplied.
+
+### 0.4.20: camera and real roster recovery
+
+The supplied King and Happy Balrog scripts plus the screenpack common CNS reproduce a successful CD attack (Balrog state 300, 100 damage) and King returning from 5120 to state 0. Const240p/480p/720p are evaluated from the authored local width divided by 320/640/1280 respectively (Unleashed trigger.c, Ikemen char.go constp). The battle camera now treats startzoom as the initial zoom, uses authored horizontal tension when framing and vertical tension mode when enabled, and eases view motion without modifying the simulation axes. This is a bounded independent camera algorithm, not exact legacy edge timing; stage-specific artwork, parallax, or unusually authored zoom bounds still need a real stage comparison.
+
+### 0.4.21: legacy hires background camera units
+
+The supplied green power yg stage DEF uses hires=1 and delta=2,2 for terrain and animated effects. Both reference engines (Unleashed camera.c Stage_UpdateBgCamera and bg.c Bg_SetCamera; Ikemen stage.go background drawing) account for half-density BG displacement in these stages. Previously only sprite positions and sizes were halved, so camera-relative floor displacement was twice the fighter displacement. The shared CPU/native projection now scales BG delta and window motion consistently. Non-hires stages retain their existing projection. Subpixel rounding, explicit stage scale overrides, and exact camera/zoom behavior remain incomplete; the actual stage archive was not available for pixel comparison.
+
+### 0.4.22: direct custom hit states
+
+Infernox state 500 declares P2stateno=510, so disabling all custom HitDefs prevented contact. Unleashed playerstate.c and sctrl.c distinguish custom state assignment, ChangeState, SelfState and ChangeAnim2. Ikemen char.go and bytecode.go likewise distinguish state program and animation owner. This implementation supports direct root opponent reactions (not P1stateno/throws/projectiles), default P2GetP1State, explicit own-state reactions, separate controller persistence, preserved own -2, and foreign AIR against the defender’s own sprite archive. A local Infernox/King regression exercises 500 -> (510,8002) -> King’s 5110/5111,5120,0 and 20 life lost (50 authored damage with attack=20, plus 10 absolute LifeAdd). Helpers, pause controllers, effects, custom target binding, and cross-localcoord foreign physics are still incomplete.
+
+### 0.4.23: direct combat sound
+
+The CNS scheduler queues bounded, ordered sound requests to the existing
+asynchronous audio worker. Character SND is the acting root's archive;
+F-prefixed sound references resolve the motif fight.def's common.snd.
+Unprefixed PlaySnd selects the character archive, while unprefixed HitDef
+hit/guard references select the common archive. Negative groups suppress
+the cue. The original combat state and damage calculation do not depend on
+sound availability. Channel -1 uses a separate bounded automatic pool;
+StopSnd -1 stops both roots' effects, not the streaming stage BGM.
+
+Reference behavior checked against the legacy PlaySnd/StopSnd and direct
+contact control flow and IKEMEN's equivalent sound handling. Exact sound
+timing is not frame-identical: cold decoding and the device playback queue
+are asynchronous. Frequency playback uses bounded nearest-sample stepping,
+initial pan uses the last camera position, legacy volume is evaluated but
+does not set gain (volumescale does), and gain is capped at 100% for safety.
+Sound playback after a state transition is not yet affected by helper
+ownership or time-freeze controllers. SndPan, SoundVar, lifebar/system
+announcer cues, KO echoes and helper/projectile sounds are not implemented.

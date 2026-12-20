@@ -1,8 +1,9 @@
 //! Bounded, opt-in two-root-character runtime. Opt-in direct-root combat; no helper simulation.
 use crate::{
+    audio::{CHANNELS_PER_OWNER, PlaySound, SoundEvent, SoundRef},
     battle::limit_outward_motion,
     collision::WorldBox,
-    combat::{Attr, Combat, FallData, Filter, GetHit, Hit, HitFlags},
+    combat::{Attr, Combat, FallData, Filter, GetHit, GuardData, Hit, HitFlags},
     command::CommandState,
     expression::{Context, EvalError, Evaluator, Program, Value, compile},
     expression_import::{CompiledTriggers, Variables},
@@ -110,10 +111,70 @@ struct Entry {
     types: [Option<char>; 3],
 }
 #[derive(Debug)]
+struct SoundRefPlan {
+    common: bool,
+    group: Param,
+    number: Param,
+}
+impl SoundRefPlan {
+    fn parse(raw: &str, default_common: bool, params: &mut Params) -> Result<Self> {
+        let raw = raw.trim();
+        let (common, raw) = match raw.as_bytes().first() {
+            Some(b'f' | b'F') => (true, &raw[1..]),
+            Some(b's' | b'S') => (false, &raw[1..]),
+            _ => (default_common, raw),
+        };
+        let (group, number) = pair(raw).ok_or_else(|| err("Expected sound group, number"))?;
+        Ok(Self {
+            common,
+            group: params.add(group)?,
+            number: params.add(number)?,
+        })
+    }
+    fn evaluate(&self, val: &mut impl FnMut(Param) -> Result<Value>) -> Result<Option<SoundRef>> {
+        let group = val(self.group)?.integer()?;
+        let number = val(self.number)?.integer()?;
+        Ok(match (u32::try_from(group), u32::try_from(number)) {
+            (Ok(group), Ok(number)) => Some(SoundRef {
+                common: self.common,
+                id: (group, number),
+            }),
+            _ => None,
+        })
+    }
+}
+#[derive(Debug)]
+struct SoundPlan {
+    reference: SoundRefPlan,
+    channel: Option<Param>,
+    legacy_volume: Option<Param>,
+    volume: Option<Param>,
+    pan: Option<Param>,
+    absolute: bool,
+    freq: Option<Param>,
+    looped: Option<Param>,
+    low_priority: Option<Param>,
+}
+#[derive(Debug)]
 struct HitPlan {
+    sounds: [Option<SoundRefPlan>; 2],
     attr: Attr,
+    id: Option<Param>,
+    chain_id: Option<Param>,
+    no_chain: [Option<Param>; 2],
+    affects_enemy: bool,
     flags: HitFlags,
     damage: Option<Param>,
+    guard_flags: HitFlags,
+    guard_damage: Option<Param>,
+    guard_pause: [Option<Param>; 2],
+    guard_velocity: [[Option<Param>; 2]; 2],
+    guard_time: Option<Param>,
+    guard_slide: Option<Param>,
+    guard_ctrl: [Option<Param>; 2],
+    guard_power: [Option<Param>; 2],
+    guard_kill: Option<Param>,
+    guard_dist: Option<Param>,
     pause: [Option<Param>; 2],
     velocity: [[Option<Param>; 2]; 2],
     time: [Option<Param>; 2],
@@ -135,7 +196,7 @@ struct HitPlan {
     power: [Option<Param>; 2],
     yaccel: Option<Param>,
     custom: [Option<Param>; 2],
-    // Throw-style state ownership is deferred.
+    p2_get_p1_state: Option<Param>,
 }
 fn hit_anim(raw: &str) -> Result<i32> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -177,7 +238,10 @@ fn hit_pair(raw: Option<&str>, params: &mut Params) -> Result<[Option<Param>; 2]
 #[derive(Debug)]
 enum Op {
     State(Param, Option<Param>, Option<Param>),
+    SelfState(Param, Option<Param>, Option<Param>),
     Anim(Param, Option<Param>),
+    Anim2(Param, Option<Param>),
+    LifeAdd(Param, Option<Param>, Option<Param>),
     Ctrl(Param),
     Var(&'static str, Param, Param, bool),
     VarRange(&'static str, Option<Param>, Option<Param>, Param),
@@ -186,6 +250,8 @@ enum Op {
     VelMul([Option<Param>; 2]),
     Gravity,
     HitDef(Box<HitPlan>),
+    PlaySnd(Box<SoundPlan>),
+    StopSnd(Param),
     HitFilter(bool, [Option<Attr>; 2], Option<Param>),
     HitVel([Option<Param>; 2]),
     HitFallSet(Option<Param>, [Option<Param>; 2]),
@@ -194,6 +260,7 @@ enum Op {
     PosFreeze(Option<Param>),
     PowerAdd(Param),
     MoveHitReset,
+    AttackDist(Param),
     Turn,
     PlayerPush(Param),
     ScreenBound(Option<Param>, [Option<Param>; 2]),
@@ -212,6 +279,10 @@ const NO_BRAKE: u16 = 32;
 const NO_AIRJUMP: u16 = 64;
 const NO_KEYS: u16 = 128;
 const INTRO: u16 = 256;
+const NO_STAND_GUARD: u16 = 512;
+const NO_CROUCH_GUARD: u16 = 1024;
+const NO_AIR_GUARD: u16 = 2048;
+const UNGUARDABLE: u16 = 4096;
 fn movement_flag(s: &str) -> u16 {
     match s.trim().to_ascii_lowercase().as_str() {
         "nowalk" => NO_WALK,
@@ -223,6 +294,10 @@ fn movement_flag(s: &str) -> u16 {
         "noairjump" => NO_AIRJUMP,
         "nohardcodedkeys" => NO_KEYS,
         "intro" => INTRO,
+        "nostandguard" => NO_STAND_GUARD,
+        "nocrouchguard" => NO_CROUCH_GUARD,
+        "noairguard" => NO_AIR_GUARD,
+        "unguardable" => UNGUARDABLE,
         _ => 0,
     }
 }
@@ -292,6 +367,7 @@ struct PhysicsProfile {
     gravity: f64,
     airjumps: u32,
     airjump_height: f64,
+    attack_dist: f64,
     friction: [f64; 2],
     threshold: [f64; 2],
     // Local axis widths (back, front), ground then air.
@@ -312,6 +388,7 @@ impl PhysicsProfile {
             gravity: get("movement.yaccel", 0.44, -1000., 1000.),
             airjumps: get("movement.airjump.num", 0., 0., 255.) as u32,
             airjump_height: get("movement.airjump.height", 35., 0., 10000.),
+            attack_dist: get("size.attack.dist", 160., 0., 100000.),
             friction: [
                 get("movement.stand.friction", 0.85, -16., 16.),
                 get("movement.crouch.friction", 0.82, -16., 16.),
@@ -347,6 +424,7 @@ pub struct RuntimeProgram {
     pub triggers: Arc<CompiledTriggers>,
     character_name: Option<Arc<str>>,
     author_name: Option<Arc<str>>,
+    local_width: f64,
     physics: PhysicsProfile,
     params: Params,
     states: BTreeMap<i32, State>,
@@ -370,6 +448,7 @@ impl RuntimeProgram {
             physics: PhysicsProfile::load(&triggers),
             character_name: scripts.character_name.as_deref().map(Arc::from),
             author_name: scripts.author_name.as_deref().map(Arc::from),
+            local_width: f64::from(scripts.local_width),
             triggers,
             params: Params::default(),
             states: BTreeMap::new(),
@@ -457,7 +536,7 @@ impl RuntimeProgram {
                 let get = |k| f.get(s, k);
                 let ty = get("type").unwrap_or("").trim().to_ascii_lowercase();
                 let persistent = get("persistent")
-                    .map(|s| s.trim().parse::<u32>())
+                    .map(|s| s.trim().parse::<i32>())
                     .transpose();
                 let op = (|| -> Result<Op> {
                     let mut optional = |key| get(key).map(|x| p.params.add(x)).transpose();
@@ -467,9 +546,23 @@ impl RuntimeProgram {
                             optional("ctrl")?,
                             optional("anim")?,
                         ),
+                        "selfstate" => Op::SelfState(
+                            optional("value")?.ok_or_else(|| err("Missing state value"))?,
+                            optional("ctrl")?,
+                            optional("anim")?,
+                        ),
                         "changeanim" => Op::Anim(
                             optional("value")?.ok_or_else(|| err("Missing animation value"))?,
                             optional("elem")?,
+                        ),
+                        "changeanim2" => Op::Anim2(
+                            optional("value")?.ok_or_else(|| err("Missing animation value"))?,
+                            optional("elem")?,
+                        ),
+                        "lifeadd" => Op::LifeAdd(
+                            optional("value")?.ok_or_else(|| err("Missing life value"))?,
+                            optional("kill")?,
+                            optional("absolute")?,
                         ),
                         "ctrlset" => {
                             Op::Ctrl(optional("value")?.ok_or_else(|| err("Missing ctrl value"))?)
@@ -530,29 +623,98 @@ impl RuntimeProgram {
                             [optional("x")?, optional("y")?],
                         ),
                         "velmul" => Op::VelMul([optional("x")?, optional("y")?]),
+                        "playsnd" => {
+                            let reference = SoundRefPlan::parse(
+                                get("value").ok_or_else(|| err("Missing PlaySnd value"))?,
+                                false,
+                                &mut p.params,
+                            )?;
+                            let mut optional = |key| get(key).map(|x| p.params.add(x)).transpose();
+                            Op::PlaySnd(Box::new(SoundPlan {
+                                reference,
+                                channel: optional("channel")?,
+                                legacy_volume: optional("volume")?,
+                                volume: optional("volumescale")?,
+                                absolute: get("abspan").is_some(),
+                                pan: if get("abspan").is_some() {
+                                    optional("abspan")?
+                                } else {
+                                    optional("pan")?
+                                },
+                                freq: optional("freqmul")?,
+                                looped: optional("loop")?,
+                                low_priority: optional("lowpriority")?,
+                            }))
+                        }
+                        "stopsnd" => Op::StopSnd(
+                            optional("channel")?.ok_or_else(|| err("Missing StopSnd channel"))?,
+                        ),
                         "hitdef" => {
                             let attr =
                                 Attr::parse(get("attr").ok_or_else(|| err("Missing HitDef attr"))?)
                                     .ok_or_else(|| err("Invalid HitDef attr"))?;
                             let flags = HitFlags::parse(get("hitflag").unwrap_or("MAF"))
                                 .ok_or_else(|| err("Invalid HitDef hitflag"))?;
-                            let damage = hit_pair(get("damage"), &mut p.params)?[0];
+                            let [damage, guard_damage] = hit_pair(get("damage"), &mut p.params)?;
+                            let guard_flags = HitFlags::parse(get("guardflag").unwrap_or(""))
+                                .ok_or_else(|| err("Invalid HitDef guardflag"))?;
+                            let guard_pause = hit_pair(get("guard.pausetime"), &mut p.params)?;
+                            let guard_velocity = [
+                                hit_pair(get("guard.velocity"), &mut p.params)?,
+                                hit_pair(get("airguard.velocity"), &mut p.params)?,
+                            ];
                             let pause = hit_pair(get("pausetime"), &mut p.params)?;
+                            let no_chain = hit_pair(get("nochainid"), &mut p.params)?;
+                            let affects_enemy = match get("affectteam")
+                                .unwrap_or("E")
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "e" | "b" => true,
+                                "f" => false,
+                                _ => return Err(err("Invalid HitDef affectteam")),
+                            };
                             let velocity = [
                                 hit_pair(get("ground.velocity"), &mut p.params)?,
                                 hit_pair(get("air.velocity"), &mut p.params)?,
                             ];
-                            let power = [
-                                hit_pair(get("getpower"), &mut p.params)?[0],
-                                hit_pair(get("givepower"), &mut p.params)?[0],
-                            ];
+                            let [getpower, guard_getpower] =
+                                hit_pair(get("getpower"), &mut p.params)?;
+                            let [givepower, guard_givepower] =
+                                hit_pair(get("givepower"), &mut p.params)?;
+                            let power = [getpower, givepower];
+                            // A bad sound expression must not discard an otherwise usable hit.
+                            let sounds = ["hitsound", "guardsound"].map(|key| {
+                                get(key).and_then(|raw| {
+                                    SoundRefPlan::parse(raw, true, &mut p.params).ok()
+                                })
+                            });
                             let mut optional = |key| get(key).map(|x| p.params.add(x)).transpose();
                             let anim = hit_anim(get("animtype").unwrap_or("light"))?;
                             let ty = hit_type(get("ground.type").unwrap_or("high"))?;
                             Op::HitDef(Box::new(HitPlan {
+                                sounds,
                                 attr,
+                                id: optional("id")?,
+                                chain_id: optional("chainid")?,
+                                no_chain,
+                                affects_enemy,
                                 flags,
                                 damage,
+                                guard_flags,
+                                guard_damage,
+                                guard_pause,
+                                guard_velocity,
+                                guard_time: optional("guard.hittime")?,
+                                guard_slide: optional("guard.slidetime")?,
+                                guard_ctrl: [
+                                    optional("guard.ctrltime")?,
+                                    optional("airguard.ctrltime")?,
+                                ],
+                                guard_power: [guard_getpower, guard_givepower],
+                                guard_kill: optional("guard.kill")?,
+                                guard_dist: optional("guard.dist")?,
                                 pause,
                                 velocity,
                                 power,
@@ -598,6 +760,7 @@ impl RuntimeProgram {
                                 numhits: optional("numhits")?,
                                 yaccel: optional("yaccel")?,
                                 custom: [optional("p1stateno")?, optional("p2stateno")?],
+                                p2_get_p1_state: optional("p2getp1state")?,
                             }))
                         }
                         "hitby" | "nothitby" => {
@@ -630,6 +793,9 @@ impl RuntimeProgram {
                             optional("value")?.ok_or_else(|| err("Missing power value"))?,
                         ),
                         "movehitreset" => Op::MoveHitReset,
+                        "attackdist" => Op::AttackDist(
+                            optional("value")?.ok_or_else(|| err("Missing attack distance"))?,
+                        ),
                         "gravity" => Op::Gravity,
                         "turn" => Op::Turn,
                         "playerpush" => Op::PlayerPush(
@@ -676,7 +842,18 @@ impl RuntimeProgram {
                     }
                     (Ok(op), Ok(value)) => {
                         p.supported += 1;
-                        (op, value.unwrap_or(1))
+                        (
+                            op,
+                            if n < 0 {
+                                1
+                            } else {
+                                match value.unwrap_or(1) {
+                                    i if i <= 0 => 0,
+                                    i @ 1..=128 => i as u32,
+                                    _ => 1,
+                                }
+                            },
+                        )
                     }
                     _ => {
                         p.invalid += 1;
@@ -689,7 +866,9 @@ impl RuntimeProgram {
                     line: s.line,
                     op,
                     persistent,
-                    ignore_pause: get("ignorehitpause").is_some_and(|s| s.trim() == "1"),
+                    ignore_pause: get("ignorehitpause")
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .is_some_and(|n| n != 0),
                 });
             }
             p.states
@@ -726,7 +905,9 @@ impl RuntimeProgram {
         }
         for &id in &state.controllers {
             match self.controllers[id].op {
-                Op::Anim(param, _) | Op::State(_, _, Some(param)) => add(param),
+                Op::Anim(param, _)
+                | Op::State(_, _, Some(param))
+                | Op::SelfState(_, _, Some(param)) => add(param),
                 _ => {}
             }
         }
@@ -767,6 +948,10 @@ impl RuntimeProgram {
 #[derive(Debug)]
 pub struct Actor {
     pub state: i32,
+    /// Program providing the current positive StateDef.
+    pub state_owner: usize,
+    /// AIR timeline owner; sprite artwork always belongs to the actor.
+    pub anim_owner: usize,
     pub previous: i32,
     pub time: u64,
     pub anim: i32,
@@ -812,10 +997,12 @@ fn constant(p: &RuntimeProgram, key: &str, default: i32) -> i32 {
         .unwrap_or(default)
 }
 impl Actor {
-    fn new(p: &RuntimeProgram, position: [f64; 2], facing: i8, anim: i32) -> Self {
+    fn new(p: &RuntimeProgram, position: [f64; 2], facing: i8, anim: i32, owner: usize) -> Self {
         let life_max = constant(p, "data.life", 1000).max(1);
         Self {
             state: 0,
+            state_owner: owner,
+            anim_owner: owner,
             previous: 0,
             time: 0,
             anim,
@@ -869,10 +1056,11 @@ impl Actor {
     pub fn render_elapsed(&self) -> u64 {
         self.display_elapsed
     }
-    fn animation(&mut self, id: i32, elapsed: u64) {
+    fn animation(&mut self, id: i32, elapsed: u64, owner: usize) {
         // Any authored animation selection wins over compatibility recovery.
         self.idle_recovery_pending = false;
         self.anim = id;
+        self.anim_owner = owner;
         self.anim_elapsed = elapsed;
         self.display_elapsed = elapsed;
     }
@@ -882,9 +1070,27 @@ struct LiveContext<'a> {
     programs: &'a [Arc<RuntimeProgram>; 2],
     commands: [Option<&'a CommandState>; 2],
     scales: [f64; 2],
+    audio_view: (f64, f64),
+    sound_events: &'a mut Vec<SoundEvent>,
     tick: u64,
     initializing: bool,
     round_state: i32,
+}
+fn queue_sound(events: &mut Vec<SoundEvent>, event: SoundEvent) {
+    // Preserve scheduler order, including global stops and simultaneous contacts.
+    if events.len() < 128 {
+        events.push(event);
+    }
+}
+fn character_volume(program: &RuntimeProgram) -> f64 {
+    program
+        .triggers
+        .constants
+        .get("data.volumescale")
+        .and_then(|v| v.number().ok())
+        .unwrap_or(100.)
+        .max(0.)
+        / 100.
 }
 impl Context for LiveContext<'_> {
     fn query(&mut self, entity: u32, name: &str, args: &[Value]) -> Result<Value> {
@@ -895,7 +1101,7 @@ impl Context for LiveContext<'_> {
             .ok_or_else(|| err("Entity unavailable"))?;
         let b = &self.actors[1 - i];
         let p = &self.programs[i];
-        let action = p.actions.get(&a.anim);
+        let action = self.programs[a.anim_owner].actions.get(&a.anim);
         if name == "hitdefattr" && a.combat.enabled {
             let mut text = Vec::new();
             for arg in args {
@@ -914,6 +1120,18 @@ impl Context for LiveContext<'_> {
             let arg = &args[0];
             return match name {
                 "var" | "fvar" | "sysvar" | "sysfvar" => a.vars.read(name, arg.integer()?),
+                // These legacy conversion triggers express a reference-resolution
+                // distance in the character's authored coordinate system.
+                "const240p" | "const480p" | "const720p" => {
+                    let reference_width = match name {
+                        "const240p" => 320.,
+                        "const480p" => 640.,
+                        _ => 1280.,
+                    };
+                    Ok(Value::Float(
+                        arg.number()? * p.local_width / reference_width,
+                    ))
+                }
                 "gethitvar" if a.combat.enabled => {
                     let Value::Text(k) = arg else {
                         return Err(err("Expected GetHitVar field"));
@@ -927,7 +1145,13 @@ impl Context for LiveContext<'_> {
                         "hitshaketime" => int(h.shake.into()),
                         "hittime" => Value::Int(h.time),
                         "slidetime" => int(h.slide.into()),
-                        "ctrltime" => Value::Int(h.time.max(0)),
+                        "ctrltime" => {
+                            if h.guarded {
+                                int(h.ctrl_time.into())
+                            } else {
+                                Value::Int(h.time.max(0))
+                            }
+                        }
                         "animtype" => Value::Int(h.anim),
                         "groundtype" => Value::Int(h.ground_type),
                         "airtype" => Value::Int(h.air_type),
@@ -943,7 +1167,7 @@ impl Context for LiveContext<'_> {
                         "recovertime" => int(h.down_remaining.into()),
                         "hitcount" => Value::Int(h.count),
                         "hitid" => Value::Int(h.id),
-                        "guarded" => Value::Int(0),
+                        "guarded" => Value::Int(h.guarded as i32),
                         _ => return Err(err(format!("Unavailable GetHitVar: {k}"))),
                     })
                 }
@@ -1006,13 +1230,18 @@ impl Context for LiveContext<'_> {
             (b.position[0] * self.scales[1 - i] / self.scales[i] - a.position[0]) * a.facing as f64;
         let dy = b.position[1] * self.scales[1 - i] / self.scales[i] - a.position[1];
         let body_gap = || {
-            let direction = if dx >= 0. { a.facing } else { -a.facing };
-            let gap = (dx.abs()
-                - p.physics.width(a, direction)
-                - self.programs[1 - i].physics.width(b, -direction) * self.scales[1 - i]
-                    / self.scales[i])
-                .max(0.);
-            if dx >= 0. { gap } else { -gap }
+            // The subject's front edge is the reference even if the
+            // opponent has crossed behind it. Overlapping bodies can have a
+            // negative distance. Legacy queries use authored size constants,
+            // choosing the air row from StateType rather than position.
+            let ratio = self.scales[1 - i] / self.scales[i];
+            let front = p.physics.widths[usize::from(a.state_type == 'a')][1];
+            let other_front = (a.position[0] - b.position[0] * ratio) * f64::from(b.facing) > 0.;
+            let other_width = self.programs[1 - i].physics.widths[usize::from(b.state_type == 'a')]
+                [usize::from(other_front)];
+            let edge =
+                other_width * ratio * f64::from(b.facing) * if other_front { 1. } else { -1. };
+            dx - front + edge * f64::from(a.facing)
         };
         Ok(match name {
             "time" => int(a.time),
@@ -1062,7 +1291,22 @@ impl Context for LiveContext<'_> {
             "roundsexisted" => Value::Int(0),
             "palno" => Value::Int(i32::from(a.palette)),
             "roundno" | "numenemy" => Value::Int(1),
-            "movehit" | "movecontact" => int(a.combat.contact.into()),
+            "movecontact" => int(a.combat.contact.into()),
+            "movehit" => int(if a.combat.guarded_contact {
+                0
+            } else {
+                a.combat.contact
+            }
+            .into()),
+            "moveguarded" => int(if a.combat.guarded_contact {
+                a.combat.contact
+            } else {
+                0
+            }
+            .into()),
+            "inguarddist" if a.combat.enabled => {
+                Value::Int(guard_distance(self.actors, self.programs, self.scales, i) as i32)
+            }
             "hitcount" if a.combat.enabled => Value::Int(a.combat.count),
             "hitpausetime" => int(a.combat.pause.into()),
             "hitshakeover" if a.combat.enabled => Value::Int((a.combat.incoming.shake == 0) as i32),
@@ -1076,7 +1320,7 @@ impl Context for LiveContext<'_> {
             "hitvel x" if a.combat.enabled => Value::Float(a.combat.incoming.velocity[0]),
             "hitvel y" if a.combat.enabled => Value::Float(a.combat.incoming.velocity[1]),
             "ailevel" | "ishelper" | "numhelper" | "numproj" | "numtarget" | "numexplod"
-            | "moveguarded" | "movereversed" | "inguarddist" => Value::Int(0),
+            | "movereversed" | "inguarddist" => Value::Int(0),
             _ => return Err(err(format!("Unavailable live query: {name}"))),
         })
     }
@@ -1122,6 +1366,17 @@ fn request_state(
     ctrl: Option<i32>,
     anim: Option<i32>,
 ) -> Result<()> {
+    request_state_owned(p, c, i, i, id, ctrl, anim)
+}
+fn request_state_owned(
+    p: &RuntimeProgram,
+    c: &mut LiveContext<'_>,
+    i: usize,
+    owner: usize,
+    id: i32,
+    ctrl: Option<i32>,
+    anim: Option<i32>,
+) -> Result<()> {
     let entry = p
         .states
         .get(&id)
@@ -1131,7 +1386,7 @@ fn request_state(
         .as_ref()
         .map_err(|e| err(e.clone()))?;
     if let Some(anim) = anim.filter(|x| *x != -1) {
-        animation_offset(p, anim, 1)?;
+        animation_offset(&c.programs[i], anim, 1)?;
     }
     let a = &mut c.actors[i];
     // A legacy root can deliberately omit StateDef anim and use ChangeAnim
@@ -1142,10 +1397,11 @@ fn request_state(
         a.ctrl = v != 0;
     }
     if let Some(v) = anim.filter(|v| *v != -1) {
-        a.animation(v, 0);
+        a.animation(v, 0, i);
     }
     a.previous = a.state;
     a.state = id;
+    a.state_owner = owner;
     a.time = 0;
     a.state_epoch = a.state_epoch.wrapping_add(1);
     a.pending_entry = true;
@@ -1158,7 +1414,7 @@ fn initialize_state(
     i: usize,
 ) -> Result<()> {
     let id = c.actors[i].state;
-    if !c.actors[i].pending_entry {
+    if !c.actors[i].pending_entry || c.actors[i].combat.pause > 0 {
         return Ok(());
     }
     c.actors[i].pending_entry = false;
@@ -1169,10 +1425,6 @@ fn initialize_state(
         .entry
         .as_ref()
         .map_err(|e| err(e.clone()))?;
-    c.actors[i].types(entry.types);
-    if id == 40 {
-        c.actors[i].airjumps = 0;
-    }
     let val =
         |p: &RuntimeProgram, e: &mut Evaluator, c: &mut LiveContext<'_>, id: Option<Param>| {
             id.map(|id| p.params.eval(id, e, c, i as u32)).transpose()
@@ -1190,12 +1442,22 @@ fn initialize_state(
                 .unwrap_or(false)
             {
                 match what {
-                    0 => c.actors[i].combat.attack = None,
-                    1 => c.actors[i].combat.contact = 0,
+                    0 => {
+                        c.actors[i].combat.attack = None;
+                        c.actors[i].combat.guard_dist = None;
+                    }
+                    1 => {
+                        c.actors[i].combat.contact = 0;
+                        c.actors[i].combat.guarded_contact = false;
+                    }
                     _ => c.actors[i].combat.count = 0,
                 }
             }
         }
+    }
+    c.actors[i].types(entry.types);
+    if id == 40 {
+        c.actors[i].airjumps = 0;
     }
     if val(p, e, c, entry.facep2)?
         .map(|v| v.truth())
@@ -1216,8 +1478,8 @@ fn initialize_state(
     if let Some(v) = val(p, e, c, entry.anim)? {
         let id = v.integer()?;
         if id != -1 {
-            animation_offset(p, id, 1)?;
-            c.actors[i].animation(id, 0);
+            animation_offset(&c.programs[i], id, 1)?;
+            c.actors[i].animation(id, 0, i);
         }
     }
     if let Some(v) = val(p, e, c, entry.ctrl)? {
@@ -1235,12 +1497,54 @@ fn initialize_state(
     Ok(())
 }
 
+// Proximity and permission are distinct: InGuardDist reports the attack
+// zone even without any direction input. Guard readiness is resolved by the
+// authored state or actual held back direction, then checked against HitDef.
+fn guard_distance(
+    actors: &[Actor; 2],
+    programs: &[Arc<RuntimeProgram>; 2],
+    scales: [f64; 2],
+    defender: usize,
+) -> bool {
+    let i = 1 - defender;
+    let a = &actors[i];
+    let b = &actors[defender];
+    let d = (b.position[0] * scales[defender] - a.position[0] * scales[i]) * f64::from(a.facing);
+    a.move_type == 'a'
+        && a.life > 0
+        && d >= 0.
+        && d < a
+            .combat
+            .guard_dist
+            .unwrap_or(programs[i].physics.attack_dist)
+            * scales[i]
+}
+fn guard_state(state: i32) -> bool {
+    matches!(state, 120 | 130..=132 | 140 | 150..=155)
+}
+fn guard_allowed(a: &Actor, stance: char) -> bool {
+    a.life > 0
+        && match stance {
+            's' => a.movement_flags & NO_STAND_GUARD == 0,
+            'c' => a.movement_flags & NO_CROUCH_GUARD == 0,
+            'a' => a.movement_flags & NO_AIR_GUARD == 0,
+            _ => false,
+        }
+}
+fn holding_back(a: &Actor, command: Option<&CommandState>) -> bool {
+    a.movement_flags & NO_KEYS == 0
+        && command.is_some_and(|c| {
+            let input = c.input();
+            input.x * a.facing < 0 && input.y >= 0
+        })
+}
 /// Native input selects existing authored common states, never fabricated
 /// motion or animation. A script may override that state in a special pass.
 fn native_action(
     p: &RuntimeProgram,
     a: &Actor,
     command: Option<&CommandState>,
+    in_guard_dist: bool,
 ) -> Option<(i32, bool)> {
     let flags = a.movement_flags;
     if flags & NO_KEYS != 0 {
@@ -1250,6 +1554,27 @@ fn native_action(
     let up = input.y < 0;
     let down = input.y > 0;
     let lateral = input.x != 0;
+    if a.combat.enabled {
+        // The authored guard loop owns stance switches and release. After
+        // CtrlSet in guard recovery, regular native input may interrupt it.
+        if guard_state(a.state)
+            && (!a.ctrl
+                || matches!(a.state, 120 | 130..=132)
+                || holding_back(a, command) && in_guard_dist)
+        {
+            return None;
+        }
+        if a.ctrl
+            && a.move_type == 'i'
+            && !guard_state(a.state)
+            && in_guard_dist
+            && holding_back(a, command)
+            && guard_allowed(a, a.state_type)
+            && p.states.get(&120).is_some_and(|s| s.entry.is_ok())
+        {
+            return Some((120, a.state_type != 'a' && a.state != 100));
+        }
+    }
     if a.ctrl && (!a.combat.enabled || a.life > 0) {
         if a.state_type == 's' && up && flags & NO_JUMP == 0 {
             if a.state != 40 {
@@ -1288,10 +1613,11 @@ fn execute(
     c: &mut LiveContext<'_>,
     i: usize,
 ) -> Result<bool> {
+    let state_owner = c.actors[i].state_owner;
     let combat_enabled = c.actors[i].combat.enabled;
     let mut val = |id| p.params.eval(id, e, c, i as u32);
     match op {
-        Op::State(id, ctrl, anim) => {
+        Op::State(id, ctrl, anim) | Op::SelfState(id, ctrl, anim) => {
             let id = val(*id)?.integer()?;
             let ctrl = ctrl
                 .map(&mut val)
@@ -1303,10 +1629,16 @@ fn execute(
                 .transpose()?
                 .map(|v| v.integer())
                 .transpose()?;
-            request_state(p, c, i, id, ctrl, anim)?;
+            let dest_owner = if matches!(op, Op::SelfState(..)) {
+                i
+            } else {
+                state_owner
+            };
+            let dest = Arc::clone(&c.programs[dest_owner]);
+            request_state_owned(&dest, c, i, dest_owner, id, ctrl, anim)?;
             return Ok(true);
         }
-        Op::Anim(id, elem) => {
+        Op::Anim(id, elem) | Op::Anim2(id, elem) => {
             let id = val(*id)?.integer()?;
             let elem = elem
                 .map(&mut val)
@@ -1314,8 +1646,13 @@ fn execute(
                 .map(|v| v.integer())
                 .transpose()?
                 .unwrap_or(1);
-            let elapsed = animation_offset(p, id, elem)?;
-            c.actors[i].animation(id, elapsed);
+            let anim_owner = if matches!(op, Op::Anim2(..)) {
+                state_owner
+            } else {
+                i
+            };
+            let elapsed = animation_offset(&c.programs[anim_owner], id, elem)?;
+            c.actors[i].animation(id, elapsed, anim_owner);
         }
         Op::Ctrl(id) => {
             let v = val(*id)?.truth()?;
@@ -1403,6 +1740,66 @@ fn execute(
                 }
             }
         }
+        Op::PlaySnd(plan) => {
+            let reference = plan.reference.evaluate(&mut val)?;
+            let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
+                Ok(id
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?
+                    .unwrap_or(default))
+            };
+            let ch = num(plan.channel, -1.)? as i32;
+            // Legacy volume is evaluated, but volumescale sets gain (legacy reference behavior).
+            let _legacy = num(plan.legacy_volume, 0.)?;
+            let volume = num(plan.volume, 100.)?;
+            let pan = num(plan.pan, 0.)?;
+            let freq = num(plan.freq, 1.)?;
+            let looped = num(plan.looped, 0.)? != 0.;
+            let priority = num(plan.low_priority, 0.)? != 0.;
+            if let Some(reference) = reference
+                && !c.initializing
+            {
+                let actor = &mut c.actors[i];
+                let mut cue = PlaySound::cue(i, reference);
+                cue.channel = u8::try_from(ch).ok().filter(|&ch| ch < CHANNELS_PER_OWNER);
+                cue.volume = (volume
+                    * if reference.common {
+                        1.
+                    } else {
+                        character_volume(&c.programs[i])
+                    })
+                .clamp(0., 100.) as u8;
+                let offset = pan * f64::from(actor.facing) * c.scales[i];
+                let x = if plan.absolute {
+                    offset
+                } else {
+                    actor.position[0] * c.scales[i] - c.audio_view.0 + offset
+                };
+                cue.pan = (100. * x / c.audio_view.1).clamp(-100., 100.) as i8;
+                cue.frequency = freq as f32;
+                cue.looped = looped;
+                cue.low_priority = priority;
+                queue_sound(c.sound_events, SoundEvent::Play(cue));
+            }
+        }
+        Op::StopSnd(channel) => {
+            let ch = val(*channel)?.integer()?;
+            if !c.initializing {
+                if ch == -1 {
+                    queue_sound(c.sound_events, SoundEvent::StopAll);
+                } else if (0..i32::from(CHANNELS_PER_OWNER)).contains(&ch) {
+                    queue_sound(
+                        c.sound_events,
+                        SoundEvent::Stop {
+                            owner: i,
+                            channel: Some(ch as u8),
+                        },
+                    );
+                }
+            }
+        }
         Op::HitDef(plan) => {
             if !combat_enabled {
                 return Ok(false);
@@ -1451,26 +1848,85 @@ fn execute(
             };
             let force_no_fall = num(plan.force_no_fall, 0.)? != 0.;
             let kill = num(plan.kill, 1.)? != 0.;
-            let force_stand = num(plan.force_stand, 0.)? != 0.;
+            let force_stand = num(plan.force_stand, u8::from(velocity[0][1] != 0.) as f64)? != 0.;
             let numhits = num(plan.numhits, 1.)?.clamp(0., 1000.) as i32;
             let power = [
                 num(plan.power[0], f64::from(damage))?.clamp(-100000., 100000.) as i32,
                 num(plan.power[1], f64::from(damage) / 2.)?.clamp(-100000., 100000.) as i32,
             ];
+            let guard_slide = num(plan.guard_slide, f64::from(slide))?.clamp(0., 3600.) as u32;
+            let guard_ctrl =
+                num(plan.guard_ctrl[0], f64::from(guard_slide))?.clamp(0., 3600.) as u32;
+            let guard = GuardData {
+                flags: plan.guard_flags,
+                damage: num(plan.guard_damage, 0.)?.clamp(0., 100000.) as i32,
+                pause: [
+                    num(plan.guard_pause[0], f64::from(pause[0]))?.clamp(0., 600.) as u32,
+                    num(plan.guard_pause[1], f64::from(pause[1]))?.clamp(0., 600.) as u32,
+                ],
+                velocity: [
+                    [bounded(num(plan.guard_velocity[0][0], velocity[0][0])?), 0.],
+                    [
+                        bounded(num(plan.guard_velocity[1][0], velocity[1][0] * 1.5)?),
+                        bounded(num(plan.guard_velocity[1][1], velocity[1][1] * 0.5)?),
+                    ],
+                ],
+                time: num(plan.guard_time, f64::from(time[0]))?.clamp(0., 3600.) as u32,
+                slide: guard_slide,
+                ctrl_time: [
+                    guard_ctrl,
+                    num(plan.guard_ctrl[1], f64::from(guard_ctrl))?.clamp(0., 3600.) as u32,
+                ],
+                power: [
+                    num(plan.guard_power[0], f64::from(power[0]) / 2.)?.clamp(-100000., 100000.)
+                        as i32,
+                    num(plan.guard_power[1], f64::from(power[1]) / 2.)?.clamp(-100000., 100000.)
+                        as i32,
+                ],
+                kill: num(plan.guard_kill, 1.)? != 0.,
+            };
+            let guard_dist = num(plan.guard_dist, -1.)?;
+            let id = num(plan.id, 0.)?.clamp(0., i32::MAX as f64) as i32;
+            let chain_id = num(plan.chain_id, -1.)? as i32;
+            let no_chain = [
+                num(plan.no_chain[0], -1.)? as i32,
+                num(plan.no_chain[1], -1.)? as i32,
+            ];
             let yaccel = num(plan.yaccel, 0.35)?.clamp(-1000., 1000.);
-            // Do not pretend custom state ownership or throw/projectile logic works.
-            if !plan.attr.direct()
-                || num(plan.custom[0], -1.)? >= 0.
-                || num(plan.custom[1], -1.)? >= 0.
-            {
+            // Direct custom opponent reactions are supported. Attack-side
+            // state changes and throw/projectile entities remain deferred.
+            let p2_state = num(plan.custom[1], -1.)? as i32;
+            let p2_owner = if num(plan.p2_get_p1_state, f64::from(p2_state >= 0))? != 0. {
+                state_owner
+            } else {
+                1 - i
+            };
+            let attacker_state = num(plan.custom[0], -1.)?;
+            let sounds = plan.sounds.each_ref().map(|sound| {
+                sound
+                    .as_ref()
+                    .and_then(|p| p.evaluate(&mut val).ok().flatten())
+            });
+            if !plan.attr.direct() || attacker_state >= 0. {
                 c.actors[i].combat.attack = None;
                 return Err(err(
-                    "HitDef needs deferred throw/projectile/custom-state runtime",
+                    "HitDef needs deferred throw/projectile/attacker-state runtime",
                 ));
             }
+            if guard_dist >= 0. {
+                c.actors[i].combat.guard_dist = Some(guard_dist.min(100000.));
+            }
             c.actors[i].combat.attack = Some(Hit {
+                sounds,
                 attr: plan.attr,
+                p2_state,
+                p2_owner,
+                id,
+                chain_id,
+                no_chain,
+                affects_enemy: plan.affects_enemy,
                 flags: plan.flags,
+                guard,
                 damage,
                 pause,
                 velocity,
@@ -1498,8 +1954,12 @@ fn execute(
                     .transpose()?
                     .map(|v| v.integer())
                     .transpose()?
-                    .unwrap_or(1)
-                    .clamp(0, 3600) as u32;
+                    .unwrap_or(1);
+                let time = if time < 0 {
+                    u32::MAX
+                } else {
+                    time.clamp(0, 3600) as u32
+                };
                 for (j, attr) in attrs.iter().enumerate() {
                     if let Some(attr) = attr {
                         c.actors[i].combat.filters[j] = Some(Filter {
@@ -1590,6 +2050,38 @@ fn execute(
                 .transpose()?
                 .unwrap_or(true);
         }
+        Op::LifeAdd(value, kill, absolute) => {
+            let mut delta = val(*value)?.number()?;
+            let kill = kill
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.truth())
+                .transpose()?
+                .unwrap_or(true);
+            let absolute = absolute
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.truth())
+                .transpose()?
+                .unwrap_or(false);
+            if !absolute {
+                delta *= 100. / f64::from(constant(&c.programs[i], "data.defence", 100).max(1));
+            }
+            if delta < 0. && delta > -1. {
+                delta = -1.;
+            }
+            let a = &mut c.actors[i];
+            let before = a.life;
+            let min = if kill || before == 0 { 0 } else { 1 };
+            a.life = a
+                .life
+                .saturating_add(delta.round().clamp(-100000., 100000.) as i32)
+                .clamp(min, a.life_max);
+            a.combat.damage_taken = a
+                .combat
+                .damage_taken
+                .saturating_add((before - a.life).max(0) as u64);
+        }
         Op::PowerAdd(id) => {
             if combat_enabled {
                 let v = val(*id)?.integer()?;
@@ -1599,6 +2091,11 @@ fn execute(
         }
         Op::MoveHitReset => {
             c.actors[i].combat.contact = 0;
+            c.actors[i].combat.guarded_contact = false;
+        }
+        Op::AttackDist(id) => {
+            let value = val(*id)?.number()?;
+            c.actors[i].combat.guard_dist = (value >= 0.).then_some(value.min(100000.));
         }
         Op::Gravity => {
             c.actors[i].velocity[1] = bounded(c.actors[i].velocity[1] + p.physics.gravity)
@@ -1645,22 +2142,23 @@ pub struct Stats {
     pub state_loop_limits: u64,
     pub idle_recoveries: u64,
     pub hits: u64,
+    pub blocks: u64,
 }
 #[derive(Clone, Copy, Default)]
 struct Persistence {
     epoch: u64,
-    last: Option<u64>,
+    remaining: u32,
+    fired: bool,
 }
 /// One actor's shared tick budget, including all destination states and
 /// the landing pass. Limits stop the loop without restarting the budget.
 struct StateScheduler<'a> {
     i: usize,
-    tick: u64,
     visits: usize,
     transitions: usize,
     exhausted: bool,
     stats: &'a mut Stats,
-    persistence: &'a mut [Persistence],
+    persistence: &'a mut [Vec<Persistence>; 2],
     diagnostics: &'a mut Vec<String>,
     logged: &'a mut BTreeSet<(usize, usize)>,
 }
@@ -1677,6 +2175,7 @@ impl StateScheduler<'_> {
         e: &mut Evaluator,
         c: &mut LiveContext<'_>,
         n: i32,
+        owner: usize,
     ) -> bool {
         if self.exhausted {
             return false;
@@ -1705,14 +2204,23 @@ impl StateScheduler<'_> {
             } else {
                 c.actors[self.i].state_epoch
             };
-            let pers = &mut self.persistence[id];
+            let pers = &mut self.persistence[owner][id];
             if pers.epoch != epoch {
-                *pers = Persistence { epoch, last: None };
+                *pers = Persistence {
+                    epoch,
+                    ..Default::default()
+                };
             }
-            if pers.last.is_some_and(|last| {
-                plan.persistent == 0 || self.tick.saturating_sub(last) < u64::from(plan.persistent)
-            }) {
-                continue;
+            // Count only eligible controller visits, never wall-clock ticks
+            // spent in hitpause. Negative-state persistence is ignored.
+            if n >= 0 {
+                if plan.persistent == 0 && pers.fired {
+                    continue;
+                }
+                if pers.remaining > 0 {
+                    pers.remaining -= 1;
+                    continue;
+                }
             }
             let result = (|| -> Result<Option<bool>> {
                 let compiled = p
@@ -1727,7 +2235,8 @@ impl StateScheduler<'_> {
             })();
             match result {
                 Ok(Some(changed)) => {
-                    pers.last = Some(self.tick);
+                    pers.fired = true;
+                    pers.remaining = plan.persistent.saturating_sub(1);
                     self.stats.fired = self.stats.fired.saturating_add(1);
                     if changed {
                         self.stats.transitions = self.stats.transitions.saturating_add(1);
@@ -1744,7 +2253,7 @@ impl StateScheduler<'_> {
                         blocked_idle_anim = true;
                     }
                     self.warn(
-                        id,
+                        id.saturating_mul(2).saturating_add(owner),
                         format!(
                             "state {n}, {}:{}: {error}",
                             p.sources[plan.at.file].display(),
@@ -1756,6 +2265,7 @@ impl StateScheduler<'_> {
         }
         let actor = &mut c.actors[self.i];
         if n == 0
+            && owner == self.i
             && std::mem::take(&mut actor.idle_recovery_pending)
             && blocked_idle_anim
             && actor.anim != actor.idle_action
@@ -1763,12 +2273,12 @@ impl StateScheduler<'_> {
         {
             // Workbench fallback only: a missing helper is still unavailable
             // and logged. Do not fabricate helper values or alter state logic.
-            actor.animation(actor.idle_action, 0);
+            actor.animation(actor.idle_action, 0, self.i);
             self.stats.idle_recoveries = self.stats.idle_recoveries.saturating_add(1);
         }
         false
     }
-    fn run_current(&mut self, p: &RuntimeProgram, e: &mut Evaluator, c: &mut LiveContext<'_>) {
+    fn run_current(&mut self, _p: &RuntimeProgram, e: &mut Evaluator, c: &mut LiveContext<'_>) {
         while !self.exhausted && !e.tick_exhausted() {
             if self.transitions >= MAX_TRANSITIONS {
                 self.stats.state_loop_limits += 1;
@@ -1783,14 +2293,16 @@ impl StateScheduler<'_> {
             if c.initializing && !matches!(n, 5900 | 5901) {
                 break;
             }
-            if let Err(error) = initialize_state(p, e, c, self.i) {
+            let owner = c.actors[self.i].state_owner;
+            let p = Arc::clone(&c.programs[owner]);
+            if let Err(error) = initialize_state(&p, e, c, self.i) {
                 self.warn(
                     usize::MAX - 3,
                     format!("StateDef {n} initialization: {error}"),
                 );
                 break;
             }
-            if !self.run_pass(p, e, c, n) {
+            if !self.run_pass(&p, e, c, n, owner) {
                 break;
             }
         }
@@ -1807,8 +2319,10 @@ pub struct LiveMatch {
     scales: [f64; 2],
     bounds: (f64, f64),
     screen_limits: Option<((f64, f64), f64)>,
+    audio_view: (f64, f64),
+    sound_events: Vec<SoundEvent>,
     eval: [Evaluator; 2],
-    persistence: [Vec<Persistence>; 2],
+    persistence: [[Vec<Persistence>; 2]; 2],
     round: RoundClock,
     spawn: [[f64; 2]; 2],
     spawn_facing: [i8; 2],
@@ -1885,12 +2399,16 @@ impl LiveMatch {
                 ],
                 facings[i],
                 idle[i],
+                i,
             );
             actor.palette = palettes[i].clamp(1, 12);
             actor
         });
-        let persistence =
-            std::array::from_fn(|i| vec![Persistence::default(); programs[i].controllers.len()]);
+        let persistence = std::array::from_fn(|_| {
+            std::array::from_fn(|owner| {
+                vec![Persistence::default(); programs[owner].controllers.len()]
+            })
+        });
         let spawn = std::array::from_fn(|i| actors[i].position);
         let mut m = Self {
             actors,
@@ -1902,6 +2420,8 @@ impl LiveMatch {
             scales,
             bounds: (-100_000., 100_000.),
             screen_limits: None,
+            audio_view: (0., 160.),
+            sound_events: Vec::new(),
             eval: [Evaluator::new(0xCE01), Evaluator::new(0xCE02)],
             persistence,
             round: RoundClock::new(timing),
@@ -1917,6 +2437,8 @@ impl LiveMatch {
                 programs: &m.programs,
                 commands: [None, None],
                 scales,
+                audio_view: m.audio_view,
+                sound_events: &mut m.sound_events,
                 tick: 0,
                 initializing: false,
                 round_state: m.round.phase.state(),
@@ -1925,7 +2447,7 @@ impl LiveMatch {
                 let actor = &mut ctx.actors[i];
                 actor.ctrl = false;
                 if p.actions.contains_key(&0) {
-                    actor.animation(0, 0);
+                    actor.animation(0, 0, i);
                 }
                 let state = if p.states.contains_key(&5900) {
                     5900
@@ -1949,7 +2471,6 @@ impl LiveMatch {
                 e.begin_tick(MAX_WORK);
                 let mut sched = StateScheduler {
                     i,
-                    tick: 0,
                     visits: 0,
                     transitions: 0,
                     exhausted: false,
@@ -2033,6 +2554,8 @@ impl LiveMatch {
                     programs: &self.programs,
                     commands: [None, None],
                     scales: self.scales,
+                    audio_view: self.audio_view,
+                    sound_events: &mut self.sound_events,
                     tick: self.tick,
                     initializing: false,
                     round_state: self.round.phase.state(),
@@ -2070,6 +2593,15 @@ impl LiveMatch {
     }
     /// Configure once from stage metadata. No camera pose or manual/debug
     /// rendering flags enter the live simulation.
+    /// Sound panning uses the last presented camera, not simulation state.
+    pub fn set_audio_view(&mut self, center: f64, half_width: f64) {
+        if center.is_finite() && half_width.is_finite() && half_width > 0. {
+            self.audio_view = (center, half_width);
+        }
+    }
+    pub fn drain_sound_events(&mut self) -> impl Iterator<Item = SoundEvent> + '_ {
+        self.sound_events.drain(..)
+    }
     pub fn set_screen_limits(&mut self, bounds: (f32, f32), max_gap: f32) {
         if bounds.0.is_finite()
             && bounds.1.is_finite()
@@ -2145,7 +2677,7 @@ impl LiveMatch {
     pub fn collision_boxes(&self, i: usize, attack: bool) -> impl Iterator<Item = WorldBox> + '_ {
         let actor = &self.actors[i];
         let program = &self.programs[i];
-        let action = program.action(actor.anim);
+        let action = self.programs[actor.anim_owner].action(actor.anim);
         let frame = action.map(|a| a.frame_at(actor.display_elapsed));
         let boxes = action
             .and_then(|a| a.collision_at(actor.display_elapsed))
@@ -2174,19 +2706,31 @@ impl LiveMatch {
         self.collision_boxes(i, true)
             .any(|a| self.collision_boxes(1 - i, false).any(|b| a.overlaps(b)))
     }
-    fn contact(&self, i: usize, paused: bool) -> Option<(Hit, i32, bool)> {
+    fn contact(
+        &self,
+        i: usize,
+        paused: bool,
+        command: Option<&CommandState>,
+    ) -> Option<(Hit, i32, bool, bool)> {
         let a = &self.actors[i];
         let b = &self.actors[1 - i];
-        let h = a.combat.attack?;
+        let mut h = a.combat.attack?;
+        h.attr = h.attr.with_state(a.state_type);
         if a.move_type != 'a'
             || a.life <= 0
             || b.life <= 0
             || paused
             || a.combat.pause > 0
             || h.consumed
-            || !h
-                .flags
-                .permits(b.state_type, b.move_type == 'h', b.combat.incoming.fall)
+            || !h.affects_enemy
+            || (h.chain_id >= 0
+                && (!b.combat.incoming.has_attacker || b.combat.incoming.id != h.chain_id))
+            || (b.combat.incoming.has_attacker && h.no_chain.contains(&b.combat.incoming.id))
+            || !h.flags.permits(
+                b.state_type,
+                b.move_type == 'h' && !guard_state(b.state),
+                b.combat.incoming.fall,
+            )
             || !b.combat.filters_allow(h.attr)
             || !self.attack_overlap(i)
         {
@@ -2197,8 +2741,30 @@ impl LiveMatch {
         if h.hit_type[k] == 0 || b.state_type == 'l' {
             return None;
         }
+        // An authored guard state can also be requested by AI/character
+        // controllers. The held-direction path covers first-frame contacts.
+        let stance = b.state_type;
+        let guard_id = match stance {
+            'c' => 152,
+            'a' => 154,
+            _ => 150,
+        };
+        let guarding = self.programs[1 - i]
+            .states
+            .get(&guard_id)
+            .is_some_and(|s| s.entry.is_ok())
+            && guard_allowed(b, stance)
+            && a.movement_flags & UNGUARDABLE == 0
+            && (guard_state(b.state) || (b.move_type == 'i' && b.ctrl && holding_back(b, command)))
+            && h.guard
+                .flags
+                .permits(stance, b.move_type == 'h' && !guard_state(b.state), false);
         // The standard trip reaction is authored in state 5070.
-        let id = if h.hit_type[k] == 3 {
+        let id = if guarding {
+            guard_id
+        } else if h.p2_state >= 0 {
+            h.p2_state
+        } else if h.hit_type[k] == 3 {
             5070
         } else if air {
             5020
@@ -2207,36 +2773,75 @@ impl LiveMatch {
         } else {
             5000
         };
-        if self.programs[1 - i]
+        let owner = if !guarding && h.p2_state >= 0 {
+            h.p2_owner
+        } else {
+            1 - i
+        };
+        if self.programs[owner]
             .states
             .get(&id)
             .is_none_or(|s| s.entry.is_err())
         {
             return None;
         }
-        Some((h, id, air))
+        Some((h, id, air, guarding))
     }
     fn resolve_hits(&mut self, commands: [Option<&CommandState>; 2], paused: [bool; 2]) {
         if !self.combat_enabled() || self.round.phase != RoundPhase::Active {
             return;
         }
-        let candidates = [self.contact(0, paused[0]), self.contact(1, paused[1])];
+        let candidates = [
+            self.contact(0, paused[0], commands[1]),
+            self.contact(1, paused[1], commands[0]),
+        ];
         let facing = [self.actors[0].facing, self.actors[1].facing];
         // Snapshot both contacts and credit both attackers before applying reactions.
         for (i, candidate) in candidates.iter().enumerate() {
-            let Some((h, _, _)) = candidate else { continue };
+            let Some((h, _, _, guarding)) = candidate else {
+                continue;
+            };
+            // Impact sound is positioned at the receiver; it is emitted once
+            // only after contact checks, not when HitDef is armed.
+            let pan = (100.
+                * (self.actors[1 - i].position[0] * self.scales[1 - i] - self.audio_view.0)
+                / self.audio_view.1)
+                .clamp(-100., 100.) as i8;
             let att = &mut self.actors[i];
-            att.combat.hits = att.combat.hits.saturating_add(1);
-            att.combat.count = att.combat.count.saturating_add(h.numhits);
+            if let Some(sound) = h.sounds[usize::from(*guarding)] {
+                let mut cue = PlaySound::cue(i, sound);
+                cue.pan = pan;
+                cue.volume = (100.
+                    * if sound.common {
+                        1.
+                    } else {
+                        character_volume(&self.programs[i])
+                    })
+                .clamp(0., 100.) as u8;
+                queue_sound(&mut self.sound_events, SoundEvent::Play(cue));
+            }
+            if *guarding {
+                att.combat.blocks = att.combat.blocks.saturating_add(1);
+            } else {
+                att.combat.hits = att.combat.hits.saturating_add(1);
+                att.combat.count = att.combat.count.saturating_add(h.numhits);
+            }
+            att.combat.guarded_contact = *guarding;
             att.combat.contact = 1;
             if let Some(hit) = &mut att.combat.attack {
                 hit.consumed = true;
+                hit.attr = h.attr;
             }
-            att.combat.pause = h.pause[0];
-            att.power = att.power.saturating_add(h.power[0]).clamp(0, att.power_max);
+            att.combat.pause = if *guarding {
+                h.guard.pause[0]
+            } else {
+                h.pause[0]
+            };
+            let power = if *guarding { h.guard.power } else { h.power };
+            att.power = att.power.saturating_add(power[0]).clamp(0, att.power_max);
         }
         for (i, candidate) in candidates.into_iter().enumerate() {
-            let Some((h, id, air)) = candidate else {
+            let Some((h, id, air, guarding)) = candidate else {
                 continue;
             };
             let j = 1 - i;
@@ -2246,26 +2851,38 @@ impl LiveMatch {
                 programs: &self.programs,
                 commands,
                 scales: self.scales,
+                audio_view: self.audio_view,
+                sound_events: &mut self.sound_events,
                 tick: self.tick,
                 initializing: false,
                 round_state: self.round.phase.state(),
             };
-            if request_state(&self.programs[j], &mut ctx, j, id, Some(0), None).is_err() {
+            let owner = if !guarding && h.p2_state >= 0 {
+                h.p2_owner
+            } else {
+                j
+            };
+            if request_state_owned(&self.programs[owner], &mut ctx, j, owner, id, Some(0), None)
+                .is_err()
+            {
                 continue;
             }
             let def = &mut ctx.actors[j];
             let attack = f64::from(constant(&self.programs[i], "data.attack", 100).max(0));
             let defence = f64::from(constant(&self.programs[j], "data.defence", 100).max(1));
-            let scaled = f64::from(h.damage) * attack / defence;
+            let scaled =
+                f64::from(if guarding { h.guard.damage } else { h.damage }) * attack / defence;
             let damage = if scaled > 0. {
                 scaled.round().clamp(1., 100000.) as i32
             } else {
                 0
             };
-            let damage = damage.min((def.life - if h.kill { 0 } else { 1 }).max(0));
+            let kill = if guarding { h.guard.kill } else { h.kill };
+            let damage = damage.min((def.life - if kill { 0 } else { 1 }).max(0));
             def.life -= damage;
             def.combat.damage_taken = def.combat.damage_taken.saturating_add(damage as u64);
-            def.power = def.power.saturating_add(h.power[1]).clamp(0, def.power_max);
+            let power = if guarding { h.guard.power } else { h.power };
+            def.power = def.power.saturating_add(power[1]).clamp(0, def.power_max);
             let ratio = self.scales[i] / self.scales[j];
             def.face(-facing[i]);
             def.ctrl = false;
@@ -2274,33 +2891,52 @@ impl LiveMatch {
             def.combat.attack = None;
             def.combat.pause = 0;
             let previous_hit = def.combat.incoming;
-            let fall = (if air { h.air_fall } else { h.fall })
-                || def.life == 0
-                || h.hit_type[k] == 3
-                || (previous_hit.fall && !h.force_no_fall);
-            let mut velocity = [
-                bounded(h.velocity[k][0] * ratio),
-                bounded(h.velocity[k][1] * ratio),
-            ];
+            let fall = !guarding
+                && ((if air { h.air_fall } else { h.fall })
+                    || def.life == 0
+                    || h.hit_type[k] == 3
+                    || (previous_hit.fall && !h.force_no_fall));
+            let v = if guarding {
+                h.guard.velocity[k]
+            } else {
+                h.velocity[k]
+            };
+            let mut velocity = [bounded(v[0] * ratio), bounded(v[1] * ratio)];
             if fall && !air && velocity[1] == 0. {
                 velocity[1] = -0.001;
             }
-            let fall_data = FallData {
-                x: h.fall_data.x.map(|v| bounded(v * ratio)),
-                y: bounded(h.fall_data.y * ratio),
-                ..h.fall_data
+            let fall_data = if guarding {
+                FallData::default()
+            } else {
+                FallData {
+                    x: h.fall_data.x.map(|v| bounded(v * ratio)),
+                    y: bounded(h.fall_data.y * ratio),
+                    ..h.fall_data
+                }
             };
-            let hit_time = if velocity[1] != 0. {
+            let hit_time = if guarding {
+                h.guard.time
+            } else if velocity[1] != 0. {
                 h.time[1]
             } else {
                 h.time[k]
             };
             def.combat.incoming = GetHit {
+                guarded: guarding,
+                ctrl_time: if guarding {
+                    h.guard.ctrl_time[k]
+                } else {
+                    hit_time
+                },
                 damage,
                 velocity,
-                shake: h.pause[1],
+                shake: if guarding {
+                    h.guard.pause[1]
+                } else {
+                    h.pause[1]
+                },
                 time: hit_time as i32,
-                slide: h.slide,
+                slide: if guarding { h.guard.slide } else { h.slide },
                 anim: if fall { h.fall_anim } else { h.anim[k] },
                 ground_type: h.hit_type[0],
                 air_type: h.hit_type[1],
@@ -2310,10 +2946,19 @@ impl LiveMatch {
                 fall_count: previous_hit.fall_count,
                 down_remaining: previous_hit.down_remaining,
                 yaccel: h.yaccel * ratio,
-                count: h.numhits,
-                id: -1,
+                count: if guarding {
+                    previous_hit.count
+                } else {
+                    h.numhits
+                },
+                id: h.id,
+                has_attacker: true,
             };
-            self.stats[i].hits = self.stats[i].hits.saturating_add(1);
+            if guarding {
+                self.stats[i].blocks = self.stats[i].blocks.saturating_add(1);
+            } else {
+                self.stats[i].hits = self.stats[i].hits.saturating_add(1);
+            }
         }
     }
     pub fn advance(&mut self, commands: [Option<&CommandState>; 2]) {
@@ -2346,6 +2991,8 @@ impl LiveMatch {
                 programs: &self.programs,
                 commands,
                 scales: self.scales,
+                audio_view: self.audio_view,
+                sound_events: &mut self.sound_events,
                 tick: self.tick,
                 initializing: false,
                 round_state: self.round.phase.state(),
@@ -2354,7 +3001,6 @@ impl LiveMatch {
             e.begin_tick(MAX_WORK);
             let mut sched = StateScheduler {
                 i,
-                tick: self.tick,
                 visits: 0,
                 transitions: 0,
                 exhausted: false,
@@ -2367,8 +3013,14 @@ impl LiveMatch {
             // in both reference engines. It changes only the state request.
             let paused = ctx.actors[i].combat.pause > 0;
             if !paused
+                && ctx.actors[i].state_owner == i
                 && self.round.phase == RoundPhase::Active
-                && let Some((id, brake)) = native_action(&p, &ctx.actors[i], commands[i])
+                && let Some((id, brake)) = native_action(
+                    &p,
+                    &ctx.actors[i],
+                    commands[i],
+                    guard_distance(ctx.actors, ctx.programs, ctx.scales, i),
+                )
             {
                 match request_state(&p, &mut ctx, i, id, None, None) {
                     Ok(()) => {
@@ -2389,7 +3041,9 @@ impl LiveMatch {
                 ctx.actors[i].airjumps = 0;
             }
             for state in [-3, -2, -1] {
-                sched.run_pass(&p, e, &mut ctx, state);
+                if state == -2 || ctx.actors[i].state_owner == i {
+                    sched.run_pass(&p, e, &mut ctx, state, i);
+                }
             }
             sched.run_current(&p, e, &mut ctx);
             if paused {
@@ -2401,11 +3055,35 @@ impl LiveMatch {
             // The common CNS defines the get-up animation and its exit, but
             // need not explicitly change 5110 to 5120. Run authored controllers
             // first, so a custom transition or death has precedence.
-            if ctx.actors[i].combat.enabled {
+            if ctx.actors[i].combat.enabled && ctx.actors[i].state_owner == i {
+                let a = &mut ctx.actors[i];
+                if a.state == 140
+                    && ctx.programs[a.anim_owner]
+                        .action(a.anim)
+                        .is_some_and(|anim| anim.anim_time(a.anim_elapsed) == 0)
+                {
+                    let dest = match a.state_type {
+                        'c' => 11,
+                        'a' => 51,
+                        _ => 0,
+                    };
+                    match request_state(&p, &mut ctx, i, dest, None, None) {
+                        Ok(()) => {
+                            sched.stats.transitions += 1;
+                            sched.run_current(&p, e, &mut ctx);
+                        }
+                        Err(error) => sched.warn(
+                            usize::MAX - 5,
+                            format!("native guard-end StateDef {dest}: {error}"),
+                        ),
+                    }
+                }
                 let a = &mut ctx.actors[i];
                 let delay = constant(&p, "data.liedown.time", 60).max(0) as u32;
                 if a.move_type != 'h' {
                     a.combat.incoming.fall = false;
+                    a.combat.incoming.id = 0;
+                    a.combat.incoming.has_attacker = false;
                     a.combat.incoming.fall_count = 0;
                     a.combat.incoming.down_remaining = delay;
                     a.combat.incoming.shake = 0;
@@ -2453,7 +3131,8 @@ impl LiveMatch {
                 'a' => a.velocity[1] = bounded(a.velocity[1] + p.physics.gravity),
                 _ => {}
             }
-            let landed = a.physics == 'a'
+            let landed = a.state_owner == i
+                && a.physics == 'a'
                 && a.state != 105
                 && (!a.combat.enabled || a.move_type != 'h')
                 && a.position[1] >= 0.
@@ -2496,11 +3175,13 @@ impl LiveMatch {
                 }
                 if a.combat.incoming.shake > 0 {
                     a.combat.incoming.shake -= 1;
-                } else {
-                    if a.combat.incoming.time >= 0 {
-                        a.combat.incoming.time -= 1;
-                    }
                 }
+                if a.combat.incoming.shake == 0 && a.combat.incoming.time >= 0 {
+                    a.combat.incoming.time -= 1;
+                }
+                // Damage has been applied at contact; its incoming query is
+                // visible for the first defender update, not every later tick.
+                a.combat.incoming.damage = 0;
             }
             e.end_tick();
         }
@@ -2542,9 +3223,14 @@ impl LiveMatch {
             }
         }
         self.resolve_hits(commands, paused);
-        for a in &mut self.actors {
+        for (i, a) in self.actors.iter_mut().enumerate() {
+            if paused[i] {
+                continue;
+            }
             for f in a.combat.filters.iter_mut().flatten() {
-                f.remaining = f.remaining.saturating_sub(1);
+                if f.remaining != u32::MAX {
+                    f.remaining = f.remaining.saturating_sub(1);
+                }
             }
         }
         self.tick = self.tick.saturating_add(1);

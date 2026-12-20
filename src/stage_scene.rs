@@ -189,7 +189,10 @@ impl StageDefinition {
             1.
         };
         if hires != 1. {
-            warn(&mut warnings, "Legacy hires scaling is approximate".into());
+            warn(
+                &mut warnings,
+                "Legacy hires rounding and custom scaling are approximate".into(),
+            );
         }
         if def.get("stageinfo", "zoffsetlink").is_some() {
             warn(&mut warnings, "zoffsetlink is not yet simulated".into());
@@ -1390,11 +1393,14 @@ impl StageScene {
                 };
                 let pos = inherited[i];
                 let zoom = (1. + (camera.zoom.clamp(0.25, 4.) - 1.) * l.zoom_delta).clamp(0.05, 8.);
-                let px =
-                    lw * 0.5 + ((pos.0 + frame.x as f32) * d.hires - camera.x * l.delta.0) * zoom;
-                let py = d.zoffset
-                    + ((pos.1 + frame.y as f32) * d.hires - camera.y * l.delta.1 - d.zoffset)
-                        * zoom;
+                // Legacy hires backgrounds have twice the pixel density of the
+                // logical stage. Camera-relative BG deltas are in those same
+                // background units, not in fighter/world units. In particular
+                // a hires floor with delta=2 must track a fighter (delta=1).
+                let bg_x = (pos.0 + frame.x as f32 - camera.x * l.delta.0) * d.hires;
+                let bg_y = (pos.1 + frame.y as f32 - camera.y * l.delta.1) * d.hires;
+                let px = lw * 0.5 + bg_x * zoom;
+                let py = d.zoffset + (bg_y - d.zoffset) * zoom;
                 let scale_x = (l.scale.0.abs() * d.hires * zoom).clamp(0.01, 64.);
                 let mut scale_y = (l.scale.1.abs() * d.hires * zoom).clamp(0.01, 64.);
                 if let Some(p) = l.parallax {
@@ -1418,9 +1424,14 @@ impl StageScene {
                 let mask = l.mask || !matches!(mode, StageBlend::Normal);
                 let clip = l.clip.map(|c| {
                     let cx = if c.centered { lw * 0.5 } else { 0. };
-                    let dx = cx - camera.x * l.clip_delta.0;
-                    let dy = -camera.y * l.clip_delta.1;
-                    (c.x1 + dx, c.y1 + dy, c.x2 + dx + 1., c.y2 + dy + 1.)
+                    let dx = cx - camera.x * l.clip_delta.0 * d.hires;
+                    let dy = -camera.y * l.clip_delta.1 * d.hires;
+                    (
+                        c.x1 * d.hires + dx,
+                        c.y1 * d.hires + dy,
+                        (c.x2 + 1.) * d.hires + dx,
+                        (c.y2 + 1.) * d.hires + dy,
+                    )
                 });
                 projected.push(ProjectedLayer {
                     order: current,

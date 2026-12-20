@@ -254,3 +254,72 @@ fn cached_static_prefix_matches_full_composition() {
         state.advance(&s, 1);
     }
 }
+
+/// Old high-resolution stages author BG positions/deltas at twice the
+/// logical coordinate density. A floor with delta=2 stays in registration
+/// with a fighter's world axis, even when the camera follows or zooms.
+#[test]
+fn hires_floor_camera_motion_matches_world_axis_cpu_and_native() {
+    use custom_engine::stage_scene::project_origin;
+    for (hires, delta, start, size) in [(0, 1, 100, 16), (1, 2, 200, 32)] {
+        let s = scene(
+            &format!(
+                "[StageInfo]\nhires={hires}\nzoffset=100\n[BG floor]\nspriteno=0,0\nstart=0,{start}\ndelta={delta},{delta}"
+            ),
+            |_| Ok(bitmap(size, size, (0, 0), [200, 100, 50, 255])),
+        );
+        let state = StageInstance::new(&s);
+        for camera in [
+            Camera {
+                x: 0.,
+                y: 0.,
+                zoom: 1.,
+            },
+            Camera {
+                x: 32.,
+                y: -8.,
+                zoom: 1.,
+            },
+            Camera {
+                x: -32.,
+                y: -8.,
+                zoom: 0.75,
+            },
+        ] {
+            let (x, y) = project_origin(s.localcoord(), s.ground(), camera, (0., 0.));
+            let draws = s.native_draws(&state, camera, &[]).unwrap();
+            assert_eq!(draws.len(), 1);
+            assert_eq!(draws[0].quads.len(), 1);
+            let q = draws[0].quads[0];
+            assert_eq!(q.rect, [x, y, x + 16. * camera.zoom, y + 16. * camera.zoom]);
+            let p = s.render(&state, camera, 160, 120).unwrap();
+            assert_eq!(
+                pixel(&p, (x / 2.) as usize, (y / 2.) as usize),
+                [200, 100, 50, 255]
+            );
+            assert_eq!(
+                pixel(&p, (x / 2.) as usize - 1, (y / 2.) as usize),
+                [0, 0, 0, 255]
+            );
+        }
+    }
+}
+
+#[test]
+fn hires_distant_layer_has_half_authored_delta_and_hires_clip_moves_with_it() {
+    let s = scene(
+        "[StageInfo]\nhires=1\n[BG distant]\nspriteno=0,0\nstart=0,40\ndelta=.5,1\nmaskwindow=0,40,31,71\nwindowdelta=.5,1",
+        |_| Ok(bitmap(32, 32, (0, 0), [100, 100, 100, 255])),
+    );
+    let state = StageInstance::new(&s);
+    let camera = Camera {
+        x: 40.,
+        y: -10.,
+        zoom: 1.,
+    };
+    let draws = s.native_draws(&state, camera, &[]).unwrap();
+    assert_eq!(draws[0].quads[0].rect, [150., 25., 166., 41.]);
+    let p = s.render(&state, camera, 160, 120).unwrap();
+    assert_eq!(pixel(&p, 75, 12), [100, 100, 100, 255]);
+    assert_eq!(pixel(&p, 74, 12), [0, 0, 0, 255]);
+}
