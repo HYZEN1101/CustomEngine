@@ -5514,3 +5514,195 @@ trigger1=time=1
     assert!(seen && changed, "{:?}", m.diagnostics);
     assert!(m.projectiles().is_empty());
 }
+
+const PROJECTILE_AIR: &str = r#"
+[Begin Action 700]
+Clsn1Default: 1
+Clsn1[0] = -6,-30,6,-2
+Clsn2Default: 1
+Clsn2[0] = -6,-30,6,-2
+-1,0,0,0,-1
+[Begin Action 701]
+0,0,0,0,3
+[Begin Action 702]
+0,0,0,0,4
+"#;
+
+fn projectile_fixture(extra: &str) -> (Fixture, String) {
+    let f = guard_fixture("guardflag=MA", "");
+    let cns = fs::read_to_string(f.0.join("test.cns")).unwrap();
+    // The root deliberately has no attack boxes during projectile flight.
+    let mut fields = std::collections::BTreeMap::new();
+    for line in "projanim=700\nprojid=97\nprojremovetime=40\nprojhitanim=701\nprojcancelanim=702\nvelocity=5,0".lines().chain(extra.lines()) {
+        let (key,value)=line.split_once('=').unwrap();
+        fields.insert(key,value);
+    }
+    let fields = fields
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cns = cns
+        .replace("anim=200", "anim=0")
+        .replace("type=HitDef", &format!("type=Projectile\n{fields}"));
+    let cns = format!(
+        "{cns}\n[Statedef -2]\n[State -2, count]\ntype=VarSet\ntrigger1=1\nv=20\nvalue=NumProjID(97)\n[State -2, time]\ntype=VarSet\ntrigger1=1\nv=21\nvalue=ProjContactTime(97)\n[State -2, confirm]\ntype=VarSet\ntrigger1=ProjHit97=1, <= 2\nv=22\nvalue=1\n[State -2, negative]\ntype=VarSet\ntrigger1=ProjHit97=0, <= 2\nv=23\nvalue=1\n[State -2, guard]\ntype=VarSet\ntrigger1=ProjGuarded97=1\nv=24\nvalue=1\n[State -2, cancel]\ntype=VarSet\ntrigger1=ProjCancelTime(97)=0\nv=25\nvalue=1"
+    );
+    fs::write(f.0.join("test.cns"), cns).unwrap();
+    (
+        f,
+        format!("{COMBAT_AIR}\n{PROJECTILE_AIR}\n[Begin Action 140]\n0,0,0,0,2"),
+    )
+}
+
+#[test]
+fn projectile_hit_uses_blank_air_boxes_independent_owner_and_contact_queries() {
+    let (f, air) = projectile_fixture("");
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.projectiles().len(), 1);
+    assert_eq!(m.actors[1].life, 1000);
+    for _ in 0..15 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.actors[1].life, 900, "{:?}", m.diagnostics);
+    assert_eq!(m.actors[0].combat.pause, 0);
+    assert_eq!(m.actors[0].combat.contact, 0);
+    assert_eq!(m.actors[0].power, 75);
+    assert_eq!(m.stats[0].hits, 1);
+    assert_eq!(var(&m, 0, 22), 1);
+    assert_eq!(var(&m, 0, 23), 1);
+    assert_eq!(var(&m, 0, 20), 0);
+    assert!(var(&m, 0, 21) > 0);
+    assert_eq!(m.stats[0].errors, 0, "{:?}", m.diagnostics);
+}
+
+#[test]
+fn projectile_guard_uses_guard_damage_and_distinct_event() {
+    let (f, air) = projectile_fixture("");
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    guard_tick(&mut m, &mut c, true, 1, 0);
+    for _ in 0..15 {
+        guard_tick(&mut m, &mut c, false, 1, 0);
+    }
+    assert_eq!(m.actors[1].life, 993, "{:?}", m.diagnostics);
+    assert_eq!(m.stats[0].blocks, 1);
+    assert_eq!(m.stats[0].hits, 0);
+    assert_eq!(m.actors[0].power, 12);
+    assert_eq!(var(&m, 0, 24), 1);
+    assert_eq!(var(&m, 0, 22), 0);
+}
+
+#[test]
+fn projectile_clash_equal_or_stronger_priority_and_cancel_time() {
+    for priorities in ["3", "ifelse(teamside=1,3,1)"] {
+        let (f, air) = projectile_fixture(&format!("projpriority={priorities}"));
+        let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+        m.set_combat(true);
+        tick(&mut m, &mut c, [button_bit('a'), button_bit('a')]);
+        for _ in 0..5 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        assert!(
+            m.projectiles()
+                .iter()
+                .any(|x| x.owner == 1 && x.action == 702),
+            "{:?}",
+            m.diagnostics
+        );
+        assert_eq!(
+            m.projectiles()
+                .iter()
+                .any(|x| x.owner == 0 && x.action == 702),
+            priorities == "3"
+        );
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        assert_eq!(var(&m, 1, 25), 1);
+        assert_eq!(var(&m, 0, 25), i32::from(priorities == "3"));
+        assert_eq!(m.actors[0].life, 1000);
+        assert_eq!(m.actors[1].life, if priorities == "3" { 1000 } else { 900 });
+    }
+}
+
+#[test]
+fn projectile_multihit_and_removal_without_contact() {
+    let (f, air) =
+        projectile_fixture("projhits=2\nprojmisstime=3\nprojremove=0\nvelocity=0,0\noffset=40,0");
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    for _ in 0..12 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.actors[1].life, 800, "{:?}", m.diagnostics);
+    assert_eq!(m.stats[0].hits, 2);
+    assert!(m.projectiles().iter().any(|x| x.action == 700));
+    for _ in 0..40 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert!(m.projectiles().is_empty());
+
+    let (f, air) = projectile_fixture("offset=0,-300\nprojremovetime=3\nprojremanim=701");
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    for _ in 0..3 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert!(m.projectiles().iter().any(|x| x.action == 701));
+    for _ in 0..8 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.actors[1].life, 1000);
+    assert!(m.projectiles().is_empty());
+}
+
+#[test]
+#[ignore = "requires the supplied MYTH archive under CE_COMPAT_ROOT"]
+fn local_myth_projectile_hits_custom_victim_state() {
+    for (button, victim_state) in [('x', 1012), ('y', 1013)] {
+        let (myth, commands) = roster_pair("chars/MYTH/MYTH.def");
+        let f = Fixture::new(COMBAT_CNS, COMBAT_COMMON);
+        let (dummy, dummy_commands) = f.build_with(COMBAT_AIR, [1., 1.]);
+        let mut m = LiveMatch::new(
+            [myth.programs[0].clone(), dummy.programs[0].clone()],
+            [(-80., 0.), (80., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        );
+        let [myth_command, _] = commands;
+        let [dummy_command, _] = dummy_commands;
+        let mut c = [myth_command, dummy_command];
+        m.set_combat(true);
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        player_input(&mut m, &mut c, 0, 1, 0);
+        player_input(&mut m, &mut c, 1, 0, button_bit(button));
+        let mut hit = false;
+        for _ in 0..100 {
+            tick(&mut m, &mut c, [0, 0]);
+            if m.actors[0]
+                .combat
+                .projectile_event
+                .is_some_and(|event| event.id == 1000 && event.kind == 2)
+                && m.actors[1].state == victim_state
+            {
+                assert!(m.actors[1].life < 1000);
+                assert_eq!(m.actors[1].state_owner, 0);
+                hit = true;
+                break;
+            }
+        }
+        assert!(
+            hit,
+            "MYTH {button} failed: defender state {}, life {}, {:?}",
+            m.actors[1].state, m.actors[1].life, m.diagnostics
+        );
+    }
+}

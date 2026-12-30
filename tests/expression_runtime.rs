@@ -228,7 +228,10 @@ fn legacy_forms_delegate_authored_arguments_and_context() {
         ctx.calls[1],
         (2, "animelemtime".into(), vec![Value::Int(2)])
     );
-    assert_eq!(ctx.calls[2], (0, "projhit".into(), vec![Value::Int(123)]));
+    assert_eq!(
+        ctx.calls[2],
+        (0, "projhittime".into(), vec![Value::Int(123)])
+    );
     assert_eq!(
         ctx.calls[3],
         (0, "projhittime".into(), vec![Value::Int(123)])

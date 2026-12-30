@@ -1693,36 +1693,37 @@ impl<'a> Workbench<'a> {
                 } else {
                     Color::RGB(74, 255, 136)
                 });
-                for i in 0..2 {
-                    for b in live.collision_boxes(i, attack) {
-                        let (l, t) = project_origin(
-                            local,
-                            a.stage.ground() + s.stage.shake_y,
-                            draw_camera,
-                            (b.left, b.top),
-                        );
-                        let (r, bottom) = project_origin(
-                            local,
-                            a.stage.ground() + s.stage.shake_y,
-                            draw_camera,
-                            (b.right, b.bottom),
-                        );
-                        if r < 0. || l > local.0 || bottom < 0. || t > local.1 {
-                            continue;
-                        }
-                        let l = l.clamp(0., local.0);
-                        let r = r.clamp(0., local.0);
-                        let t = t.clamp(0., local.1);
-                        let bottom = bottom.clamp(0., local.1);
-                        canvas
-                            .draw_rect(FRect::new(
-                                x + l * scale,
-                                y + t * scale,
-                                ((r - l) * scale).max(1.),
-                                ((bottom - t) * scale).max(1.),
-                            ))
-                            .map_err(|e| e.to_string())?;
+                for b in (0..2)
+                    .flat_map(|i| live.collision_boxes(i, attack))
+                    .chain(live.projectile_collision_boxes(attack))
+                {
+                    let (l, t) = project_origin(
+                        local,
+                        a.stage.ground() + s.stage.shake_y,
+                        draw_camera,
+                        (b.left, b.top),
+                    );
+                    let (r, bottom) = project_origin(
+                        local,
+                        a.stage.ground() + s.stage.shake_y,
+                        draw_camera,
+                        (b.right, b.bottom),
+                    );
+                    if r < 0. || l > local.0 || bottom < 0. || t > local.1 {
+                        continue;
                     }
+                    let l = l.clamp(0., local.0);
+                    let r = r.clamp(0., local.0);
+                    let t = t.clamp(0., local.1);
+                    let bottom = bottom.clamp(0., local.1);
+                    canvas
+                        .draw_rect(FRect::new(
+                            x + l * scale,
+                            y + t * scale,
+                            ((r - l) * scale).max(1.),
+                            ((bottom - t) * scale).max(1.),
+                        ))
+                        .map_err(|e| e.to_string())?;
                 }
             }
         }

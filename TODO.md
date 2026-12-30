@@ -1,10 +1,10 @@
 # Custom Engine — development queue
 
-**Baseline: 0.4.41 · 2026-12-30 · Next: verify MYTH projectile layering on Windows and implement projectile combat.** See [HANDOFF.md](HANDOFF.md) for setup, source map, evidence and release steps. Version numbers below are planning targets, not shipped releases. Split work rather than claiming compatibility early.
+**Baseline: 0.4.42 · 2026-12-30 · Next: verify projectile combat on Windows, then extend Helper combat.** See [HANDOFF.md](HANDOFF.md) for setup, source map, evidence and release steps. Version numbers below are planning targets, not shipped releases. Split work rather than claiming compatibility early.
 
 ## P0 · 0.4.39–40 — Palette ownership and RemapPal
 
-**PAL-01 / FX-02:** King HY white effects and MYTH projectile appearance. 0.4.39 alone was insufficient: both characters use standalone RemapPal. King colors confirmed by user on 0.4.40; MYTH layering acceptance pending.
+**PAL-01 / FX-02:** King HY white effects and MYTH projectile appearance. 0.4.39 alone was insufficient: both characters use standalone RemapPal. King colors confirmed by user on 0.4.40; MYTH layering confirmed by user on 0.4.41.
 
 - [x] Inspect both supplied DEF/CNS/AIR/SFF sets and the three recordings. See docs/COMPATIBILITY-AUDIT.md for exact palette IDs.
 - [x] Implement bounded actor remaps, live vs private helper and Explod maps, and actor Trans subtraction.
@@ -22,26 +22,28 @@
 
 ## P1 · Combat compatibility
 
-### 0.4.41 — Standalone projectiles
+### 0.4.41–42 — Standalone projectiles
 
 - [x] Implement bounded projectile artwork instances, owner, IDs, spawn transform, velocity, acceleration, lifetime, authored removal animation and shared/private palette rules.
-- [ ] Complete exact projectile stage/screen/height bounds, pause scheduling, hit/cancel animations, projremove, projhits and projpriority. Current visual pool uses conservative bounds, no hits.
-- [ ] Confirm MYTH slow down-forward + X shows additive color over black; fast down-forward + Y stays faithful to authored blank collision animation. Recheck both renderers.
-- [ ] Integrate hit, guard, cancellation and contact history with the combat runtime. Wire NumProj, NumProjID and relevant projectile event/time queries to real instances.
-- [ ] Pass miss, hit, guard, projectile clash, repeated ID, mirror match, pause and cleanup traces. Preserve existing AP-class direct HitDefs.
+- [x] Add projectile hit/cancel animations, projremove, projhits, projmisstime, projpriority and independent hitpause.
+- [ ] Complete exact authored projectile stage/screen/height bounds, global-pause allowance and ordering, coordinate scaling, juggle, HitOverride and direct AP vs projectile interaction. Stage/height removal still uses 0.4.41 conservative bounds.
+- [x] User confirms MYTH projectile visuals and King colors work normally on 0.4.41.
+- [ ] Recheck both renderers and new damage/guard behavior on Windows.
+- [x] Integrate root-owned hit, guard, cancellation and last-contact history; wire NumProj, NumProjID, ProjHit, ProjGuarded, ProjContact and their time queries plus ProjCancelTime. Expose AIR boxes via F2.
+- [ ] Extend coverage to repeated IDs, mirror hit order, pauses, multiple same-tick contacts and cleanup after round transitions. Preserve existing AP-class direct HitDefs.
 
-### 0.4.42 — Helpers
+### 0.4.43 — Helpers
 
 - [ ] Extend existing visual helpers to combat and player-type behavior. Audit parent/root/helper redirection, nested ownership, targets, variables, palettes, sound channels and destruction order.
 - [ ] Test simultaneous same-ID helpers, interrupted spawns, parent destruction and reset. No retained hitboxes, bindings, effects or sound channels after cleanup.
 
-### 0.4.43 — Combat audit and round completion
+### 0.4.44 — Combat audit and round completion
 
 - [ ] Compare contact timing, HitDef parameters, guard distance, chip, hitpause, fall/recovery, juggling, HitOverride, reversals, multi-target cases, corner push and throw binding against recorded traces.
 - [ ] Verify helper/projectile interactions with pauses and custom victim states. Audit camera bounds and stage parallax separately from world physics.
 - [ ] Plan and test KO, double KO, timeout, win/lose states, round transitions and match results. Require a complete two-player match without debug intervention before calling it playable.
 
-### 0.4.44 — CPU control
+### 0.4.45 — CPU control
 
 - [ ] Replace placeholder AILevel with per-side human/CPU ownership and configured difficulty. Keep human input separate from CPU decisions.
 - [ ] Test both AILevel-driven scripts and legacy AI activation commands. Do not infer CPU activation solely from names such as “AI” or “CPU”; unusual sequences may be intentional.

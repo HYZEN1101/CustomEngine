@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.42 — Standalone projectile combat
+
+- Share HitDef parsing and evaluated hit payloads with Projectile; keep root hitpause, MoveContact and projectile contacts separate. Use authored Clsn1 even for blank AIR, defender Clsn2, guard flags, damage, custom states, power and independent hitpause.
+- Implement hit counts, miss time, removal/cancel/hit actions and opposing projectile Clsn2 priority clashes. Reset/removal use the same bounded entity pool as 0.4.41.
+- Implement NumProj, NumProjID, last projectile contact/time queries and negated legacy time forms; preload the authored hit/cancel actions and display projectile collision rectangles in F2.
+- Exact stage/edge/height bounds, HitOverride, juggle, direct AP-vs-projectile and full simultaneous-contact ordering remain open. User confirmed 0.4.41 colors/layering; 0.4.42 Windows verification pending.
+
 ## 0.4.41 — Projectile visual foundation
 
 - Add a bounded standalone projectile visual pool with authored AIR, facing, priority, movement, lifetime, removal animation and pause allowance. It is separate from Explods and helpers.

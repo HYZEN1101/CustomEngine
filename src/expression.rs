@@ -770,7 +770,10 @@ impl<'a> Parser<'a> {
                         self.next();
                         let time = self.query(&format!("{stem}time"), vec![id])?;
                         let second = self.comparison_tail(time, delim)?;
-                        return self.binary(Op::And, first, second);
+                        let zero = self.literal(Value::Int(0))?;
+                        let exists = self.binary(Op::Ge, time, zero)?;
+                        let matches = self.binary(Op::And, exists, second)?;
+                        return self.binary(op, matches, value);
                     }
                     return Ok(first);
                 }

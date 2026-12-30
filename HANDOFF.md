@@ -1,10 +1,10 @@
 # Custom Engine — maintainer handoff
 
-**Snapshot: 2026-12-30 · Custom Engine 0.4.41 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). King colors confirmed by user. Verify MYTH visual layering on Windows, then implement projectile combat.
+**Snapshot: 2026-12-30 · Custom Engine 0.4.42 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). King colors and MYTH projectile visuals confirmed by user. Verify projectile contacts on Windows, then implement Helper combat.
 
 ## Recover the right code first
 
-[Repository](https://github.com/HYZEN1101/CustomEngine). The owner pushed 0.4.38 including both Markdown files at 2e43a6e. Apply 0.4.39 to that baseline before the incremental 0.4.40 and 0.4.41 patches; these are not remote pushes. Check git status, git log -1, Cargo.toml and docs/CHANGELOG.md before applying. Back up local work, do not force rejected hunks or stack the historical 0.4.31 recovery patch on this checkout. Do not distribute character files or private audit results.
+[Repository](https://github.com/HYZEN1101/CustomEngine). The owner pushed 0.4.38 including both Markdown files at 2e43a6e. Apply 0.4.39 to that baseline before the incremental 0.4.40, 0.4.41 and 0.4.42 patches; these are not remote pushes. Check git status, git log -1, Cargo.toml and docs/CHANGELOG.md before applying. Back up local work, do not force rejected hunks or stack the historical 0.4.31 recovery patch on this checkout. Do not distribute character files or private audit results.
 
 ## Build and run
 
@@ -65,15 +65,15 @@ All module names below are under src/. Shared immutable definitions and per-inst
 - 0.4.32–35: intro and shared fight effects, follow-up positioning, pause clocks, camera and NEOMAX contact. A projectile-class AP attribute on a direct HitDef does **not** mean the Projectile controller exists.
 - 0.4.36–37: long helper pause values, redirected zoom expressions, cinematic push separation requiring hurt-box overlap, native palette effects for clearer intro text.
 - 0.4.38: vertical mirroring no longer reverses the flame sweep. Visible artwork has priority. Each archive has one worker, 32 queued IDs, up to eight outstanding results, a 4 MiB decode watermark and an 8 MiB individual sprite limit. The 24 MiB/256-sprite supplemental cache is not a total RAM limit. One result can cross the watermark. A pending effect can reuse a resident sample up to six ticks back without crossing an intentional blank or known missing frame. Do not apply this to collision or simulation.
-- Current effect/helper pool limits: 64 Explods per owner, 128 per match; 32 helpers per root, 64 per match. Preserve bounded work, cancellation and shared archive identity for mirror matches.
+- Current effect/helper pool limits: 64 Explods per owner, 128 per match; 32 helpers per root, 64 per match; 64 projectiles per root, 128 per match. Preserve bounded work, cancellation and shared archive identity for mirror matches.
 
 ## Open defects and next investigation
 
 **PAL-01 and FX-02:** Supplied King-HY and MYTH scripts use standalone RemapPal. Version 0.4.40 adds source-aware color selection and actor Trans. See docs/COMPATIBILITY-AUDIT.md for the exact destinations. The first 1,024 SFF2 records per archive are eligible. Inspect sprite_file.rs → preview_ui::sprite_bitmap → stage_scene::Bitmap.palette_source → state_runtime::PaletteMap → battle_ui.rs. Do not mutate shared palette buffers: native texture keys rely on stable palette identity.
 
-For the local trace, extract the two character directories directly under the authorized content root’s chars directory. Set CE_COMPAT_ROOT to that root and run `cargo test --locked --test state_runtime local_king_myth_palette_traces -- --ignored --nocapture`. Recheck both intro colors, then MYTH's two projectile speeds. The moving effect is a helper. The authored two-tick Projectile instances are separate; 0.4.41 adds their artwork in an independent bounded pool; damage, hit/guard/cancel events and exact bounds remain pending. The fast move uses a deliberately blank AIR action. Do not substitute an arbitrary colored sprite.
+For the local trace, extract the two character directories directly under the authorized content root’s chars directory. Set CE_COMPAT_ROOT to that root and run `cargo test --locked --test state_runtime local_king_myth_palette_traces -- --ignored --nocapture`. Recheck both intro colors, then MYTH's two projectile speeds. The moving effect is a helper. The authored two-tick Projectile instances are separate; 0.4.41 adds their artwork in an independent bounded pool; 0.4.42 adds hit/guard/cancel events, damage, hit limits, contact queries and F2 projectile collision boxes. Exact bounds and advanced timing remain pending. The fast move uses a deliberately blank AIR action. Do not substitute an arbitrary colored sprite.
 
-**Other limitations:** AILevel, NumProj, MoveReversed and InGuardDist currently return zero in the runtime dispatch. Visual helpers are not full combatants. Full KO/results, projectile contacts, 3D rotation and some palette ownership, stage-edge and timing behavior remain incomplete. Preview budgets can truncate large stages; cold archive indexing may still delay initial art. A prior cold pillar diagnostic missed the first ten ticks; the prefetched test does not guarantee cold playback. Treat historical performance figures as observations, not guarantees.
+**Other limitations:** AILevel and MoveReversed currently return zero in the runtime dispatch. NumProj and InGuardDist now account for standalone projectiles. Visual helpers are not full combatants. Full KO/results, Helper contacts, advanced projectile interactions, 3D rotation and some palette ownership, stage-edge and timing behavior remain incomplete. Preview budgets can truncate large stages; cold archive indexing may still delay initial art. A prior cold pillar diagnostic missed the first ten ticks; the prefetched test does not guarantee cold playback. Treat historical performance figures as observations, not guarantees.
 
 ## Evidence and regression plan
 
@@ -81,6 +81,7 @@ For the local trace, extract the two character directories directly under the au
 - Historical 0.4.0 audit: 178 parsed, no failed or incomplete dependencies, 826 diagnostics. This was read-only parsing. Do not assume later script compatibility from that number.
 - 0.4.40: the optional King/MYTH palette trace passed using both supplied archives. The separate local_king_normals_hit_and_hard_kick_stops test fails at the first hit-count assertion on both 0.4.39 and 0.4.40 with this King archive. Do not count this as a visual palette failure.
 - Last recorded 0.4.39 Linux suite: 227 passed, 36 ignored by default. Eight optional Akuma gameplay tests passed separately. A prefetched local archive replay sampled four pillar actions over 90 ticks without missing or bridged samples. The owner confirmed the visible fixes on their setup. No independent Windows release certification is implied.
+- 0.4.42: new tests cover the blank projectile AIR collision path, guard chip, separate projectile hit confirmation/time, priority clashes, multihits, and lifetime removal. Optional local_myth_projectile_hits_custom_victim_state tests actual MYTH scripts against a synthetic defender. Windows validation pending.
 - Local character tests require exact relative paths. The King normals test checks combat, **not** PAL-01. Do not blindly enable every ignored test: some require SDL dummy drivers, codecs, other fighters or stage fixtures.
 
 ~~~powershell

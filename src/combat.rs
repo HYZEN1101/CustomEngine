@@ -1,5 +1,5 @@
 //! Original bounded two-root combat data. AIR overlap alone is not a hit.
-//! No projectile or Helper combat entities yet.
+//! Standalone projectiles use the same hit payloads; Helper combat is pending.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attr {
     states: u8,
@@ -75,6 +75,13 @@ impl Attr {
                 _ => 0,
             },
             ..self
+        }
+    }
+    pub fn with_default_state(self, state: char) -> Self {
+        if self.states == 0 {
+            self.with_state(state)
+        } else {
+            self
         }
     }
     pub fn direct(self) -> bool {
@@ -276,8 +283,15 @@ impl Default for GetHit {
         }
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectileEvent {
+    pub id: i32,
+    pub kind: u8,
+    pub tick: u64,
+}
 #[derive(Debug, Default)]
 pub struct Combat {
+    pub projectile_event: Option<ProjectileEvent>,
     pub enabled: bool,
     pub attack: Option<Hit>,
     pub guard_dist: Option<f64>,
