@@ -1,10 +1,10 @@
 # Custom Engine — maintainer handoff
 
-**Snapshot: 2026-12-30 · Custom Engine 0.4.45 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). King colors and MYTH projectile visuals confirmed by user. Verify Exile orb/standing B, Good-Man projectile variants and King throw/air contact/layering on Windows, then implement Helper combat.
+**Snapshot: 2026-12-30 · Custom Engine 0.4.46 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). King colors and MYTH projectile visuals confirmed by user. Verify Exile orb/standing B, Good-Man projectile variants and King throw/air contact/layering on Windows, then extend helper combat to helper defenders. Good-Man 1200/1300/1700 now have local scripted contact coverage; Exile corner recoil implemented, precise recorded move parity still open.
 
 ## Recover the right code first
 
-[Repository](https://github.com/HYZEN1101/CustomEngine). The owner pushed 0.4.38 including both Markdown files at 2e43a6e. Apply 0.4.39 to that baseline before the incremental 0.4.40, 0.4.41, 0.4.42, 0.4.43, 0.4.44 and 0.4.45 patches; these are not remote pushes. Check git status, git log -1, Cargo.toml and docs/CHANGELOG.md before applying. Back up local work, do not force rejected hunks or stack the historical 0.4.31 recovery patch on this checkout. Do not distribute character files or private audit results.
+[Repository](https://github.com/HYZEN1101/CustomEngine). The owner pushed 0.4.38 including both Markdown files at 2e43a6e. Apply 0.4.39 to that baseline before the incremental 0.4.40, 0.4.41, 0.4.42, 0.4.43, 0.4.44, 0.4.45 and 0.4.46 patches; these are not remote pushes. Check git status, git log -1, Cargo.toml and docs/CHANGELOG.md before applying. Back up local work, do not force rejected hunks or stack the historical 0.4.31 recovery patch on this checkout. Do not distribute character files or private audit results.
 
 ## Build and run
 
@@ -73,7 +73,7 @@ All module names below are under src/. Shared immutable definitions and per-inst
 
 For the local trace, extract the two character directories directly under the authorized content root’s chars directory. Set CE_COMPAT_ROOT to that root and run `cargo test --locked --test state_runtime local_king_myth_palette_traces -- --ignored --nocapture`. Recheck both intro colors, then MYTH's two projectile speeds. The moving effect is a helper. The authored two-tick Projectile instances are separate; 0.4.41 adds their artwork in an independent bounded pool; 0.4.42 adds hit/guard/cancel events, damage, hit limits, contact queries and F2 projectile collision boxes. Exact bounds and advanced timing remain pending. The fast move uses a deliberately blank AIR action. Do not substitute an arbitrary colored sprite.
 
-**Other limitations:** AILevel and MoveReversed currently return zero in the runtime dispatch. NumProj and InGuardDist now account for standalone projectiles. Visual helpers are not full combatants. Full KO/results, Helper contacts, advanced projectile interactions, 3D rotation and some palette ownership, stage-edge and timing behavior remain incomplete. Preview budgets can truncate large stages; cold archive indexing may still delay initial art. A prior cold pillar diagnostic missed the first ten ticks; the prefetched test does not guarantee cold playback. Treat historical performance figures as observations, not guarantees.
+**Other limitations:** AILevel and MoveReversed currently return zero in the runtime dispatch. NumProj and InGuardDist now account for standalone projectiles. Helpers can hit root fighters, but are not yet full combatants. Full KO/results, Helper contacts, advanced projectile interactions, 3D rotation and some palette ownership, stage-edge and timing behavior remain incomplete. Preview budgets can truncate large stages; cold archive indexing may still delay initial art. A prior cold pillar diagnostic missed the first ten ticks; the prefetched test does not guarantee cold playback. Treat historical performance figures as observations, not guarantees.
 
 ## Evidence and regression plan
 

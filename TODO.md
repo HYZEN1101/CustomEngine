@@ -1,6 +1,6 @@
 # Custom Engine — development queue
 
-**Baseline: 0.4.45 · 2026-12-30 · Next: verify Exile orb and standing heavy kick, Good-Man projectiles and King throw/air contact on Windows, then extend Helper combat.** See [HANDOFF.md](HANDOFF.md) for setup, source map, evidence and release steps. Version numbers below are planning targets, not shipped releases. Split work rather than claiming compatibility early.
+**Baseline: 0.4.46 · 2026-12-30 · Next: verify Good-Man helper attacks and Exile kick/corner recoil on Windows, then complete helper defender combat.** See [HANDOFF.md](HANDOFF.md) for setup, source map, evidence and release steps. Version numbers below are planning targets, not shipped releases. Split work rather than claiming compatibility early.
 
 ## P0 · 0.4.39–40 — Palette ownership and RemapPal
 
@@ -38,7 +38,9 @@
 
 - [x] Implement deterministic VarRandom, explicit helper ScreenBound clamping and HitDef/Projectile victim PalFX.
 - [ ] Verify Exile down-forward+C bouncing orb and standing B (both hits / second-hit palette effect) on Windows. ReversalDef and exact angled helper rendering remain open.
-- [ ] Extend existing visual helpers to combat and player-type behavior. Audit parent/root/helper redirection, nested ownership, targets, variables, palettes, sound channels and destruction order.
+- [x] Helper HitDefs against root fighters: independent hitpause, contact, target ownership, sparks, custom victim states and root power. Test Good-Man 1200 (downed victim), 1300 and 1700.
+- [x] Parse HitDef corner recoil and integrate decaying displacement independently from Vel X.
+- [ ] Extend helpers to receive hits, helper-vs-helper contacts, and player-type behavior. Audit parent/root/helper redirection, nested ownership, targets, variables, palettes, sound channels and destruction order.
 - [ ] Test simultaneous same-ID helpers, interrupted spawns, parent destruction and reset. No retained hitboxes, bindings, effects or sound channels after cleanup.
 
 ### 0.4.47 — Combat audit and round completion

@@ -1,5 +1,5 @@
 //! Original bounded two-root combat data. AIR overlap alone is not a hit.
-//! Standalone projectiles use the same hit payloads; Helper combat is pending.
+//! Standalone projectiles and helper attacks use the same hit payloads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attr {
     states: u8,
@@ -83,6 +83,9 @@ impl Attr {
         } else {
             self
         }
+    }
+    pub fn air(self) -> bool {
+        self.states & 4 != 0
     }
     pub fn direct(self) -> bool {
         self.attacks != 0 && !self.throw()
@@ -197,6 +200,7 @@ pub struct Hit {
     pub affects_enemy: bool,
     pub flags: HitFlags,
     pub guard: GuardData,
+    pub corner_push: [f64; 5],
     pub damage: i32,
     pub pause: [u32; 2],
     pub velocity: [[f64; 2]; 2],

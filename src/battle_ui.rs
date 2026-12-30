@@ -959,9 +959,8 @@ impl<'a> Workbench<'a> {
                         // inactive banks available to negative command triggers.
                         let frames = std::array::from_fn(|i| self.command_states[i].as_ref());
                         let old_phase = live.round_phase();
-                        let previous_hits = live.actors.each_ref().map(|actor| actor.combat.hits);
-                        let previous_blocks =
-                            live.actors.each_ref().map(|actor| actor.combat.blocks);
+                        let previous_hits = live.stats.each_ref().map(|stats| stats.hits);
+                        let previous_blocks = live.stats.each_ref().map(|stats| stats.blocks);
                         let previous_life = live.actors.each_ref().map(|actor| actor.life);
                         live.set_audio_view(
                             f64::from(s.camera.x),
@@ -990,8 +989,8 @@ impl<'a> Workbench<'a> {
                             }
                         }
                         for i in 0..2 {
-                            let blocked = live.actors[i].combat.blocks != previous_blocks[i];
-                            if blocked || live.actors[i].combat.hits != previous_hits[i] {
+                            let blocked = live.stats[i].blocks != previous_blocks[i];
+                            if blocked || live.stats[i].hits != previous_hits[i] {
                                 let j = 1 - i;
                                 log.info(format!(
                                     "{} P{} -> P{} tick {} damage {} HP {} state {}",
@@ -1872,8 +1871,8 @@ impl<'a> Workbench<'a> {
                             actor.position[1],
                             actor.velocity[0],
                             actor.velocity[1],
-                            actor.combat.hits,
-                            actor.combat.blocks,
+                            live.stats[i].hits,
+                            live.stats[i].blocks,
                             actor.combat.pause + actor.combat.incoming.shake,
                             self.artwork_status(i)
                         ),

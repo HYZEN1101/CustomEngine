@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.46 — Helper contacts and corner recoil
+
+- Helpers can arm independent HitDefs and hit opposing root fighters using their AIR boxes, position, facing and authored size. Hitpause, contact history, custom states, hit sparks and target ownership belong to the helper, while power goes to the owning fighter.
+- Add ground, air, down, guard and airguard corner recoil with legacy defaults, world-direction decay and edge gating. Does not overwrite scripted Vel X.
+- Local Good-Man 1200 (requires a downed victim), 1300 and 1700 connect. Exile's kick uses corner recoil parameters; exact Windows video parity is not verified. Helper defenders, ReversalDef, multi-target arbitration and exact pause ordering remain upcoming work.
+
 ## 0.4.45 — Helper random movement and hit palette effects
 
 - Implement bounded deterministic VarRandom with inclusive, reversed, default and single-value ranges, including the full i32 span.

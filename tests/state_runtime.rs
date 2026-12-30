@@ -6144,3 +6144,175 @@ fn local_exile_orb_and_kick() {
         );
     }
 }
+
+#[test]
+fn helper_hitdef_credits_the_helper_not_its_root() {
+    let source = format!(
+        "{COMBAT_CNS}\n{}",
+        r#"
+[Statedef 200]
+type=S
+movetype=A
+physics=N
+anim=200
+ctrl=0
+[State 200, helper]
+type=Helper
+trigger1=time=0
+id=700
+stateno=700
+pos=30,0
+[Statedef 700]
+type=S
+movetype=A
+physics=N
+anim=200
+[State 700, contact]
+type=HitDef
+trigger1=time=0
+attr=S,NA
+damage=30
+pausetime=3,4
+getpower=25
+p2stateno=710
+[State 700, confirm]
+type=VarSet
+trigger1=MoveHit=1 && NumTarget=1
+v=3
+value=1
+[Statedef 710]
+type=S
+movetype=H
+physics=N
+anim=0
+ctrl=0
+"#
+    );
+    // Only the replacement state definition should be present.
+    let source = source.replacen(
+        COMBAT_CNS,
+        COMBAT_CNS.split("[Statedef 200]").next().unwrap(),
+        1,
+    );
+    let f = Fixture::new(&source, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[1].life, 970);
+    assert_eq!(m.actors[1].state, 710);
+    assert_eq!(m.actors[0].combat.contact, 0);
+    assert_eq!(m.actors[0].combat.pause, 0);
+    assert_eq!(m.actors[0].power, 25);
+    let h = m.helpers().next().unwrap();
+    assert_eq!(h.actor.combat.pause, 3);
+    assert_eq!(h.actor.combat.hits, 1);
+    let t = h.actor.time;
+    for _ in 0..3 {
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(m.helpers().next().unwrap().actor.time, t);
+    }
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(
+        m.helpers()
+            .next()
+            .unwrap()
+            .actor
+            .vars
+            .read("var", 3)
+            .unwrap()
+            .integer()
+            .unwrap(),
+        1
+    );
+    assert_eq!(m.actors[1].life, 970);
+}
+
+#[test]
+#[ignore = "requires supplied Good-Man character under CE_COMPAT_ROOT"]
+fn local_good_man_helper_attacks() {
+    for (state, button, direction, helper, reaction) in [
+        (1200, 'y', -1, 1201, 35),
+        (1300, 'a', 1, 1301, 1310),
+        (1700, 'a', -1, 1701, 1710),
+    ] {
+        let (good, commands) =
+            roster_pair("chars/Good-Man-CKOFM/Good-Man-CKOFM/Good-Man-CKOFM.def");
+        let source = if state == 1200 {
+            COMBAT_CNS.replace("type=S\nmovetype=I", "type=L\nmovetype=H")
+        } else {
+            COMBAT_CNS.to_string()
+        };
+        let f = Fixture::new(
+            &format!("[Size]\nground.front=20\nground.back=20\n{source}"),
+            &format!("{COMBAT_COMMON}\n[Statedef 35]\ntype=A\nmovetype=H\nphysics=N\nanim=0"),
+        );
+        let (dummy, dummy_commands) = f.build_with(
+            &COMBAT_AIR.replace("-12,-35,12,0", "-20,-130,20,10"),
+            [1., 1.],
+        );
+        let mut m = LiveMatch::new(
+            [good.programs[0].clone(), dummy.programs[0].clone()],
+            [(-40., 0.), (20., 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        );
+        let [a, _] = commands;
+        let [b, _] = dummy_commands;
+        let mut c = [a, b];
+        m.set_combat(true);
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        player_input(&mut m, &mut c, 0, 1, 0);
+        player_input(&mut m, &mut c, direction, 0, 0);
+        player_input(&mut m, &mut c, 0, 0, button_bit(button));
+        assert_eq!(m.actors[0].state, state);
+        let mut contacts = 0;
+        let mut states = std::collections::BTreeSet::new();
+        for _ in 0..220 {
+            tick(&mut m, &mut c, [0, 0]);
+            states.insert(m.actors[1].state);
+            if let Some(h) = m.helpers().find(|h| h.id == helper) {
+                contacts = contacts.max(h.actor.combat.hits);
+            }
+        }
+        println!(
+            "state {state}: contacts {contacts}, victim states {states:?}, HP {}, diagnostics {:?}",
+            m.actors[1].life, m.diagnostics
+        );
+        assert!(contacts > 0, "state {state}");
+        assert!(states.contains(&reaction), "state {state}: {states:?}");
+    }
+}
+
+#[test]
+fn corner_push_uses_independent_world_recoil_and_only_starts_at_edge() {
+    let f = Fixture::new(
+        &COMBAT_CNS.replace("damage=100,0", "damage=100,0\nground.cornerpush.veloff=-5"),
+        COMBAT_COMMON,
+    );
+    for slot in 0..2 {
+        for corner in [false, true] {
+            let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+            let dir = if slot == 0 { 1. } else { -1. };
+            m.set_combat(true);
+            m.set_stage_bounds((-100., 100.));
+            m.set_gameplay_edges((-100., 100.));
+            m.actors[slot].position[0] = dir * if corner { 60. } else { -20. };
+            m.actors[1 - slot].position[0] = dir * if corner { 100. } else { 20. };
+            let x = m.actors[slot].position[0];
+            let mut buttons = [0, 0];
+            buttons[slot] = button_bit('a');
+            tick(&mut m, &mut c, buttons);
+            assert_eq!(m.actors[1 - slot].life, 900);
+            for _ in 0..4 {
+                tick(&mut m, &mut c, [0, 0]);
+            }
+            assert!(
+                (m.actors[slot].position[0] - x + if corner { 5. * dir } else { 0. }).abs() < 0.01
+            );
+            assert_eq!(m.actors[slot].velocity[0], 0.);
+        }
+    }
+}

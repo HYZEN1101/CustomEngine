@@ -208,6 +208,7 @@ struct HitPlan {
     guard_dist: Option<Param>,
     pause: [Option<Param>; 2],
     velocity: [[Option<Param>; 2]; 2],
+    corner_push: [Option<Param>; 5],
     time: [Option<Param>; 2],
     slide: Option<Param>,
     anim: [i32; 2],
@@ -347,6 +348,13 @@ impl HitPlan {
             guard_dist: optional("guard.dist")?,
             pause,
             velocity,
+            corner_push: [
+                optional("ground.cornerpush.veloff")?,
+                optional("air.cornerpush.veloff")?,
+                optional("down.cornerpush.veloff")?,
+                optional("guard.cornerpush.veloff")?,
+                optional("airguard.cornerpush.veloff")?,
+            ],
             power,
             time: [optional("ground.hittime")?, optional("air.hittime")?],
             slide: optional("ground.slidetime")?,
@@ -2707,6 +2715,8 @@ pub struct Actor {
     pub physics: char,
     pub position: [f64; 2],
     pub velocity: [f64; 2],
+    // Independent world-direction recoil; never overwrites Vel X.
+    corner_recoil: f64,
     pub facing: i8,
     pub vars: Variables,
     pub life: i32,
@@ -2744,6 +2754,15 @@ pub struct Actor {
 fn int(n: u64) -> Value {
     Value::Int(n.min(i32::MAX as u64) as i32)
 }
+fn step_corner_recoil(a: &mut Actor, scale: f64) {
+    if a.corner_recoil != 0. {
+        a.position[0] = bounded(a.position[0] + a.corner_recoil);
+        a.corner_recoil *= 0.7;
+        if a.corner_recoil.abs() * scale < 1. {
+            a.corner_recoil = 0.;
+        }
+    }
+}
 fn bounded(v: f64) -> f64 {
     v.clamp(-100_000., 100_000.)
 }
@@ -2774,6 +2793,7 @@ impl Actor {
             physics: 's',
             position,
             velocity: [0.; 2],
+            corner_recoil: 0.,
             facing,
             vars: Variables::default(),
             life: life_max,
@@ -3296,6 +3316,7 @@ impl Context for LiveContext<'_> {
                 self.programs,
                 self.scales,
                 self.projectiles,
+                self.actors.helpers,
                 root,
             ) as i32),
             "hitcount" if a.combat.enabled => Value::Int(a.combat.count),
@@ -3568,6 +3589,7 @@ fn guard_distance(
     programs: &[Arc<RuntimeProgram>; 2],
     scales: [f64; 2],
     projectiles: &[ProjectileVisual],
+    helpers: &BTreeMap<usize, Helper>,
     defender: usize,
 ) -> bool {
     let i = 1 - defender;
@@ -3581,6 +3603,21 @@ fn guard_distance(
             && x.hit.is_some()
             && x.hits_left > 0
             && (b.position[0] * scales[defender] - x.position[0]).abs() < x.guard_dist
+    }) {
+        return true;
+    }
+    if helpers.values().any(|h| {
+        !h.dead
+            && h.root == i
+            && h.actor.move_type == 'a'
+            && h.actor.life > 0
+            && h.actor.combat.attack.is_some()
+            && (b.position[0] * scales[defender] - h.actor.position[0] * scales[i]).abs()
+                < h.actor
+                    .combat
+                    .guard_dist
+                    .unwrap_or(programs[i].physics.attack_dist)
+                    * scales[i]
     }) {
         return true;
     }
@@ -3788,6 +3825,22 @@ fn evaluate_hit(
         ],
         kill: num(plan.guard_kill, 1.)? != 0.,
     };
+    let ground_push = bounded(num(
+        plan.corner_push[0],
+        if plan.attr.air() {
+            0.
+        } else {
+            guard.velocity[0][0] * 1.3
+        },
+    )?);
+    let guard_push = bounded(num(plan.corner_push[3], ground_push)?);
+    let corner_push = [
+        ground_push,
+        bounded(num(plan.corner_push[1], ground_push)?),
+        bounded(num(plan.corner_push[2], ground_push)?),
+        guard_push,
+        bounded(num(plan.corner_push[4], guard_push)?),
+    ];
     let guard_dist = num(plan.guard_dist, -1.)?;
     let id = num(plan.id, 0.)?.clamp(0., i32::MAX as f64) as i32;
     let chain_id = num(plan.chain_id, -1.)? as i32;
@@ -3888,6 +3941,7 @@ fn evaluate_hit(
             damage,
             pause,
             velocity,
+            corner_push,
             time,
             slide,
             anim: plan.anim,
@@ -4611,6 +4665,7 @@ fn execute(
                         c.programs,
                         c.scales,
                         c.projectiles,
+                        c.actors.helpers,
                         link.entity,
                     )
                 {
@@ -4779,6 +4834,7 @@ fn execute(
                 0,
                 root,
             );
+            actor.combat.enabled = c.actors[root].combat.enabled;
             actor.palette = c.actors[i].palette;
             actor.mappings = c.actors[i].mappings.fork(private);
             if destination.is_some() {
@@ -5405,6 +5461,12 @@ impl LiveMatch {
             a.combat.incoming.down_remaining =
                 constant(&self.programs[i], "data.liedown.time", 60).max(0) as u32;
         }
+        for helper in self.helpers.values_mut() {
+            helper.actor.combat = Combat {
+                enabled,
+                ..Default::default()
+            };
+        }
     }
     pub fn combat_enabled(&self) -> bool {
         self.actors[0].combat.enabled
@@ -5614,8 +5676,19 @@ impl LiveMatch {
     /// World-axis AIR rectangles for the executed action, even if its artwork
     /// was not cached. Empty/unsupported actions do not invent hitboxes.
     pub fn collision_boxes(&self, i: usize, attack: bool) -> impl Iterator<Item = WorldBox> + '_ {
-        let actor = &self.actors[i];
-        let program = &self.programs[i];
+        let (actor, root, helper_scale) = if i < 2 {
+            (
+                &self.actors[i],
+                i,
+                [
+                    self.programs[i].physics.sprite_scale.0,
+                    self.programs[i].physics.sprite_scale.1,
+                ],
+            )
+        } else {
+            let h = &self.helpers[&i];
+            (&h.actor, h.root, h.scale)
+        };
         let action = self.programs[actor.anim_owner].action(actor.anim);
         let frame = action.map(|a| a.frame_at(actor.display_elapsed));
         let boxes = action
@@ -5629,14 +5702,17 @@ impl LiveMatch {
             })
             .unwrap_or(&[]);
         let scale = (
-            self.scales[i] * program.physics.sprite_scale.0,
-            self.scales[i] * program.physics.sprite_scale.1,
+            self.scales[root] * helper_scale[0],
+            self.scales[root] * helper_scale[1],
         );
         let flip = (
             frame.is_some_and(|f| f.flip_x) ^ (actor.facing < 0),
             frame.is_some_and(|f| f.flip_y),
         );
-        let axis = self.stage_position(i);
+        let axis = (
+            (actor.position[0] * self.scales[root]) as f32,
+            (actor.position[1] * self.scales[root]) as f32,
+        );
         boxes
             .iter()
             .map(move |b| b.project(axis, (scale.0 as f32, scale.1 as f32), flip))
@@ -5663,16 +5739,21 @@ impl LiveMatch {
         {
             return None;
         }
-        self.contact_reaction(i, h, command, false)
+        self.contact_reaction(i, i, h, command, false)
     }
     fn contact_reaction(
         &self,
         i: usize,
+        entity: usize,
         h: Hit,
         command: Option<&CommandState>,
         projectile: bool,
     ) -> Option<(Hit, i32, bool, bool)> {
-        let a = &self.actors[i];
+        let a = if entity < 2 {
+            &self.actors[i]
+        } else {
+            &self.helpers[&entity].actor
+        };
         let b = &self.actors[1 - i];
         if b.life <= 0
             || b.nohit_time > 0
@@ -5766,21 +5847,64 @@ impl LiveMatch {
         {
             candidates[1] = None;
         }
-        self.apply_contacts(candidates, [None, None], commands);
+        self.apply_contacts(candidates, [None, None], [0, 1], commands);
+    }
+    // Helpers are independent attackers. Only root defenders are supported in
+    // this pass; helper-vs-helper and attacks against helpers are future work.
+    fn resolve_helper_hits(&mut self, commands: [Option<&CommandState>; 2]) {
+        if !self.combat_enabled() || self.round.phase != RoundPhase::Active {
+            return;
+        }
+        let ids: Vec<_> = self.helpers.keys().copied().collect();
+        for entity in ids {
+            let helper = &self.helpers[&entity];
+            let a = &helper.actor;
+            let i = helper.root;
+            let Some(mut h) = a.combat.attack else {
+                continue;
+            };
+            if helper.dead || a.move_type == 'i' || a.life <= 0 || a.combat.pause > 0 || h.consumed
+            {
+                continue;
+            }
+            h.attr = h.attr.with_state(a.state_type);
+            if !self
+                .collision_boxes(entity, true)
+                .any(|a| self.collision_boxes(1 - i, false).any(|b| a.overlaps(b)))
+            {
+                continue;
+            }
+            let Some(contact) = self.contact_reaction(i, entity, h, commands[1 - i], false) else {
+                continue;
+            };
+            let mut candidates = [None, None];
+            let mut entities = [0, 1];
+            candidates[i] = Some(contact);
+            entities[i] = entity;
+            self.apply_contacts(candidates, [None, None], entities, commands);
+        }
     }
     fn apply_contacts(
         &mut self,
         candidates: [Option<(Hit, i32, bool, bool)>; 2],
         sources: [Option<usize>; 2],
+        entities: [usize; 2],
         commands: [Option<&CommandState>; 2],
     ) {
         let traded = candidates.iter().all(Option::is_some);
+        let attacker = |i: usize| {
+            if entities[i] < 2 {
+                &self.actors[i]
+            } else {
+                &self.helpers[&entities[i]].actor
+            }
+        };
         let facing = std::array::from_fn::<_, 2, _>(|i| {
-            sources[i].map_or(self.actors[i].facing, |idx| self.projectiles[idx].facing)
+            sources[i].map_or(attacker(i).facing, |idx| self.projectiles[idx].facing)
         });
         let origins = std::array::from_fn::<_, 2, _>(|i| {
             sources[i].map_or_else(
-                || self.actors[i].position.map(|v| v * self.scales[i]),
+                || attacker(i).position.map(|v| v * self.scales[i]),
                 |idx| self.projectiles[idx].position,
             )
         });
@@ -5816,12 +5940,13 @@ impl LiveMatch {
                 if sources[i].is_some() {
                     self.spawn_projectile_spark(i, reference, h.spark_xy, origins[i], facing[i]);
                 } else {
-                    self.spawn_hit_spark(i, reference, h.spark_xy);
+                    self.spawn_hit_spark(entities[i], reference, h.spark_xy);
                 }
             }
-            let att = &mut self.actors[i];
+            let entity = entities[i];
             if let Some(sound) = h.sounds[usize::from(*guarding)] {
                 let mut cue = PlaySound::cue(i, sound);
+                cue.emitter = entity;
                 cue.pan = pan;
                 cue.volume = (100.
                     * if sound.common {
@@ -5832,6 +5957,11 @@ impl LiveMatch {
                 .clamp(0., 100.) as u8;
                 queue_sound(&mut self.sound_events, SoundEvent::Play(cue));
             }
+            let att = if entity < 2 {
+                &mut self.actors[i]
+            } else {
+                &mut self.helpers.get_mut(&entity).unwrap().actor
+            };
             if *guarding {
                 att.combat.blocks = att.combat.blocks.saturating_add(1);
             } else {
@@ -5870,13 +6000,36 @@ impl LiveMatch {
                 };
             }
             let power = if *guarding { h.guard.power } else { h.power };
-            att.power = att.power.saturating_add(power[0]).clamp(0, att.power_max);
+            let root = &mut self.actors[i];
+            root.power = root.power.saturating_add(power[0]).clamp(0, root.power_max);
         }
         for (i, candidate) in candidates.into_iter().enumerate() {
             let Some((h, id, air, guarding)) = candidate else {
                 continue;
             };
             let j = 1 - i;
+            // The stage screen margin, not the camera center or the physical wall,
+            // determines whether an authored corner recoil starts.
+            let x = self.x_world(j);
+            let at_edge = (x - edge_bounds.0).abs() < 5. || (x - edge_bounds.1).abs() < 5.;
+            if sources[i].is_none() && at_edge {
+                let mode = if guarding {
+                    3 + usize::from(air)
+                } else if self.actors[j].state_type == 'l' {
+                    2
+                } else {
+                    usize::from(air)
+                };
+                let recoil =
+                    h.corner_push[mode] * f64::from(hit_facing[i]) * self.scales[h.p1_owner]
+                        / self.scales[i];
+                let a = if entities[i] < 2 {
+                    &mut self.actors[i]
+                } else {
+                    &mut self.helpers.get_mut(&entities[i]).unwrap().actor
+                };
+                a.corner_recoil = recoil;
+            }
             // Snapshot contact axes before state changes, facing changes or push.
             let origin = origins[i];
             let mut position = self.actors[j].position.map(|v| v * self.scales[j]);
@@ -5899,7 +6052,15 @@ impl LiveMatch {
                 ];
             }
             if sources[i].is_none() {
-                self.actors[i].sprpriority = h.draw_priority[0];
+                if entities[i] < 2 {
+                    self.actors[i].sprpriority = h.draw_priority[0];
+                } else {
+                    self.helpers
+                        .get_mut(&entities[i])
+                        .unwrap()
+                        .actor
+                        .sprpriority = h.draw_priority[0];
+                }
             }
             self.actors[j].sprpriority = h.draw_priority[1];
             if !guarding {
@@ -5941,16 +6102,24 @@ impl LiveMatch {
             }
             if !guarding && !traded && h.p1_state >= 0 {
                 let program = Arc::clone(&self.programs[h.p1_owner]);
-                if request_state_owned(&program, &mut ctx, i, h.p1_owner, h.p1_state, Some(0), None)
-                    .is_err()
+                if request_state_owned(
+                    &program,
+                    &mut ctx,
+                    entities[i],
+                    h.p1_owner,
+                    h.p1_state,
+                    Some(0),
+                    None,
+                )
+                .is_err()
                 {
                     continue;
                 }
             }
             if sources[i].is_none() && !guarding {
-                ctx.actors[i].face(hit_facing[i]);
+                ctx.actors[entities[i]].face(hit_facing[i]);
             }
-            ctx.actors[i].target = Some(TargetLink {
+            ctx.actors[entities[i]].target = Some(TargetLink {
                 entity: j,
                 hit_id: h.id,
                 bind_time: if guarding { 0 } else { h.snap_time },
@@ -6151,14 +6320,14 @@ impl LiveMatch {
             {
                 continue;
             }
-            let Some(contact) = self.contact_reaction(i, h, commands[1 - i], true) else {
+            let Some(contact) = self.contact_reaction(i, i, h, commands[1 - i], true) else {
                 continue;
             };
             let mut contacts = [None, None];
             let mut sources = [None, None];
             contacts[i] = Some(contact);
             sources[i] = Some(idx);
-            self.apply_contacts(contacts, sources, commands);
+            self.apply_contacts(contacts, sources, [0, 1], commands);
         }
         self.projectiles.retain(|x| !x.dead);
     }
@@ -6238,12 +6407,19 @@ impl LiveMatch {
             if keyctrl {
                 sched.run_pass(&p, &mut evaluator, &mut ctx, -1, root);
             }
+            let paused = ctx.actors[i].combat.pause > 0;
             sched.run_current(&p, &mut evaluator, &mut ctx);
-            if !ctx.actors.dead(i) {
+            if paused && !ctx.actors.dead(i) {
+                ctx.actors[i].combat.pause = ctx.actors[i].combat.pause.saturating_sub(1);
+            }
+            if !paused && !ctx.actors.dead(i) {
                 let a = &mut ctx.actors[i];
                 if !a.pos_freeze {
                     a.position[0] = bounded(a.position[0] + a.velocity[0] * f64::from(a.facing));
                     a.position[1] = bounded(a.position[1] + a.velocity[1]);
+                }
+                if ctx.pause.active != Some(1) {
+                    step_corner_recoil(a, self.scales[root]);
                 }
                 if a.screen_bound {
                     let scale = self.scales[root];
@@ -6268,6 +6444,10 @@ impl LiveMatch {
                 }
                 a.display_elapsed = a.anim_elapsed;
                 a.anim_elapsed = a.anim_elapsed.saturating_add(1);
+                if a.combat.contact > 0 {
+                    a.combat.contact = a.combat.contact.saturating_add(1);
+                }
+                a.nohit_time = a.nohit_time.saturating_sub(1);
                 if let Some(k) = ctx.pause.active {
                     a.pause_move[k] = a.pause_move[k].saturating_sub(1);
                 }
@@ -6303,7 +6483,13 @@ impl LiveMatch {
     pub fn hit_sparks(&self) -> &[HitSpark] {
         &self.hit_sparks
     }
-    fn spawn_hit_spark(&mut self, i: usize, reference: SparkRef, xy: [f64; 2]) {
+    fn spawn_hit_spark(&mut self, entity: usize, reference: SparkRef, xy: [f64; 2]) {
+        let (i, a) = if entity < 2 {
+            (entity, &self.actors[entity])
+        } else {
+            let h = &self.helpers[&entity];
+            (h.root, &h.actor)
+        };
         let animation = if reference.common {
             self.common_sparks.get(&reference.action)
         } else {
@@ -6320,7 +6506,6 @@ impl LiveMatch {
             return;
         }
         let j = 1 - i;
-        let a = &self.actors[i];
         let b = &self.actors[j];
         let edge = self.programs[j].physics.width(b, -a.facing) * self.scales[j];
         let position = [
@@ -6406,23 +6591,37 @@ impl LiveMatch {
     // Run the bind after the owner integrates, before the victim executes.
     // Post-tick rebinding used to erase the victim's own reaction offsets.
     fn apply_target_bind(&mut self, i: usize) -> bool {
-        let Some(link) = self.actors[i].target else {
+        let attacker = if i < 2 {
+            &self.actors[i]
+        } else {
+            &self.helpers[&i].actor
+        };
+        let Some(link) = attacker.target else {
             return false;
         };
         let j = link.entity;
         if j >= 2 || self.actors[j].move_type != 'h' {
-            self.actors[i].target = None;
+            if i < 2 {
+                self.actors[i].target = None;
+            } else {
+                self.helpers.get_mut(&i).unwrap().actor.target = None;
+            }
             return false;
         }
         if link.bind_time == 0 {
             return false;
         }
-        let (lo, hi) = self.axis_bounds(i);
-        self.actors[i].position[0] = self.x_world(i).clamp(lo, hi) / self.scales[i];
-        let ratio = self.scales[i] / self.scales[j];
-        let facing = self.actors[i].facing;
-        let pos = self.actors[i].position;
-        let vel = self.actors[i].velocity;
+        let root = if i < 2 { i } else { self.helpers[&i].root };
+        let (pos, vel, facing) = if i < 2 {
+            let (lo, hi) = self.axis_bounds(i);
+            self.actors[i].position[0] = self.x_world(i).clamp(lo, hi) / self.scales[i];
+            let a = &self.actors[i];
+            (a.position, a.velocity, a.facing)
+        } else {
+            let a = &self.helpers[&i].actor;
+            (a.position, a.velocity, a.facing)
+        };
+        let ratio = self.scales[root] / self.scales[j];
         let target = &mut self.actors[j];
         target.position = [
             bounded((pos[0] + link.offset[0] * f64::from(facing)) * ratio),
@@ -6434,7 +6633,12 @@ impl LiveMatch {
         ];
         target.pos_freeze = true;
         if link.bind_time > 0 {
-            self.actors[i].target.as_mut().unwrap().bind_time -= 1;
+            let a = if i < 2 {
+                &mut self.actors[i]
+            } else {
+                &mut self.helpers.get_mut(&i).unwrap().actor
+            };
+            a.target.as_mut().unwrap().bind_time -= 1;
         }
         true
     }
@@ -6544,6 +6748,15 @@ impl LiveMatch {
             [0, 1]
         };
         let mut bound = false;
+        let helper_binds: Vec<_> = self
+            .helpers
+            .iter()
+            .filter(|(_, h)| !h.dead && h.actor.target.is_some())
+            .map(|(&i, _)| i)
+            .collect();
+        for i in helper_binds {
+            bound |= self.apply_target_bind(i);
+        }
         for i in root_order {
             if frozen[i] {
                 continue;
@@ -6598,6 +6811,7 @@ impl LiveMatch {
                         ctx.programs,
                         ctx.scales,
                         ctx.projectiles,
+                        ctx.actors.helpers,
                         i,
                     ),
                 )
@@ -6706,6 +6920,9 @@ impl LiveMatch {
             if !a.pos_freeze {
                 a.position[0] = bounded(a.position[0] + a.velocity[0] * f64::from(a.facing));
                 a.position[1] = bounded(a.position[1] + a.velocity[1]);
+            }
+            if ctx.pause.active != Some(1) {
+                step_corner_recoil(a, self.scales[i]);
             }
             match a.physics {
                 's' | 'c' => {
@@ -6828,6 +7045,7 @@ impl LiveMatch {
         // a SuperPause issuer; neither pause kind invents blanket immunity.
         self.resolve_hits(commands, paused);
         self.advance_helpers(commands);
+        self.resolve_helper_hits(commands);
         advance_projectiles(
             &mut self.projectiles,
             &self.programs,
