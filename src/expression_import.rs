@@ -576,6 +576,9 @@ impl Context for DemoContext {
         if name == "command" && args.len() == 1 {
             return Ok(Value::Int(i32::from(args[0] == Value::text("demo"))));
         }
+        if name == "animelemvalid" && args.len() == 1 {
+            return Ok(Value::Int(i32::from(args[0].integer()? == 1)));
+        }
         if name == "animelemtime" && args.len() == 1 && args[0].integer()? == 1 {
             return Ok(Value::Int(0));
         }

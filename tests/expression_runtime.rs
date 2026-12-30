@@ -89,6 +89,9 @@ fn redirection_case_and_query_arguments() {
         ("(animelem = 1,0)", 1),
         ("timemod = 4,0", 1),
         ("animelem = 1, != 0", 0),
+        ("animelem = 5", 0),
+        ("animelem = 5, >= 0", 0),
+        ("animelem = 5, != 0", 0),
         ("ctrl && EnemyNear, command = \"demo\"", 1),
         ("abs(vel x) = 0", 1),
     ] {
@@ -186,6 +189,7 @@ impl Context for Special {
     fn query(&mut self, e: EntityId, name: &str, args: &[Value]) -> Result<Value, EvalError> {
         self.calls.push((e, name.to_owned(), args.to_vec()));
         Ok(match name {
+            "animelemvalid" => Value::Int(1),
             "animelemtime" => Value::Int(4),
             "hitdefattr" | "projhit" => Value::Int(1),
             "projhittime" => Value::Int(3),
@@ -226,11 +230,11 @@ fn legacy_forms_delegate_authored_arguments_and_context() {
     );
     assert_eq!(
         ctx.calls[1],
-        (2, "animelemtime".into(), vec![Value::Int(2)])
+        (2, "animelemvalid".into(), vec![Value::Int(2)])
     );
     assert_eq!(
         ctx.calls[2],
-        (0, "projhittime".into(), vec![Value::Int(123)])
+        (2, "animelemtime".into(), vec![Value::Int(2)])
     );
     assert_eq!(
         ctx.calls[3],
@@ -238,6 +242,10 @@ fn legacy_forms_delegate_authored_arguments_and_context() {
     );
     assert_eq!(
         ctx.calls[4],
+        (0, "projhittime".into(), vec![Value::Int(123)])
+    );
+    assert_eq!(
+        ctx.calls[5],
         (0, "gethitvar".into(), vec![Value::text("fall.damage")])
     );
 }

@@ -165,3 +165,17 @@ References checked: Unleashed cc94cfe playerstate.c Projectiles_HitPlayer, Proje
 The legacy time form compares last-contact time, then negates the entire result for =0, including when no matching contact exists. No timed contact gives -1; no suffix or suffix 0 is a wildcard for event queries, whereas NumProjID(0) counts exactly ID 0. Use a single root event (last contact), not a fabricated history for every projectile.
 
 Remaining differences: legacy reference applies hits/clashes in separate passes; this build resolves clashes before standalone contacts after the helper pass and resolves individual contacts sequentially. Exact simultaneous contact order, victim/owner scale and stage/edge/height rules, pause scheduling, HitOverride, juggle, attack-vs-projectile interactions and full round cleanup remain open. No visual substitution or character-specific exceptions were added.
+
+## 0.4.43 — Facing and short projectile contact
+
+MUGEN Unleashed cc94cfe playerstate.c (Player_Hit, HitDef_Apply, Projectiles_Update), round.c and gameloop.c establish post-turn hit direction, movement before collision and projectile-before-Explod submission. Ikemen GO f8e28b2 char.go independently confirms the hit-direction rules. King uses opposite throw directions and a two-tick blank projectile emitted by a visible helper; its impact Explod is explicitly ontop. Synthetic fixtures exercise both player slots. Full Windows visual and Ash matchup verification remain pending.
+
+Local King diagnosis: missing AIR 999 in the impact helper StateDef 10011 previously aborted entry, skipping its time=0 action 1020 Explod. Both reference engines retain the previous animation on an invalid action. State entry now warns and continues.
+
+0.4.43 regression: 82 state-runtime and 12 expression-runtime tests passed on Linux; the optional King grounded/airborne contact and impact-Explod trace and MYTH projectile trace also passed using the supplied local files. No Windows build or Ash matchup was run here.
+
+## 0.4.44 — Projectile priorities and nonexistent AIR elements
+
+MUGEN Unleashed cc94cfe: Windows integer parsing in expr.c clamps oversized decimal literals using strtol; sctrl.c consumes projectile priority and explod.c consumes supermove. trigger.c handles absent elements via bottom_zero before the shorthand's internal comparison. Explicit AnimElemTime's numeric comparisons retain the legacy zero payload (expr.c). Ikemen GO f8e28b2: compiler.go clamps overflowing integer constants; the legacy AnimElem compilation emits a jump past the comparison on undefined, checked by bytecode.go, and char.go returns undefined for missing elements. Adapted these behaviors independently in Rust.
+
+Regression: actual supplied Good-Man scripts (local only) cover five projectile variants, including helper-emitted invisible collision and custom victim states; synthetic defender lacks later common get-up actions. No assertion of visual parity or full reaction recovery.

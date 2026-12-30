@@ -668,12 +668,17 @@ impl<'a> Parser<'a> {
             self.next();
             let index = self.expr(18, true)?;
             let time = self.query("animelemtime", vec![index])?;
-            if self.comma_tail(delim) {
+            // Legacy AnimElem performs its comparison only for an existing
+            // element. Explicit AnimElemTime retains its numeric-zero fallback.
+            let valid = self.query("animelemvalid", vec![index])?;
+            let comparison = if self.comma_tail(delim) {
                 self.next();
-                return self.comparison_tail(time, delim);
-            }
-            let zero = self.literal(Value::Int(0))?;
-            return self.binary(Op::Eq, time, zero);
+                self.comparison_tail(time, delim)?
+            } else {
+                let zero = self.literal(Value::Int(0))?;
+                self.binary(Op::Eq, time, zero)?
+            };
+            return self.binary(Op::And, valid, comparison);
         }
         if !has_call
             && name == "timemod"

@@ -186,6 +186,7 @@ pub struct Hit {
     pub p1_state: i32,
     pub p1_owner: usize,
     pub p1_facing: i32,
+    pub p1_get_p2_facing: i32,
     pub p2_facing: i32,
     pub p2_state: i32,
     pub p2_owner: usize,

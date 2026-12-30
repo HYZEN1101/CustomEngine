@@ -1172,7 +1172,12 @@ impl<'a> Workbench<'a> {
                         wanted[slot].push(id);
                     }
                 }
-                for effect in live.projectiles() {
+                for effect in live
+                    .projectiles()
+                    .iter()
+                    .filter(|x| x.owner == 1)
+                    .chain(live.projectiles().iter().filter(|x| x.owner == 0))
+                {
                     let i = effect.owner;
                     let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i])
                     else {
@@ -1408,6 +1413,56 @@ impl<'a> Workbench<'a> {
                     ordered.push((actor.sprpriority, pose));
                 }
             }
+            // Projectile AIR blending is independent of the firing helper's Trans.
+            for effect in live.projectiles() {
+                let i = effect.owner;
+                let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i]) else {
+                    continue;
+                };
+                let stream = self.streams[Self::stream_slot(a, i)]
+                    .as_ref()
+                    .map(|s| &s.visuals);
+                if let Some(mut pose) = a.fighters[i].action_pose_streamed(
+                    visuals,
+                    stream,
+                    program,
+                    effect.action,
+                    effect.frame_time,
+                    local.0,
+                    (effect.position[0] as f32, effect.position[1] as f32),
+                    effect.facing,
+                    Some(effect.palette),
+                ) {
+                    if effect.scale.contains(&0.) {
+                        continue;
+                    }
+                    let factor = local.0 / a.fighters[i].geometry.local_width;
+                    pose.scale = (
+                        factor * effect.scale[0].abs() as f32,
+                        factor * effect.scale[1].abs() as f32,
+                    );
+                    if effect.scale[0] < 0. {
+                        pose.frame.flip_x ^= true;
+                        pose.frame.x = pose.frame.x.saturating_neg();
+                    }
+                    if effect.scale[1] < 0. {
+                        pose.frame.flip_y ^= true;
+                        pose.frame.y = pose.frame.y.saturating_neg();
+                    }
+                    if let Some(id) = effect.mappings.lookup(pose.bitmap.palette_source)
+                        && let Some(colors) = a.fighters[i].palette.effect_colors(id)
+                    {
+                        pose.palette = Some(colors);
+                    }
+                    if !effect.ownpal {
+                        pose.color_fx = live.actors[i].palette_effect();
+                    }
+                    if live.darken_owner().is_some_and(|owner| owner != i) {
+                        pose.brightness = 128;
+                    }
+                    ordered.push((effect.priority, pose));
+                }
+            }
             for effect in live.explods() {
                 let i = effect.owner;
                 let (position, screen_scale) = effect.draw_transform(
@@ -1507,56 +1562,6 @@ impl<'a> Workbench<'a> {
                         pose.brightness = 128;
                     }
                     pose.color_fx = live.explod_palette_effect(effect);
-                    ordered.push((effect.priority, pose));
-                }
-            }
-            // Projectile AIR blending is independent of the firing helper's Trans.
-            for effect in live.projectiles() {
-                let i = effect.owner;
-                let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i]) else {
-                    continue;
-                };
-                let stream = self.streams[Self::stream_slot(a, i)]
-                    .as_ref()
-                    .map(|s| &s.visuals);
-                if let Some(mut pose) = a.fighters[i].action_pose_streamed(
-                    visuals,
-                    stream,
-                    program,
-                    effect.action,
-                    effect.frame_time,
-                    local.0,
-                    (effect.position[0] as f32, effect.position[1] as f32),
-                    effect.facing,
-                    Some(effect.palette),
-                ) {
-                    if effect.scale.contains(&0.) {
-                        continue;
-                    }
-                    let factor = local.0 / a.fighters[i].geometry.local_width;
-                    pose.scale = (
-                        factor * effect.scale[0].abs() as f32,
-                        factor * effect.scale[1].abs() as f32,
-                    );
-                    if effect.scale[0] < 0. {
-                        pose.frame.flip_x ^= true;
-                        pose.frame.x = pose.frame.x.saturating_neg();
-                    }
-                    if effect.scale[1] < 0. {
-                        pose.frame.flip_y ^= true;
-                        pose.frame.y = pose.frame.y.saturating_neg();
-                    }
-                    if let Some(id) = effect.mappings.lookup(pose.bitmap.palette_source)
-                        && let Some(colors) = a.fighters[i].palette.effect_colors(id)
-                    {
-                        pose.palette = Some(colors);
-                    }
-                    if !effect.ownpal {
-                        pose.color_fx = live.actors[i].palette_effect();
-                    }
-                    if live.darken_owner().is_some_and(|owner| owner != i) {
-                        pose.brightness = 128;
-                    }
                     ordered.push((effect.priority, pose));
                 }
             }

@@ -63,11 +63,14 @@ struct Params {
     ids: BTreeMap<String, Option<Param>>,
     bytes: usize,
 }
-// Authors often use an oversized literal for "move throughout the pause".
-// Saturate only these durations; never wrap a timer or relax other expressions.
+// Legacy Windows strtol clamps an oversized decimal to the signed 32-bit limit.
+// Apply narrowly to the known compatibility fields, not arbitrary expressions.
 impl Params {
     fn controller_param(&mut self, key: &str, raw: &str) -> Result<Param> {
-        if matches!(key, "pausemovetime" | "supermovetime") {
+        if matches!(
+            key,
+            "pausemovetime" | "supermovetime" | "supermove" | "projpriority"
+        ) {
             let raw = raw.trim();
             let digits = raw.strip_prefix('+').unwrap_or(raw);
             if !digits.is_empty()
@@ -225,6 +228,7 @@ struct HitPlan {
     custom: [Option<Param>; 2],
     p2_get_p1_state: Option<Param>,
     p1_facing: Option<Param>,
+    p1_get_p2_facing: Option<Param>,
     p2_facing: Option<Param>,
 }
 impl HitPlan {
@@ -372,6 +376,7 @@ impl HitPlan {
             custom: [optional("p1stateno")?, optional("p2stateno")?],
             p2_get_p1_state: optional("p2getp1state")?,
             p1_facing: optional("p1facing")?,
+            p1_get_p2_facing: optional("p1getp2facing")?,
             p2_facing: optional("p2facing")?,
         })
     }
@@ -755,6 +760,7 @@ pub struct ProjectileVisual {
     guard_dist: f64,
     dead: bool,
     frozen: bool,
+    fresh: bool,
     pub owner: usize,
     pub id: i32,
     pub action: i32,
@@ -953,6 +959,7 @@ fn execute_projectile(
         guard_dist,
         dead: false,
         frozen: false,
+        fresh: true,
         owner: root,
         id,
         action,
@@ -1005,8 +1012,14 @@ fn advance_projectiles(
             return true;
         }
         x.cooldown = x.cooldown.saturating_sub(1);
-        x.age = x.age.saturating_add(1);
-        x.frame_time = x.frame_time.saturating_add(1);
+        // The launch tick already integrates position before collision, but
+        // still presents the initial AIR sample and age zero.
+        if x.fresh {
+            x.fresh = false;
+        } else {
+            x.age = x.age.saturating_add(1);
+            x.frame_time = x.frame_time.saturating_add(1);
+        }
         let finished = programs[x.owner]
             .action(x.action)
             .and_then(|a| a.finite_duration())
@@ -3057,6 +3070,12 @@ impl Context for LiveContext<'_> {
                         as i32
                         + 1,
                 )),
+                "animelemvalid" => {
+                    let element = arg.integer()?;
+                    Ok(Value::Int(i32::from(
+                        element > 0 && action.is_some_and(|a| (element as usize) <= a.starts.len()),
+                    )))
+                }
                 "animelemtime" => {
                     let element = arg.integer()?;
                     let action = action.ok_or_else(|| err("Animation unavailable"))?;
@@ -3414,10 +3433,10 @@ fn initialize_state(
     e: &mut Evaluator,
     c: &mut LiveContext<'_>,
     i: usize,
-) -> Result<()> {
+) -> Result<Option<i32>> {
     let id = c.actors[i].state;
     if !c.actors[i].pending_entry || c.actors[i].combat.pause > 0 {
-        return Ok(());
+        return Ok(None);
     }
     c.actors[i].pending_entry = false;
     let root = c.actors.root(i);
@@ -3481,11 +3500,17 @@ fn initialize_state(
             c.actors[i].velocity[axis] = bounded(v.number()?);
         }
     }
+    let mut missing_action = None;
     if let Some(v) = val(p, e, c, entry.anim)? {
         let id = v.integer()?;
         if id != -1 {
-            animation_offset(&c.programs[root], id, 1)?;
-            c.actors[i].animation(id, 0, root);
+            if animation_offset(&c.programs[root], id, 1).is_ok() {
+                c.actors[i].animation(id, 0, root);
+            } else {
+                // Missing StateDef animation leaves the active AIR action
+                // intact. Other entry fields and time=0 controllers still run.
+                missing_action = Some(id);
+            }
         }
     }
     if let Some(v) = val(p, e, c, entry.ctrl)? {
@@ -3500,7 +3525,7 @@ fn initialize_state(
             .saturating_add(v.integer()?)
             .clamp(0, c.actors[i].power_max);
     }
-    Ok(())
+    Ok(missing_action)
 }
 
 // Proximity and permission are distinct: InGuardDist reports the attack
@@ -3749,6 +3774,7 @@ fn evaluate_hit(
     };
     let attacker_state = num(plan.custom[0], -1.)? as i32;
     let p1_facing = num(plan.p1_facing, 0.)? as i32;
+    let p1_get_p2_facing = num(plan.p1_get_p2_facing, 0.)? as i32;
     let p2_facing = num(plan.p2_facing, 0.)? as i32;
     let draw_priority = [
         num(plan.draw_priority[0], 1.)? as i32,
@@ -3815,6 +3841,7 @@ fn evaluate_hit(
             p1_state: attacker_state,
             p1_owner: state_owner,
             p1_facing,
+            p1_get_p2_facing,
             p2_facing,
             p2_state,
             p2_owner,
@@ -5044,12 +5071,19 @@ impl StateScheduler<'_> {
             }
             let owner = c.actors[self.i].state_owner;
             let p = Arc::clone(&c.programs[owner]);
-            if let Err(error) = initialize_state(&p, e, c, self.i) {
-                self.warn(
+            match initialize_state(&p, e, c, self.i) {
+                Err(error) => {
+                    self.warn(
+                        usize::MAX - 3,
+                        format!("StateDef {n} initialization: {error}"),
+                    );
+                    break;
+                }
+                Ok(Some(action)) => self.warn(
                     usize::MAX - 3,
-                    format!("StateDef {n} initialization: {error}"),
-                );
-                break;
+                    format!("StateDef {n}: unknown AIR action {action}; retaining current action"),
+                ),
+                Ok(None) => {}
             }
             if !self.run_pass(&p, e, c, n, owner) {
                 break;
@@ -5300,9 +5334,15 @@ impl LiveMatch {
             m.eval[i].begin_controller();
             let result = request_state(&m.programs[i], &mut ctx, i, 0, Some(1), None)
                 .and_then(|_| initialize_state(&m.programs[i], &mut m.eval[i], &mut ctx, i));
-            if let Err(e) = result {
-                m.diagnostics
-                    .push(format!("P{} initial StateDef 0: {e}", i + 1));
+            match result {
+                Err(e) => m
+                    .diagnostics
+                    .push(format!("P{} initial StateDef 0: {e}", i + 1)),
+                Ok(Some(action)) => m.diagnostics.push(format!(
+                    "P{} initial StateDef 0: unknown AIR action {action}; retaining current action",
+                    i + 1
+                )),
+                Ok(None) => {}
             }
         }
         m
@@ -5696,6 +5736,21 @@ impl LiveMatch {
             )
         });
 
+        let victim_facing = std::array::from_fn::<_, 2, _>(|i| self.actors[1 - i].facing);
+        let hit_facing = std::array::from_fn::<_, 2, _>(|i| {
+            let Some((h, _, _, guarding)) = candidates[i] else {
+                return facing[i];
+            };
+            if guarding || sources[i].is_some() {
+                return facing[i];
+            }
+            match h.p1_get_p2_facing {
+                1 => victim_facing[i],
+                -1 => -victim_facing[i],
+                _ if h.p1_facing < 0 => -facing[i],
+                _ => facing[i],
+            }
+        });
         let edge_bounds = self.trigger_edges();
         // Snapshot both contacts and credit both attackers before applying reactions.
         for (i, candidate) in candidates.iter().enumerate() {
@@ -5777,7 +5832,7 @@ impl LiveMatch {
             let origin = origins[i];
             let mut position = self.actors[j].position.map(|v| v * self.scales[j]);
             let mut relative = [
-                (position[0] - origin[0]) * f64::from(facing[i]),
+                (position[0] - origin[0]) * f64::from(hit_facing[i]),
                 position[1] - origin[1],
             ];
             if !guarding {
@@ -5790,7 +5845,7 @@ impl LiveMatch {
                     }
                 }
                 position = [
-                    origin[0] + relative[0] * f64::from(facing[i]),
+                    origin[0] + relative[0] * f64::from(hit_facing[i]),
                     origin[1] + relative[1],
                 ];
             }
@@ -5843,8 +5898,8 @@ impl LiveMatch {
                     continue;
                 }
             }
-            if sources[i].is_none() && !guarding && h.p1_facing < 0 {
-                ctx.actors[i].face(-facing[i]);
+            if sources[i].is_none() && !guarding {
+                ctx.actors[i].face(hit_facing[i]);
             }
             ctx.actors[i].target = Some(TargetLink {
                 entity: j,
@@ -5881,11 +5936,15 @@ impl LiveMatch {
             let power = if guarding { h.guard.power } else { h.power };
             def.power = def.power.saturating_add(power[1]).clamp(0, def.power_max);
             let ratio = self.scales[i] / self.scales[j];
-            def.face(if !guarding && h.p2_facing < 0 {
-                facing[i]
-            } else {
-                -facing[i]
-            });
+            // p2facing=0 preserves the victim's direction; +/-1 is
+            // relative to the final attack direction, not the pre-turn axis.
+            if !guarding {
+                match h.p2_facing {
+                    1 => def.face(-hit_facing[i]),
+                    -1 => def.face(hit_facing[i]),
+                    _ => {}
+                }
+            }
             def.ctrl = false;
             def.move_type = 'h';
             def.velocity = [0.; 2];
@@ -5905,7 +5964,12 @@ impl LiveMatch {
             } else {
                 h.velocity[k]
             };
-            let mut velocity = [bounded(v[0] * ratio), bounded(v[1] * ratio)];
+            // HitDef velocity is authored relative to the opposite of the
+            // contact direction. Actor velocities are facing-relative.
+            let mut velocity = [
+                bounded(v[0] * ratio * f64::from(-hit_facing[i] * def.facing)),
+                bounded(v[1] * ratio),
+            ];
             if fall && !air && velocity[1] == 0. {
                 velocity[1] = -0.001;
             }
@@ -6368,12 +6432,6 @@ impl LiveMatch {
         let frozen: [bool; 2] = self.actors.each_ref().map(|a| self.pause.frozen(a));
         let edge_bounds = self.trigger_edges();
         let paused = std::array::from_fn(|i| self.actors[i].combat.pause > 0);
-        advance_projectiles(
-            &mut self.projectiles,
-            &self.programs,
-            self.pause.active,
-            self.bounds,
-        );
         advance_explods(
             &mut self.explods,
             &self.programs,
@@ -6710,6 +6768,12 @@ impl LiveMatch {
         // a SuperPause issuer; neither pause kind invents blanket immunity.
         self.resolve_hits(commands, paused);
         self.advance_helpers(commands);
+        advance_projectiles(
+            &mut self.projectiles,
+            &self.programs,
+            self.pause.active,
+            self.bounds,
+        );
         self.resolve_projectiles(commands);
         for effect in &mut self.explods {
             if effect.bindtime != 0 && effect.target().is_some() && effect.advanced {

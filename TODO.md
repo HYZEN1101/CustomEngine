@@ -1,6 +1,6 @@
 # Custom Engine — development queue
 
-**Baseline: 0.4.42 · 2026-12-30 · Next: verify projectile combat on Windows, then extend Helper combat.** See [HANDOFF.md](HANDOFF.md) for setup, source map, evidence and release steps. Version numbers below are planning targets, not shipped releases. Split work rather than claiming compatibility early.
+**Baseline: 0.4.44 · 2026-12-30 · Next: verify Good-Man projectile variants and King throw, air contact and layering on Windows, then extend Helper combat.** See [HANDOFF.md](HANDOFF.md) for setup, source map, evidence and release steps. Version numbers below are planning targets, not shipped releases. Split work rather than claiming compatibility early.
 
 ## P0 · 0.4.39–40 — Palette ownership and RemapPal
 
@@ -22,7 +22,7 @@
 
 ## P1 · Combat compatibility
 
-### 0.4.41–42 — Standalone projectiles
+### 0.4.41–44 — Standalone projectiles
 
 - [x] Implement bounded projectile artwork instances, owner, IDs, spawn transform, velocity, acceleration, lifetime, authored removal animation and shared/private palette rules.
 - [x] Add projectile hit/cancel animations, projremove, projhits, projmisstime, projpriority and independent hitpause.
@@ -30,20 +30,22 @@
 - [x] User confirms MYTH projectile visuals and King colors work normally on 0.4.41.
 - [ ] Recheck both renderers and new damage/guard behavior on Windows.
 - [x] Integrate root-owned hit, guard, cancellation and last-contact history; wire NumProj, NumProjID, ProjHit, ProjGuarded, ProjContact and their time queries plus ProjCancelTime. Expose AIR boxes via F2.
+- [ ] Verify Good-Man QCF+x/y, down-forward+b/z, down-back+c at appropriate distances (0.4.44 overflow and missing-element fixes).
+- [ ] Recheck King forward/back throw, grounded/airborne projectile and dust/impact layering in the Windows build (0.4.43 timing and facing fixes).
 - [ ] Extend coverage to repeated IDs, mirror hit order, pauses, multiple same-tick contacts and cleanup after round transitions. Preserve existing AP-class direct HitDefs.
 
-### 0.4.43 — Helpers
+### 0.4.45 — Helpers
 
 - [ ] Extend existing visual helpers to combat and player-type behavior. Audit parent/root/helper redirection, nested ownership, targets, variables, palettes, sound channels and destruction order.
 - [ ] Test simultaneous same-ID helpers, interrupted spawns, parent destruction and reset. No retained hitboxes, bindings, effects or sound channels after cleanup.
 
-### 0.4.44 — Combat audit and round completion
+### 0.4.46 — Combat audit and round completion
 
 - [ ] Compare contact timing, HitDef parameters, guard distance, chip, hitpause, fall/recovery, juggling, HitOverride, reversals, multi-target cases, corner push and throw binding against recorded traces.
 - [ ] Verify helper/projectile interactions with pauses and custom victim states. Audit camera bounds and stage parallax separately from world physics.
 - [ ] Plan and test KO, double KO, timeout, win/lose states, round transitions and match results. Require a complete two-player match without debug intervention before calling it playable.
 
-### 0.4.45 — CPU control
+### 0.4.47 — CPU control
 
 - [ ] Replace placeholder AILevel with per-side human/CPU ownership and configured difficulty. Keep human input separate from CPU decisions.
 - [ ] Test both AILevel-driven scripts and legacy AI activation commands. Do not infer CPU activation solely from names such as “AI” or “CPU”; unusual sequences may be intentional.

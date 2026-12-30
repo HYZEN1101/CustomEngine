@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.44 — Projectile controller compatibility
+
+- Clamp oversized positive decimal literals in projectile priority and Explod supermove to the legacy signed 32-bit maximum instead of discarding the controller.
+- Legacy AnimElem comparisons skip nonexistent elements, leaving explicit AnimElemTime numeric-zero compatibility intact.
+- Add synthetic regressions and an optional supplied Good-Man five-command projectile contact test; no character assets are distributed. Windows presentation remains to be checked.
+
+## 0.4.43 — Throw direction and short projectile timing
+
+- Resolve P1Facing/P1GetP2Facing before P2Facing, preserve explicit zero and convert hit velocity to the recipient's facing axis.
+- Missing StateDef animations retain the current animation and warn without skipping time=0 controllers. King's projectile impact helper requests absent action 999; its ontop effect now executes.
+- Integrate newly fired projectiles before contact, preserving their initial AIR sample and authored two-tick life. Submit normal projectiles before normal Explods on the shared sprite queue.
+- Cross-checked MUGEN Unleashed cc94cfe and Ikemen GO f8e28b2. King's full match and GPU presentation still require Windows validation.
+
 ## 0.4.42 — Standalone projectile combat
 
 - Share HitDef parsing and evaluated hit payloads with Projectile; keep root hitpause, MoveContact and projectile contacts separate. Use authored Clsn1 even for blank AIR, defender Clsn2, guard flags, damage, custom states, power and independent hitpause.

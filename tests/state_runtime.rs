@@ -3513,6 +3513,12 @@ value=1
 type=VelSet
 trigger1=Animelemtime(2)=0
 x=10
+[State 200, nonexistent shorthand]
+type=VarSet
+trigger1=Animelem=35
+trigger2=Animelem=35, >= 0
+v=6
+value=1
 [State 200, stop]
 type=VelSet
 trigger1=Animelemtime(35)=0
@@ -3532,6 +3538,7 @@ ctrl=1
     }
     assert_eq!(var(&m, 0, 4), 1);
     assert_eq!(var(&m, 0, 5), 1);
+    assert_eq!(var(&m, 0, 6), 0);
     assert_eq!(m.actors[0].position[0], start);
     assert_eq!(m.actors[0].velocity[0], 0.);
     assert_eq!(m.actors[0].state, 0);
@@ -5141,6 +5148,7 @@ anim=0
 type=Explod
 trigger1=time=0 && pos x < 0
 anim=201
+supermove=9999999999999999999999
 supermovetime=9999999999
 pausemovetime=9999999999
 [State 0, cinematic]
@@ -5579,6 +5587,21 @@ fn projectile_hit_uses_blank_air_boxes_independent_owner_and_contact_queries() {
 }
 
 #[test]
+fn oversized_projectile_priority_does_not_discard_controller() {
+    let (f, air) = projectile_fixture("projpriority=999999999999999999999999");
+    let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+    m.set_combat(true);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.projectiles().len(), 1, "{:?}", m.diagnostics);
+    // The underlying clash priority is distinct from the sprite priority.
+    for _ in 0..15 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.actors[1].life, 900, "{:?}", m.diagnostics);
+    assert_eq!(m.stats[0].errors, 0, "{:?}", m.diagnostics);
+}
+
+#[test]
 fn projectile_guard_uses_guard_damage_and_distinct_event() {
     let (f, air) = projectile_fixture("");
     let (mut m, mut c) = f.build_with(&air, [1., 1.]);
@@ -5703,6 +5726,229 @@ fn local_myth_projectile_hits_custom_victim_state() {
             hit,
             "MYTH {button} failed: defender state {}, life {}, {:?}",
             m.actors[1].state, m.actors[1].life, m.diagnostics
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires authorized King-HY files under CE_COMPAT_ROOT"]
+fn local_king_projectile_air_and_ground_contact() {
+    for airborne in [true, false] {
+        let (king, commands) = roster_pair("chars/King-HY/King-HY.def");
+        let f = Fixture::new(COMBAT_CNS, COMBAT_COMMON);
+        let (dummy, dummy_commands) = f.build_with(COMBAT_AIR, [1., 1.]);
+        let mut m = LiveMatch::new(
+            [king.programs[0].clone(), dummy.programs[0].clone()],
+            [(-80., 0.), (70., if airborne { -45. } else { 0. })],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        );
+        let [king_command, _] = commands;
+        let [dummy_command, _] = dummy_commands;
+        let mut c = [king_command, dummy_command];
+        m.set_combat(true);
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        if airborne {
+            m.actors[1].state_type = 'a';
+            m.actors[1].position[1] = -45.;
+        }
+        player_input(&mut m, &mut c, 0, 1, 0);
+        player_input(&mut m, &mut c, 1, 0, button_bit('x'));
+        let expected = if airborne { 1011 } else { 1010 };
+        let mut contact = false;
+        let mut effect = false;
+        for _ in 0..100 {
+            tick(&mut m, &mut c, [0, 0]);
+            contact |= m.actors[1].state == expected;
+            effect |= m.explods().iter().any(|e| e.action == 1020 && e.ontop);
+            if contact && effect {
+                break;
+            }
+        }
+        assert!(
+            contact && effect,
+            "air={airborne} contact={contact} effect={effect}, states={:?}, life={}, diagnostics={:?}",
+            m.actors.each_ref().map(|a| a.state),
+            m.actors[1].life,
+            m.diagnostics
+        );
+    }
+}
+
+#[test]
+fn throw_turn_uses_final_attack_direction_for_both_slots() {
+    for (p1, gets, p2, expected_att, expected_def) in [
+        (-1, 0, 1, -1, 1),
+        (-1, 0, -1, -1, -1),
+        (-1, 0, 0, -1, -1),
+        (1, 0, 1, 1, -1),
+        (1, 1, 1, -1, 1),
+    ] {
+        let cns = COMBAT_CNS.replace(
+            "attr=S,NA\ndamage=100,0\npausetime=3,4",
+            &format!("attr=S,NT\ndamage=45,0\npausetime=0,0\np1stateno=801\np2stateno=803\np1facing={p1}\np1getp2facing={gets}\np2facing={p2}"),
+        ) + "\n[Statedef 801]\ntype=S\nmovetype=A\nphysics=N\nctrl=0\n[Statedef 803]\ntype=S\nmovetype=H\nphysics=N\nctrl=0\n";
+        let f = Fixture::new(&cns, COMBAT_COMMON);
+        for i in 0..2 {
+            let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+            m.set_combat(true);
+            let dir = m.actors[i].facing;
+            let mut keys = [0, 0];
+            keys[i] = button_bit('a');
+            tick(&mut m, &mut c, keys);
+            assert_eq!(m.actors[1 - i].state, 803);
+            assert_eq!(m.actors[i].facing, expected_att * dir);
+            assert_eq!(m.actors[1 - i].facing, expected_def * dir);
+        }
+    }
+}
+
+#[test]
+fn two_tick_projectile_reaches_airborne_custom_state_on_last_movement_sample() {
+    let (f, air) = projectile_fixture(
+        "velocity=17,0\nprojremovetime=2\nhitflag=MAF\np2stateno=ifelse(p2statetype=A,803,804)",
+    );
+    let path = f.0.join("test.cns");
+    let mut cns = fs::read_to_string(&path).unwrap();
+    cns.push_str("\n[Statedef 803]\ntype=A\nmovetype=H\nphysics=N\nctrl=0\n[Statedef 804]\ntype=S\nmovetype=H\nphysics=N\nctrl=0\n");
+    fs::write(path, cns).unwrap();
+    for i in 0..2 {
+        let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+        m.set_combat(true);
+        m.actors[1 - i].state_type = 'a';
+        m.actors[1 - i].position[1] = -10.;
+        let mut keys = [0, 0];
+        keys[i] = button_bit('a');
+        tick(&mut m, &mut c, keys);
+        assert_eq!(m.actors[1 - i].life, 1000);
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(m.actors[1 - i].state, 803, "{:?}", m.diagnostics);
+        assert_eq!(m.actors[1 - i].state_owner, i);
+        assert_eq!(m.actors[1 - i].life, 900);
+    }
+}
+
+#[test]
+fn missing_statedef_animation_does_not_skip_time_zero_effect() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+anim=0
+ctrl=1
+physics=N
+[Statedef 200]
+anim=999
+ctrl=0
+physics=N
+[State 200, impact]
+type=Explod
+trigger1=time=0
+anim=0
+ontop=1
+removetime=4
+[State 200, test]
+type=VarSet
+trigger1=time=0
+v=5
+value=9
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.actors[0].state, 200);
+    assert_eq!(m.actors[0].anim, 0);
+    assert_eq!(var(&m, 0, 5), 9);
+    assert!(m.explods().iter().any(|x| x.ontop));
+    assert!(
+        m.diagnostics
+            .iter()
+            .any(|x| x.contains("unknown AIR action 999"))
+    );
+}
+
+#[test]
+#[ignore = "requires supplied Good-Man character under CE_COMPAT_ROOT"]
+fn local_good_man_projectile_variants() {
+    for button in ['x', 'y', 'b', 'z', 'c'] {
+        let (good, commands) =
+            roster_pair("chars/Good-Man-CKOFM/Good-Man-CKOFM/Good-Man-CKOFM.def");
+        let f = Fixture::new(COMBAT_CNS, COMBAT_COMMON);
+        let (dummy, dummy_commands) = f.build_with(
+            &COMBAT_AIR.replace("-12,-35,12,0", "-12,-120,12,0"),
+            [1., 1.],
+        );
+        let mut m = LiveMatch::new(
+            [good.programs[0].clone(), dummy.programs[0].clone()],
+            [
+                (-100., 0.),
+                (
+                    if matches!(button, 'z' | 'c') {
+                        -50.
+                    } else {
+                        50.
+                    },
+                    0.,
+                ),
+            ],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        );
+        let [good_cmd, _] = commands;
+        let [dummy_cmd, _] = dummy_commands;
+        let mut c = [good_cmd, dummy_cmd];
+        m.set_combat(true);
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        player_input(&mut m, &mut c, 0, 1, 0);
+        if matches!(button, 'x' | 'y') {
+            player_input(&mut m, &mut c, 1, 1, 0);
+            player_input(&mut m, &mut c, 1, 0, 0);
+            player_input(&mut m, &mut c, 0, 0, button_bit(button));
+        } else {
+            player_input(&mut m, &mut c, if button == 'c' { -1 } else { 1 }, 0, 0);
+            player_input(&mut m, &mut c, 0, 0, button_bit(button));
+        }
+        let start = m.actors[0].state;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut states = std::collections::BTreeSet::new();
+        let mut effects = std::collections::BTreeSet::new();
+        for _ in 0..160 {
+            tick(&mut m, &mut c, [0, 0]);
+            ids.extend(m.projectiles().iter().map(|p| p.id));
+            states.insert(m.actors[1].state);
+            effects.extend(m.explods().iter().map(|p| p.action));
+        }
+        let (expected_start, projectile, victim) = match button {
+            'x' => (1000, 1002, 1020),
+            'y' => (1002, 1002, 1020),
+            'b' => (1400, 1400, 1410),
+            'z' => (1500, 1502, 1510),
+            'c' => (1250, 1256, 1256),
+            _ => unreachable!(),
+        };
+        assert_eq!(start, expected_start, "button {button}");
+        assert!(ids.contains(&projectile), "button {button}: {ids:?}");
+        assert!(states.contains(&victim), "button {button}: {states:?}");
+        assert!(m.actors[1].life < 1000, "button {button}");
+        if matches!(button, 'x' | 'y') {
+            assert!(
+                effects.contains(&8002),
+                "button {button}: trail {effects:?}"
+            );
+            assert!(
+                effects.contains(&6002),
+                "button {button}: impact {effects:?}"
+            );
+        }
+        println!(
+            "button {button}: projectile {projectile}, victim {victim}, life {}",
+            m.actors[1].life
         );
     }
 }

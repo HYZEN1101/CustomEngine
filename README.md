@@ -1,5 +1,5 @@
 # Custom Engine — Phase 4H4 Scripted combat timing
-Version 0.4.42. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+Version 0.4.44. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The battle workbench automatically executes a bounded subset of character scripts and direct combat and standalone projectile combat. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
