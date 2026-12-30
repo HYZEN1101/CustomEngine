@@ -702,13 +702,65 @@ struct LayerState {
     enabled: bool,
     tick: u64,
 }
+/// Legacy 8.8 fixed-point color transform. Alpha is never modified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColorFx {
+    pub add: [i32; 3],
+    pub mul: [i32; 3],
+    pub color: i32,
+    pub invert: bool,
+}
+impl Default for ColorFx {
+    fn default() -> Self {
+        Self {
+            add: [0; 3],
+            mul: [256; 3],
+            color: 256,
+            invert: false,
+        }
+    }
+}
+impl ColorFx {
+    pub fn apply(self, mut pixel: [u8; 4]) -> [u8; 4] {
+        if self == Self::default() || pixel[3] == 0 {
+            return pixel;
+        }
+        let gray =
+            (5 * i32::from(pixel[0]) + 7 * i32::from(pixel[1]) + 4 * i32::from(pixel[2])) >> 4;
+        let color = self.color.clamp(0, 256);
+        for n in 0..3 {
+            let mut v = (i32::from(pixel[n]) * color + gray * (256 - color)) >> 8;
+            if self.invert {
+                v = 255 - v;
+            }
+            v = v.saturating_add(self.add[n]);
+            // Match the sprite palette conversion: clamp after the signed multiply.
+            pixel[n] = ((i64::from(v) * i64::from(self.mul[n]) >> 8).clamp(0, 255)) as u8;
+        }
+        pixel
+    }
+}
 pub struct StageInstance {
+    pub brightness: u8,
+    pub color_fx: ColorFx,
+    pub all_fx: ColorFx,
+    pub env_color: Option<([u8; 3], bool)>,
+    pub shake_y: f32,
+    pub cinematic_base: Option<Camera>,
+    pub hidden_layers: [bool; 2],
     tick: u64,
     layers: Vec<LayerState>,
 }
 impl StageInstance {
     pub fn new(scene: &StageScene) -> Self {
         let mut s = Self {
+            brightness: 255,
+            color_fx: ColorFx::default(),
+            all_fx: ColorFx::default(),
+            env_color: None,
+            shake_y: 0.,
+            cinematic_base: None,
+            hidden_layers: [false; 2],
             tick: 0,
             layers: scene
                 .definition
@@ -869,6 +921,9 @@ fn tile_step(size: u32, spacing: f32, action: bool) -> f32 {
 /// in character-local pixels, then pass through the same scale/camera as the stage.
 #[derive(Clone, Copy)]
 pub struct WorldSprite<'a> {
+    pub brightness: u8,
+    pub color_fx: ColorFx,
+    pub all_fx: ColorFx,
     pub bitmap: &'a Bitmap,
     pub frame: Frame,
     pub position: (f32, f32),
@@ -963,6 +1018,25 @@ pub fn rotate_point(x: f32, y: f32, rotation: [f32; 3]) -> (f32, f32) {
     let (dx, dy) = (x - ox, y - oy);
     (ox + dx * cos - dy * sin, oy + dx * sin + dy * cos)
 }
+fn shade(mut pixel: [u8; 4], brightness: u8) -> [u8; 4] {
+    if brightness != 255 {
+        for c in &mut pixel[..3] {
+            *c = ((u16::from(*c) * u16::from(brightness) + 127) / 255) as u8;
+        }
+    }
+    pixel
+}
+fn actor_pixel(actor: &WorldSprite<'_>, x: usize, y: usize) -> [u8; 4] {
+    actor.all_fx.apply(actor.color_fx.apply(shade(
+        actor.bitmap.actor_pixel(x, y, actor.palette),
+        actor.brightness,
+    )))
+}
+fn stage_pixel(state: &StageInstance, pixel: [u8; 4]) -> [u8; 4] {
+    state
+        .all_fx
+        .apply(state.color_fx.apply(shade(pixel, state.brightness)))
+}
 fn draw_world_sprite(
     output: &mut [u8],
     size: (u32, u32),
@@ -1016,7 +1090,7 @@ fn draw_world_sprite(
                 let at = (iy * w as usize + ix) * 4;
                 blend(
                     &mut output[at..at + 4],
-                    actor.bitmap.actor_pixel(src_x, src_y, actor.palette),
+                    actor_pixel(actor, src_x, src_y),
                     mode,
                 );
             }
@@ -1054,11 +1128,7 @@ fn draw_world_sprite(
         let row = &mut output[(iy * w as usize + x0) * 4..(iy * w as usize + x1) * 4];
         for (dst, ix) in row.chunks_exact_mut(4).zip(&xs[x0..x1]) {
             if let Some(src_x) = *ix {
-                blend(
-                    dst,
-                    actor.bitmap.actor_pixel(src_x, src_y, actor.palette),
-                    mode,
-                );
+                blend(dst, actor_pixel(actor, src_x, src_y), mode);
             }
         }
     }
@@ -1094,6 +1164,8 @@ pub struct NativeQuad {
     pub rotation: Option<[f32; 3]>, // pivot and radians; renderer clips viewport
 }
 pub struct NativeDraw<'a> {
+    pub brightness: u8,
+    pub color_fx: ColorFx,
     pub bitmap: &'a Bitmap,
     pub palette: Option<&'a [[u8; 4]]>,
     pub mask: bool,
@@ -1294,7 +1366,7 @@ impl StageScene {
             let front = pass == 1;
             if pass != 0 {
                 for actor in actors.iter().filter(|actor| actor.ontop == (pass == 2)) {
-                    let p = actor.project(local, self.ground(), camera);
+                    let p = actor.project(local, self.ground() + state.shake_y, camera);
                     let (x, y, w, h) = p.rect;
                     let (bw, bh) = actor.bitmap.size();
                     if let Some(rotation) = rotation(actor, p) {
@@ -1306,6 +1378,8 @@ impl StageScene {
                             let [v0, v1] = if p.flip_y { [1., 0.] } else { [0., 1.] };
                             out.push(NativeDraw {
                                 bitmap: actor.bitmap,
+                                brightness: actor.brightness,
+                                color_fx: actor.color_fx,
                                 palette: actor.palette,
                                 mask: true,
                                 mode: actor.frame.stage_blend.unwrap_or(StageBlend::Normal),
@@ -1347,6 +1421,8 @@ impl StageScene {
                     if !quads.is_empty() {
                         out.push(NativeDraw {
                             bitmap: actor.bitmap,
+                            brightness: actor.brightness,
+                            color_fx: actor.color_fx,
                             palette: actor.palette,
                             mask: true,
                             mode: actor.frame.stage_blend.unwrap_or(StageBlend::Normal),
@@ -1361,6 +1437,8 @@ impl StageScene {
                 if !quads.is_empty() {
                     out.push(NativeDraw {
                         bitmap: layer.bitmap,
+                        brightness: state.brightness,
+                        color_fx: state.color_fx,
                         palette: None,
                         mask: layer.mask,
                         mode: layer.mode,
@@ -1378,6 +1456,15 @@ impl StageScene {
 pub struct BattleSurface<S: std::borrow::Borrow<StageScene>> {
     scene: S,
     camera: Option<Camera>,
+    brightness: u8,
+    effect_key: (
+        ColorFx,
+        ColorFx,
+        Option<([u8; 3], bool)>,
+        f32,
+        Option<Camera>,
+        [bool; 2],
+    ),
     base: Option<Pixels>,
 }
 impl<S: std::borrow::Borrow<StageScene>> BattleSurface<S> {
@@ -1385,6 +1472,15 @@ impl<S: std::borrow::Borrow<StageScene>> BattleSurface<S> {
         Self {
             scene,
             camera: None,
+            brightness: 255,
+            effect_key: (
+                ColorFx::default(),
+                ColorFx::default(),
+                None,
+                0.,
+                None,
+                [false; 2],
+            ),
             base: None,
         }
     }
@@ -1396,9 +1492,22 @@ impl<S: std::borrow::Borrow<StageScene>> BattleSurface<S> {
     ) -> Result<Pixels, String> {
         let scene = self.scene.borrow();
         let (w, h) = scene.preview_size(BATTLE_SIZE);
-        if self.camera != Some(camera) {
+        let effects = (
+            state.color_fx,
+            state.all_fx,
+            state.env_color,
+            state.shake_y,
+            state.cinematic_base,
+            state.hidden_layers,
+        );
+        if self.camera != Some(camera)
+            || self.brightness != state.brightness
+            || self.effect_key != effects
+        {
+            self.effect_key = effects;
             self.base = None;
             self.camera = Some(camera);
+            self.brightness = state.brightness;
         }
         if scene.battle_prefix > 0 && self.base.is_none() {
             self.base = Some(scene.render_range(
@@ -1437,6 +1546,14 @@ impl StageScene {
         }
         let d = &self.definition;
         let lw = d.localcoord.0;
+        let base = state.cinematic_base.unwrap_or(camera);
+        let factor = camera.zoom / base.zoom.max(0.001);
+        let transform_x =
+            |x: f32| lw * 0.5 + (x - lw * 0.5) * factor - (camera.x - base.x) * camera.zoom;
+        let transform_y = |y: f32| {
+            d.zoffset + (y - d.zoffset) * factor - (camera.y - base.y) * camera.zoom + state.shake_y
+        };
+        let camera = base;
         let mut inherited = Vec::with_capacity(d.layers.len());
         let mut parent = (0., 0.);
         for (l, s) in d.layers.iter().zip(&state.layers) {
@@ -1461,6 +1578,9 @@ impl StageScene {
                 }
                 let current = order;
                 order += 1;
+                if state.hidden_layers[usize::from(front)] {
+                    continue;
+                }
                 if !s.visible || !s.enabled {
                     continue;
                 }
@@ -1496,10 +1616,10 @@ impl StageScene {
                 // a hires floor with delta=2 must track a fighter (delta=1).
                 let bg_x = (pos.0 + frame.x as f32 - camera.x * l.delta.0) * d.hires;
                 let bg_y = (pos.1 + frame.y as f32 - camera.y * l.delta.1) * d.hires;
-                let px = lw * 0.5 + bg_x * zoom;
-                let py = d.zoffset + (bg_y - d.zoffset) * zoom;
-                let scale_x = (l.scale.0.abs() * d.hires * zoom).clamp(0.01, 64.);
-                let mut scale_y = (l.scale.1.abs() * d.hires * zoom).clamp(0.01, 64.);
+                let px = transform_x(lw * 0.5 + bg_x * zoom);
+                let py = transform_y(d.zoffset + (bg_y - d.zoffset) * zoom);
+                let scale_x = (l.scale.0.abs() * d.hires * zoom * factor).clamp(0.01, 64.);
+                let mut scale_y = (l.scale.1.abs() * d.hires * zoom * factor).clamp(0.01, 64.);
                 if let Some(p) = l.parallax {
                     scale_y = (scale_y * (p.ystart + camera.y * p.ydelta)).clamp(0.01, 64.);
                 }
@@ -1524,10 +1644,10 @@ impl StageScene {
                     let dx = cx - camera.x * l.clip_delta.0 * d.hires;
                     let dy = -camera.y * l.clip_delta.1 * d.hires;
                     (
-                        c.x1 * d.hires + dx,
-                        c.y1 * d.hires + dy,
-                        (c.x2 + 1.) * d.hires + dx,
-                        (c.y2 + 1.) * d.hires + dy,
+                        transform_x(c.x1 * d.hires + dx),
+                        transform_y(c.y1 * d.hires + dy),
+                        transform_x((c.x2 + 1.) * d.hires + dx),
+                        transform_y((c.y2 + 1.) * d.hires + dy),
                     )
                 });
                 projected.push(ProjectedLayer {
@@ -1552,6 +1672,14 @@ impl StageScene {
             }
         }
         Ok(projected)
+    }
+    pub fn battle_clear(&self, state: &StageInstance) -> [u8; 3] {
+        if state.hidden_layers[0] {
+            return [0; 3];
+        }
+        let [r, g, b] = self.background();
+        let [r, g, b, _] = stage_pixel(state, [r, g, b, 255]);
+        [r, g, b]
     }
     pub fn background(&self) -> [u8; 3] {
         self.definition.background
@@ -1594,21 +1722,38 @@ impl StageScene {
         let mut rgba = if let Some(base) = base {
             base.rgba.clone()
         } else {
-            [d.background[0], d.background[1], d.background[2], 255].repeat(w as usize * h as usize)
+            let bg = state
+                .env_color
+                .map(|(color, _)| color)
+                .unwrap_or(d.background);
+            let pixel = [bg[0], bg[1], bg[2], 255];
+            let pixel = if state.env_color.is_some() {
+                pixel
+            } else if state.hidden_layers[0] {
+                [0, 0, 0, 255]
+            } else {
+                stage_pixel(state, pixel)
+            };
+            pixel.repeat(w as usize * h as usize)
         };
         let (lw, lh) = d.localcoord;
         let (sx, sy) = (lw / w as f32, lh / h as f32);
-        let projected = self.project_layers(state, camera)?;
+        let projected = if state.env_color.is_some() {
+            Vec::new()
+        } else {
+            self.project_layers(state, camera)?
+        };
+        let hide_actors = state.env_color.is_some_and(|(_, under)| !under);
         for pass in 0..3 {
             let front = pass == 1;
             if pass != 0 {
-                if let Some(actors) = actors {
+                if let Some(actors) = actors.filter(|_| !hide_actors) {
                     for actor in actors.iter().filter(|actor| actor.ontop == (pass == 2)) {
                         draw_world_sprite(
                             &mut rgba,
                             (w, h),
                             d.localcoord,
-                            d.zoffset,
+                            d.zoffset + state.shake_y,
                             camera,
                             actor,
                         );
@@ -1685,7 +1830,7 @@ impl StageScene {
                         &mut rgba[y as usize * w as usize * 4..(y as usize + 1) * w as usize * 4];
                     for (dst, ix) in row.chunks_exact_mut(4).zip(samples.iter()) {
                         if let Some(ix) = ix {
-                            blend(dst, b.pixel(*ix, iy, mask), mode);
+                            blend(dst, stage_pixel(state, b.pixel(*ix, iy, mask)), mode);
                         }
                     }
                 }

@@ -135,21 +135,37 @@ impl FightFx {
         spark: &crate::state_runtime::HitSpark,
         stage_width: f32,
     ) -> Option<WorldSprite<'_>> {
-        let frame = *self
-            .actions
-            .get(&spark.reference.action)?
-            .frame_at(spark.elapsed);
+        self.action_pose(
+            spark.reference.action,
+            spark.elapsed,
+            stage_width,
+            (spark.position[0] as f32, spark.position[1] as f32),
+            spark.facing,
+        )
+    }
+    pub fn action_pose(
+        &self,
+        action: i32,
+        tick: u64,
+        stage_width: f32,
+        position: (f32, f32),
+        facing: i8,
+    ) -> Option<WorldSprite<'_>> {
+        let frame = *self.actions.get(&action)?.frame_at(tick);
         if frame.duration == 0 {
             return None;
         }
         let id = frame.sprite?;
         let factor = stage_width / self.local_width * self.scale;
         Some(WorldSprite {
+            brightness: 255,
+            color_fx: Default::default(),
+            all_fx: Default::default(),
             bitmap: self.sprites.get(&Id(id.0, id.1))?,
             frame,
-            position: (spark.position[0] as f32, spark.position[1] as f32),
+            position,
             scale: (factor, factor),
-            facing: spark.facing,
+            facing,
             palette: None,
             ontop: true,
             angle: 0.,
@@ -296,6 +312,61 @@ impl ActionVisuals {
                 }
             }
         }
+        // Decode initial effect frames before ordinary animation warmup.
+        // Intro/idle and specials get separate reservations; incomplete effects
+        // retain valid decoded frames rather than throwing away all artwork.
+        for (effects, limit, attempt_limit) in [
+            (program.startup_effect_actions(), 3 * 1024 * 1024, 96),
+            (program.special_effect_actions(), 3 * 1024 * 1024, 96),
+        ] {
+            let mut cost = 0usize;
+            let mut tried = BTreeSet::new();
+            // Round-robin in frame order: provide the first visible frame of
+            // many effects before investing in later frames of any one.
+            for frame_no in 0..64 {
+                if cancel() {
+                    return result;
+                }
+                if cost >= limit || tried.len() >= attempt_limit {
+                    break;
+                }
+                for &action in &effects {
+                    if cancel() {
+                        return result;
+                    }
+                    let Some(frame) = program.action(action).and_then(|a| a.frames.get(frame_no))
+                    else {
+                        continue;
+                    };
+                    let Some(id) = frame
+                        .sprite
+                        .filter(|_| frame.duration != 0)
+                        .map(|s| Id(s.0, s.1))
+                    else {
+                        continue;
+                    };
+                    if stance.sprites.contains_key(&id)
+                        || result.sprites.contains_key(&id)
+                        || tried.contains(&id)
+                    {
+                        continue;
+                    }
+                    if tried.len() >= attempt_limit || decodes >= SPRITES {
+                        break;
+                    }
+                    tried.insert(id);
+                    decodes += 1;
+                    if let Ok((bitmap, recolor)) = decode(id)
+                        && cost.saturating_add(bitmap.bytes()) <= limit
+                        && result.bytes.saturating_add(bitmap.bytes()) <= BYTES
+                    {
+                        cost += bitmap.bytes();
+                        result.bytes += bitmap.bytes();
+                        result.sprites.insert(id, RawSprite { bitmap, recolor });
+                    }
+                }
+            }
+        }
         let early_sparks = program
             .spark_actions(false)
             .into_iter()
@@ -372,7 +443,8 @@ impl ActionVisuals {
     }
 }
 /// Supplemental LRU for artwork not covered by the startup cache.
-pub const STREAM_SPRITE_BYTES: usize = 8 * 1024 * 1024;
+pub const STREAM_SPRITE_BYTES: usize = 24 * 1024 * 1024;
+pub const SINGLE_SPRITE_BYTES: usize = 8 * 1024 * 1024;
 pub const STREAM_SPRITE_COUNT: usize = 256;
 #[derive(Default)]
 pub struct StreamedVisuals {
@@ -390,6 +462,9 @@ impl StreamedVisuals {
     pub fn has(&self, id: Id) -> bool {
         self.sprites.contains_key(&id)
     }
+    pub fn resident_bytes(&self, id: Id) -> Option<usize> {
+        self.sprites.get(&id).map(|(s, _)| s.bitmap.bytes())
+    }
     pub fn touch(&mut self, id: Id) -> bool {
         if let Some((_, used)) = self.sprites.get_mut(&id) {
             self.clock = self.clock.saturating_add(1);
@@ -401,7 +476,7 @@ impl StreamedVisuals {
     }
     pub fn insert(&mut self, id: Id, bitmap: Bitmap, recolor: bool) -> Result<(), String> {
         let bytes = bitmap.bytes();
-        if bytes > STREAM_SPRITE_BYTES {
+        if bytes > SINGLE_SPRITE_BYTES {
             return Err("Streamed sprite exceeds byte budget".into());
         }
         if self.touch(id) {
@@ -484,6 +559,9 @@ impl FighterAsset {
             .or_else(|| visuals.sprites.get(&id))
             .or_else(|| stream?.sprites.get(&id).map(|(sprite, _)| sprite))?;
         Some(WorldSprite {
+            brightness: 255,
+            color_fx: Default::default(),
+            all_fx: Default::default(),
             bitmap: &raw.bitmap,
             ontop: false,
             angle: 0.,
@@ -537,6 +615,8 @@ impl FighterAsset {
             pose.frame.y = pose.frame.y.saturating_neg();
         }
         pose.angle = actor.draw_angle as f32;
+        pose.position.0 += actor.draw_offset[0] as f32;
+        pose.position.1 += actor.draw_offset[1] as f32;
         Some(pose)
     }
     pub fn pose(
@@ -549,6 +629,9 @@ impl FighterAsset {
     ) -> Option<WorldSprite<'_>> {
         let (frame, raw) = self.stance.frame(tick)?;
         Some(WorldSprite {
+            brightness: 255,
+            color_fx: Default::default(),
+            all_fx: Default::default(),
             bitmap: &raw.bitmap,
             ontop: false,
             angle: 0.,
@@ -671,6 +754,8 @@ pub struct BattleState {
     pub manual_camera: bool,
     pub requested_zoom: f32,
     tracking: [[bool; 2]; 2],
+    extra_tracking: Vec<((f32, f32), [bool; 2])>,
+    cinematic: Option<Camera>,
 }
 impl BattleState {
     pub fn new(scene: &StageScene, layout: BattleLayout) -> Self {
@@ -683,6 +768,8 @@ impl BattleState {
             manual_camera: false,
             requested_zoom: layout.camera.zoom,
             tracking: [[true; 2]; 2],
+            extra_tracking: Vec::new(),
+            cinematic: None,
         };
         // Keep authored spawn and camera initialization separate.
         state.limit_visual_motion(layout, state.positions);
@@ -691,6 +778,38 @@ impl BattleState {
         // startzoom is the initial view, not the maximum automatic zoom.
         state.requested_zoom = layout.zoom_bounds.1;
         state
+    }
+    pub fn set_extra_tracking(&mut self, points: impl Iterator<Item = ((f32, f32), [bool; 2])>) {
+        self.extra_tracking.clear();
+        self.extra_tracking.extend(points);
+    }
+    pub fn update_cinematic(
+        &mut self,
+        layout: BattleLayout,
+        zoom: Option<crate::state_runtime::ScriptZoom>,
+    ) {
+        let Some(effect) = zoom else {
+            self.cinematic = None;
+            self.stage.cinematic_base = None;
+            return;
+        };
+        let base = self.camera;
+        self.stage.cinematic_base = Some(base);
+        let scale = (base.zoom * effect.scale).clamp(base.zoom, 4.);
+        let reach = (layout.width / base.zoom - layout.width / scale).max(0.) * 0.5;
+        let target_x = base.x + (effect.offset[0] * effect.scale).clamp(-reach, reach);
+        let target_y = base.y + effect.offset[1];
+        let previous = self.cinematic.unwrap_or(base);
+        let weight = 1. - effect.lag;
+        self.cinematic = Some(Camera {
+            x: (previous.x + (target_x - previous.x) * weight)
+                .clamp(base.x - reach, base.x + reach),
+            y: previous.y + (target_y - previous.y) * weight,
+            zoom: (previous.zoom + (scale - previous.zoom) * weight).clamp(base.zoom, 4.),
+        });
+    }
+    pub fn draw_camera(&self) -> Camera {
+        self.cinematic.unwrap_or(self.camera)
     }
     /// The requested zoom is clamped to the stage's authored range. Automatic
     /// framing may zoom further out within that range to keep both axes visible.
@@ -711,7 +830,9 @@ impl BattleState {
         let vertical = self
             .positions
             .iter()
+            .copied()
             .zip(self.tracking)
+            .chain(self.extra_tracking.iter().copied())
             .filter(|(_, flags)| flags[1])
             .fold(
                 (f32::INFINITY, f32::NEG_INFINITY),
@@ -726,7 +847,9 @@ impl BattleState {
         let tracked = self
             .positions
             .iter()
+            .copied()
             .zip(self.tracking)
+            .chain(self.extra_tracking.iter().copied())
             .filter(|(_, flags)| flags[0]);
         let (a, b) = tracked.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (p, _)| {
             (lo.min(p.0), hi.max(p.0))
@@ -819,7 +942,19 @@ impl BattleState {
         input: VisualInput,
         tracking: [[bool; 2]; 2],
     ) {
+        self.advance_view_clock(scene, layout, input, tracking, false);
+    }
+    pub fn advance_view_clock(
+        &mut self,
+        scene: &StageScene,
+        layout: BattleLayout,
+        input: VisualInput,
+        tracking: [[bool; 2]; 2],
+        background_paused: bool,
+    ) {
         self.tracking = tracking;
+        self.tick = self.tick.saturating_add(1);
+        // pausebg freezes layer clocks, not the camera following movable roots.
         if self.manual_camera {
             self.camera.x = (self.camera.x + f32::from(input.camera_x.clamp(-1, 1)) * layout.step)
                 .clamp(layout.camera_bounds.0, layout.camera_bounds.1);
@@ -835,8 +970,9 @@ impl BattleState {
         } else {
             self.follow(layout);
         }
-        self.tick = self.tick.saturating_add(1);
-        self.stage.advance(scene, 1);
+        if !background_paused {
+            self.stage.advance(scene, 1);
+        }
     }
     /// Only visual diagnostic movement. No collisions, physics, attack input
     /// or character state controllers are executed until future phases.

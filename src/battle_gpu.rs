@@ -3,7 +3,7 @@
 //! for one workbench. No pointers are dereferenced via keys.
 use custom_engine::{
     scene::StageBlend,
-    stage_scene::{NativeDraw, NativeQuad},
+    stage_scene::{ColorFx, NativeDraw, NativeQuad},
 };
 use sdl3::sys::{blendmode::*, render::SDL_SetTextureBlendMode};
 use sdl3::{
@@ -23,6 +23,8 @@ struct Key {
     palette: usize,
     mask: bool,
     blend: u32,
+    fx: ColorFx,
+    baked_brightness: u8,
 }
 impl Key {
     fn new(draw: &NativeDraw<'_>) -> Self {
@@ -36,6 +38,12 @@ impl Key {
             palette: draw.palette.map_or(0, |p| p.as_ptr() as usize),
             mask: draw.mask,
             blend,
+            fx: draw.color_fx,
+            baked_brightness: if draw.color_fx == ColorFx::default() {
+                255
+            } else {
+                draw.brightness
+            },
         }
     }
 }
@@ -50,6 +58,20 @@ struct Entry<'a> {
 /// levels from the integer CPU reference. Subtraction uses reverse subtract.
 fn texture_pixels(draw: &NativeDraw<'_>) -> (Vec<u8>, SDL_BlendMode) {
     let mut rgba = draw.bitmap.native_rgba(draw.mask, draw.palette);
+    // Tint source texels before alpha/blend encoding, never the entire
+    // composited viewport. Untinted draws keep cheap vertex brightness.
+    if draw.color_fx != ColorFx::default() {
+        for pixel in rgba.chunks_exact_mut(4) {
+            if pixel[3] == 0 {
+                continue;
+            }
+            let mut p = [pixel[0], pixel[1], pixel[2], pixel[3]];
+            for c in &mut p[..3] {
+                *c = ((u16::from(*c) * u16::from(draw.brightness) + 127) / 255) as u8;
+            }
+            pixel.copy_from_slice(&draw.color_fx.apply(p));
+        }
+    }
     let mode = match draw.mode {
         StageBlend::Normal => SDL_BLENDMODE_BLEND,
         StageBlend::Add(256, 256) => SDL_BLENDMODE_ADD,
@@ -217,7 +239,18 @@ impl<'a> NativeRenderer<'a> {
                 // rotated ones use the renderer's viewport clip.
                 // SDL scales logical geometry without an intermediate framebuffer.
                 for q in &draw.quads {
-                    push_quad(&mut self.vertices, &mut self.indices, *q, viewport, local);
+                    push_quad(
+                        &mut self.vertices,
+                        &mut self.indices,
+                        *q,
+                        viewport,
+                        local,
+                        if draw.color_fx == ColorFx::default() {
+                            draw.brightness
+                        } else {
+                            255
+                        },
+                    );
                 }
                 if !self.indices.is_empty() {
                     canvas
@@ -243,7 +276,9 @@ fn push_quad(
     q: NativeQuad,
     v: FRect,
     local: (f32, f32),
+    brightness: u8,
 ) {
+    let brightness = f32::from(brightness) / 255.;
     let [x0, y0, x1, y1] = q.rect;
     let [u0, v0, u1, v1] = q.uv;
     let base = vertices.len() as u32;
@@ -258,7 +293,7 @@ fn push_quad(
         });
         vertices.push(Vertex {
             position: FPoint::new(v.x + x / local.0 * v.w, v.y + y / local.1 * v.h),
-            color: FColor::RGBA(1., 1., 1., 1.),
+            color: FColor::RGBA(brightness, brightness, brightness, 1.),
             tex_coord: FPoint::new(u, t),
         });
     }
@@ -278,6 +313,8 @@ mod tests {
         uv: [f32; 4],
     ) -> NativeDraw<'a> {
         NativeDraw {
+            brightness: 255,
+            color_fx: Default::default(),
             bitmap: b,
             palette,
             mode,
@@ -288,6 +325,22 @@ mod tests {
                 rotation: None,
             }],
         }
+    }
+    #[test]
+    fn stage_tint_is_cached_separately_from_unmodified_intro_art() {
+        let b = Bitmap::rgba(2, 1, (0, 0), vec![255, 128, 64, 255, 1, 2, 3, 0]).unwrap();
+        let mut d = draw(&b, None, StageBlend::Normal, [0.; 4], [0.; 4]);
+        let clean = Key::new(&d);
+        d.color_fx.mul = [100; 3];
+        assert!(clean != Key::new(&d));
+        assert_eq!(texture_pixels(&d).0, [99, 50, 25, 255, 1, 2, 3, 0]);
+        let tinted = Key::new(&d);
+        d.brightness = 128;
+        assert!(tinted != Key::new(&d));
+        assert_eq!(texture_pixels(&d).0, [50, 25, 12, 255, 1, 2, 3, 0]);
+        d.color_fx = Default::default();
+        assert!(clean == Key::new(&d));
+        assert_eq!(texture_pixels(&d).0, [255, 128, 64, 255, 1, 2, 3, 0]);
     }
     #[test]
     fn blend_upload_encodes_source_factor_and_destination_attenuation() {

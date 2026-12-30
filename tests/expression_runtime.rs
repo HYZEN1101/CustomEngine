@@ -47,6 +47,15 @@ fn arithmetic_precedence_types_overflow_and_comparisons() {
     assert_eq!(demo("sqrt(9)"), Value::Float(3.));
 }
 #[test]
+fn legacy_math_constants_do_not_require_an_entity_query() {
+    assert_eq!(demo("PI"), Value::Float(f64::from(std::f32::consts::PI)));
+    assert_eq!(demo("e"), Value::Float(f64::from(std::f32::consts::E)));
+    let angle = demo("-1 * (PI / 4.0 - atan(-2.0/abs(-2.0))) / PI * 180")
+        .number()
+        .unwrap();
+    assert!((angle + 90.).abs() < 0.00001);
+}
+#[test]
 fn intervals_include_exclude_and_parentheses() {
     for (source, n) in [
         ("2 = [2,4]", 1),

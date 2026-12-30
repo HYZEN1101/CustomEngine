@@ -1,11 +1,11 @@
-# Custom Engine — Phase 4H3 Combat effects
-Version 0.4.31. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
+# Custom Engine — Phase 4H4 Scripted combat timing
+Version 0.4.38. Original Rust engine foundation, not a playable or complete MUGEN replacement yet.
 
 The goal is a single native Windows x64 executable that can eventually load the user's authorized legacy-format content. This build adds a read-only content studio for local authorized screenpack artwork and roster/stage manifests. The Phase 1 diagnostic remains available. It **does not yet run complete fights or render exact legacy menu layouts**. The battle workbench automatically executes a bounded subset of character scripts and direct combat. Do not overwrite your original mugen.exe. No original engine code or copyrighted game assets are included.
 
 See [the compatibility audit](docs/COMPATIBILITY-AUDIT.md) for verified legacy behavior and remaining gaps.
 
-## Current battle controls (0.4.31)
+## Current battle controls (0.4.34)
 
 Scripted attack, hit and guard sound cues are enabled automatically when audio is available.
 Character-local Explod animations, including effect-specific lifetime, movement,
@@ -19,9 +19,24 @@ Explod random offsets and legacy failed Helper read comparisons are supported.
 Helpers now execute PlaySnd/StopSnd with separate entity channels and shared SND banks.
 Normal sprites at equal priority draw the later submission first; HitDef sprite
 priorities apply on contact, and ontop effects remain above stage foreground.
-Automatic HitDef hit/guard sparks use character-local AIR or shared motif fightfx.
-Shared fightfx Explod controllers, palette effects, helper combat, player-type Helpers,
-projectiles, screen-space effects, 3D rotation, and global pause remain deferred.
+Automatic HitDef hit/guard sparks and F-prefixed Explods can use shared motif fightfx.
+Intro and special-effect frames receive bounded startup and streaming lookahead;
+math constants PI/E work for scripted particle rotations. Direct HitDef distance
+limits and snap offsets use stage coordinates, preserving both fighters' local scales.
+Scripted Pause/SuperPause now gate player, helper, Explod, round and stage
+clocks independently. SuperPause supports flash/sound references, poweradd,
+unhittable, target defence adjustment and a simple stage/opponent darkening pass.
+F3 fills both power meters in the workbench for super-move testing.
+Root HitDefs can use projectile-class attributes without creating a projectile.
+Scripted Zoom, Offset, EnvShake, EnvColor, BGPalFX, AllPalFX and actor PalFX
+are supported. Base camera following is independent of pausebg; authored zoom
+and shake change presentation only. Pos X / PosSet X use the base camera center.
+Palette effects requiring per-pixel transforms temporarily use the bounded CPU
+battle surface, returning to native rendering as soon as the effect ends.
+Full palette ownership/darkening groups, HitDef palette payloads, AfterImage,
+helper combat, player-type Helpers, separate projectiles, screen-space effects
+and 3D rotation remain deferred; exact collision, camera and pause sequencing is
+not yet proven.
 
 Opening a battle now starts authored round initialization and enables direct
 combat automatically. **Enter** skips the unfinished intro sequence and
@@ -32,6 +47,7 @@ starts an immediate active fight; **R** performs a fresh round restart.
 - F1: compact state, input, collision and performance debug panel.
 - F2: visual AIR boxes (red attack, green hurt). Neither debug toggle changes
   the simulation or resets the fighters.
+- F3: refill both power meters for testing supers (workbench only).
 - Space: pause/resume. N: single tick while paused. R: reset.
 - Esc: return to the menu. F11: fullscreen.
 
@@ -967,7 +983,7 @@ silently skipping it. Use F9 for movement testing in that case.
 
 ## Phase 4F1 artwork hotfix (v0.4.11)
 
-Preload authored StateDef anim, ChangeAnim and ChangeState anim alternatives from compiled value expressions, including conditional result branches. Common attacks and their variants receive priority without increasing the startup budget. For actions not preloaded, request current AIR sprites and up to 12 upcoming ticks from a cancellable background worker, with replaceable eight-ID queue, 8 MiB/256-sprite LRU per unique fighter, and stable bitmap texture identities. Mirror matches share the raw artwork. The current frame can render independently of whether every frame was preloaded; authored blanks remain blank. F2 reports ART LOADING or ART MISSING if artwork is unavailable. Initial frames of cold, dynamically resolved actions may still be missed while decoding; the simulation never waits for art.
+Preload authored StateDef anim, ChangeAnim and ChangeState anim alternatives from compiled value expressions, including conditional result branches. Common attacks and their variants receive priority without increasing the startup budget. For actions not preloaded, request current AIR sprites and up to 12 upcoming ticks from a cancellable background worker, with replaceable 32-ID queue, 24 MiB/256-sprite LRU per unique fighter, and stable bitmap texture identities. Mirror matches share the raw artwork. The current frame can render independently of whether every frame was preloaded; authored blanks remain blank. F2 reports ART LOADING or ART MISSING if artwork is unavailable. Initial frames of cold, dynamically resolved actions may still be missed while decoding; the simulation never waits for art.
 
 ## Phase 4F1 dodge and short-hop compatibility (v0.4.12)
 

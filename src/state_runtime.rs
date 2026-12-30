@@ -62,7 +62,23 @@ struct Params {
     ids: BTreeMap<String, Option<Param>>,
     bytes: usize,
 }
+// Authors often use an oversized literal for "move throughout the pause".
+// Saturate only these durations; never wrap a timer or relax other expressions.
 impl Params {
+    fn controller_param(&mut self, key: &str, raw: &str) -> Result<Param> {
+        if matches!(key, "pausemovetime" | "supermovetime") {
+            let raw = raw.trim();
+            let digits = raw.strip_prefix('+').unwrap_or(raw);
+            if !digits.is_empty()
+                && digits.len() <= crate::expression::MAX_SOURCE
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && digits.parse::<i32>().is_err()
+            {
+                return self.add("2147483647");
+            }
+        }
+        self.add(raw)
+    }
     fn add(&mut self, raw: &str) -> Result<Param> {
         let raw = raw.trim();
         if let Some(id) = self.ids.get(raw) {
@@ -164,6 +180,9 @@ struct HitPlan {
     sounds: [Option<SoundRefPlan>; 2],
     sparks: [Option<(bool, Param)>; 2],
     spark_xy: [Option<Param>; 2],
+    min_dist: [Option<Param>; 2],
+    max_dist: [Option<Param>; 2],
+    snap_time: Option<Param>,
     draw_priority: [Option<Param>; 2],
     attr: Attr,
     id: Option<Param>,
@@ -229,11 +248,32 @@ fn hit_type(raw: &str) -> Result<i32> {
         _ => Err(err("Invalid HitDef hit type")),
     }
 }
+fn tuple_params<const N: usize>(
+    raw: Option<&str>,
+    params: &mut Params,
+) -> Result<[Option<Param>; N]> {
+    let mut out = [None; N];
+    let Some(mut rest) = raw else { return Ok(out) };
+    for slot in &mut out {
+        let (item, next) = pair(rest).map_or((rest, None), |(a, b)| (a, Some(b)));
+        if !item.trim().is_empty() {
+            *slot = Some(params.add(item)?);
+        }
+        match next {
+            Some(next) => rest = next,
+            None => return Ok(out),
+        }
+    }
+    Err(err("Too many vector components"))
+}
 fn hit_pair(raw: Option<&str>, params: &mut Params) -> Result<[Option<Param>; 2]> {
     let Some(raw) = raw else {
         return Ok([None, None]);
     };
-    if let Some((x, y)) = pair(raw) {
+    if raw.contains(',')
+        && let Some(at) = crate::expression::parameter_boundary(raw)
+    {
+        let (x, y) = (&raw[..at], &raw[at + 1..]);
         Ok([
             Some(params.add(x)?),
             if y.trim().is_empty() {
@@ -255,9 +295,14 @@ enum ExplodAnchor {
     Owner,
     Enemy,
     World,
+    Left,
+    Right,
+    Front,
+    Back,
 }
 #[derive(Debug)]
 struct ExplodPlan {
+    common: bool,
     id: Option<Param>,
     action: Option<Param>,
     random: [Option<Param>; 2],
@@ -274,7 +319,10 @@ struct ExplodPlan {
     priority: Option<Param>,
     ontop: Option<Param>,
     ignore_pause: Option<Param>,
+    pause_move: [Option<Param>; 2],
+    supermove: Option<Param>,
     remove_on_hit: Option<Param>,
+    ownpal: Option<Param>,
     blend: Option<StageBlend>,
     alpha: [Option<Param>; 2],
 }
@@ -292,11 +340,35 @@ impl ExplodPlan {
             Some("p1") => Some(ExplodAnchor::Owner),
             Some("p2") => Some(ExplodAnchor::Enemy),
             Some("none") => Some(ExplodAnchor::World),
-            _ => return Err(err("Explod screen/edge postype is not implemented")),
+            Some("left") => Some(ExplodAnchor::Left),
+            Some("right") => Some(ExplodAnchor::Right),
+            Some("front") => Some(ExplodAnchor::Front),
+            Some("back") => Some(ExplodAnchor::Back),
+            _ => return Err(err("Unknown Explod postype")),
         };
-        if get("space").is_some_and(|v| v.trim().eq_ignore_ascii_case("screen")) {
-            return Err(err("Explod screen space is not implemented"));
-        }
+        let anchor = match (
+            get("space")
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            anchor,
+        ) {
+            (Some("screen"), None | Some(ExplodAnchor::World)) => Some(ExplodAnchor::Left),
+            (Some("screen"), Some(ExplodAnchor::Owner | ExplodAnchor::Enemy)) => {
+                return Err(err("Screen player binding unavailable"));
+            }
+            (
+                Some("stage"),
+                Some(
+                    ExplodAnchor::Left
+                    | ExplodAnchor::Right
+                    | ExplodAnchor::Front
+                    | ExplodAnchor::Back,
+                ),
+            ) => return Err(err("Stage edge binding unavailable")),
+            (_, anchor) => anchor,
+        };
+        let mut common = false;
         let action = get("anim")
             .map(|raw| {
                 // Common fight-effect archives have their own AIR and palette namespace.
@@ -305,10 +377,10 @@ impl ExplodPlan {
                     b.is_ascii_digit() || b.is_ascii_whitespace() || matches!(b, b'(' | b'-' | b'+')
                 });
                 if prefixed && raw.starts_with(['F', 'f']) {
-                    return Err(err("Common fightfx Explod not implemented"));
+                    common = true;
                 }
                 params.add(if prefixed {
-                    raw.strip_prefix(['S', 's']).unwrap_or(raw)
+                    raw.strip_prefix(['S', 's', 'F', 'f']).unwrap_or(raw)
                 } else {
                     raw
                 })
@@ -334,8 +406,13 @@ impl ExplodPlan {
             Some("sub") => Some(StageBlend::Sub),
             _ => return Err(err("Invalid Explod transparency")),
         };
-        let mut opt = |key| get(key).map(|v| params.add(v)).transpose();
+        let mut opt = |key| {
+            get(key)
+                .map(|v| params.controller_param(key, v))
+                .transpose()
+        };
         Ok(Self {
+            common,
             id: opt("id")?,
             action,
             random,
@@ -352,7 +429,10 @@ impl ExplodPlan {
             priority: opt("sprpriority")?,
             ontop: opt("ontop")?,
             ignore_pause: opt("ignorehitpause")?,
+            pause_move: [opt("pausemovetime")?, opt("supermovetime")?],
+            supermove: opt("supermove")?,
             remove_on_hit: opt("removeongethit")?,
+            ownpal: opt("ownpal")?,
             blend,
             alpha,
         })
@@ -360,13 +440,16 @@ impl ExplodPlan {
 }
 #[derive(Debug)]
 pub struct Explod {
+    pub common: bool,
+    pub ownpal: bool,
     pub owner: usize,
     pub entity: usize,
     pub id: i32,
     pub action: i32,
     pub age: u64,
     pub frame_time: u64,
-    pub position: [f64; 2], // stage coordinates, not character-local
+    pub position: [f64; 2], // stage units relative to world or resolved screen edge
+    screen_right: Option<bool>,
     pub scale: [f64; 2],
     pub angle: f64,
     pub facing: i8,
@@ -383,11 +466,15 @@ pub struct Explod {
     bindtime: i32,
     removetime: i32,
     ignore_pause: bool,
+    pause_move: [i32; 2],
+    advanced: bool,
     remove_on_hit: bool,
 }
 impl Explod {
     fn new(owner: usize, entity: usize, palette: u16) -> Self {
         Self {
+            common: false,
+            ownpal: false,
             owner,
             entity,
             id: 0,
@@ -395,6 +482,7 @@ impl Explod {
             age: 0,
             frame_time: 0,
             position: [0.; 2],
+            screen_right: None,
             scale: [1.; 2],
             angle: 0.,
             facing: 1,
@@ -411,6 +499,8 @@ impl Explod {
             bindtime: 1,
             removetime: -2,
             ignore_pause: true,
+            pause_move: [0; 2],
+            advanced: true,
             remove_on_hit: false,
         }
     }
@@ -418,8 +508,27 @@ impl Explod {
         match self.anchor {
             ExplodAnchor::Owner => Some(self.entity),
             ExplodAnchor::Enemy => Some(1 - self.owner),
-            ExplodAnchor::World => None,
+            _ => None,
         }
+    }
+    /// Return the world-space pose and scale that project to a fixed screen
+    /// position. Both renderers then use the same normal sprite ordering.
+    pub fn draw_transform(
+        &self,
+        width: f32,
+        ground: f32,
+        camera: crate::stage_scene::Camera,
+    ) -> ((f32, f32), f32) {
+        let [x, y] = self.position.map(|v| v as f32);
+        let Some(right) = self.screen_right else {
+            return ((x, y), 1.);
+        };
+        let inv = 1. / camera.zoom.clamp(0.25, 4.);
+        let edge = if right { width * 0.5 } else { -width * 0.5 };
+        (
+            (camera.x + (x + edge) * inv, camera.y + (y - ground) * inv),
+            inv,
+        )
     }
     fn relocate(&mut self, origin: [f64; 2]) {
         self.position = std::array::from_fn(|axis| bounded(origin[axis] + self.offset[axis]));
@@ -432,22 +541,32 @@ fn advance_explods(
     effects: &mut Vec<Explod>,
     programs: &[Arc<RuntimeProgram>; 2],
     paused: [bool; 2],
+    common: &BTreeMap<i32, Animation>,
+    active: Option<usize>,
 ) {
     effects.retain_mut(|effect| {
-        if effect.entity < 2 && paused[effect.owner] && !effect.ignore_pause {
+        effect.advanced = false;
+        if active
+            .is_some_and(|k| effect.pause_move[k] >= 0 && effect.age >= effect.pause_move[k] as u64)
+            || (effect.entity < 2 && paused[effect.owner] && !effect.ignore_pause)
+        {
             return true;
         }
+        effect.advanced = true;
         effect.age = effect.age.saturating_add(1);
         effect.frame_time = effect.frame_time.saturating_add(1);
         let expired = match effect.removetime {
             -1 => false,
             n if n >= 0 => effect.age >= n.max(1) as u64,
-            _ => programs[effect.owner]
-                .action(effect.action)
-                .is_none_or(|a| {
-                    a.finite_duration()
-                        .is_some_and(|duration| effect.frame_time >= duration.max(1))
-                }),
+            _ => (if effect.common {
+                common.get(&effect.action)
+            } else {
+                programs[effect.owner].action(effect.action)
+            })
+            .is_none_or(|a| {
+                a.finite_duration()
+                    .is_some_and(|duration| effect.frame_time >= duration.max(1))
+            }),
         };
         if expired {
             return false;
@@ -494,6 +613,10 @@ fn execute_explod(
     let top = num(plan.ontop)?.map(|v| v != 0.);
     let ignore = num(plan.ignore_pause)?.map(|v| v != 0.);
     let onhit = num(plan.remove_on_hit)?.map(|v| v != 0.);
+    let ownpal = num(plan.ownpal)?.is_some_and(|v| v != 0.);
+    let pause_move =
+        [num(plan.pause_move[0])?, num(plan.pause_move[1])?].map(|v| v.map(|x| (x as i32).max(-2)));
+    let supermove = num(plan.supermove)?.is_some_and(|v| v != 0.);
     let mut vec = |pair: [Option<Param>; 2]| -> Result<[Option<f64>; 2]> {
         Ok([num(pair[0])?, num(pair[1])?])
     };
@@ -513,7 +636,13 @@ fn execute_explod(
         plan.blend
     };
     if let Some(action) = action {
-        animation_offset(&c.programs[root], action, 1)?;
+        if plan.common {
+            if !c.common_effects.contains_key(&action) {
+                return Ok(());
+            }
+        } else {
+            animation_offset(&c.programs[root], action, 1)?;
+        }
     }
     let mut update = |effect: &mut Explod| {
         if let Some(action) = action {
@@ -531,6 +660,18 @@ fn execute_explod(
                 .target()
                 .and_then(|i| c.actors.get(i))
                 .map_or(1, |a| a.facing);
+            // Resolve front/back once, not every time the owner turns.
+            let facing_at_spawn = c.actors[owner].facing;
+            effect.screen_right = match effect.anchor {
+                ExplodAnchor::Back => {
+                    effect.direction = facing_at_spawn;
+                    Some(facing_at_spawn < 0)
+                }
+                ExplodAnchor::Front => Some(facing_at_spawn > 0),
+                ExplodAnchor::Left => Some(false),
+                ExplodAnchor::Right => Some(true),
+                _ => None,
+            };
             effect.facing = effect.direction * facing.unwrap_or(1);
         }
         if let Some(v) = angle {
@@ -597,6 +738,17 @@ fn execute_explod(
         if let Some(v) = ignore {
             effect.ignore_pause = v;
         }
+        if supermove && pause_move[1].unwrap_or(0) == 0 {
+            effect.pause_move[1] = -2;
+        }
+        for (k, value) in pause_move.into_iter().enumerate() {
+            if k == 1 && supermove && value == Some(0) {
+                continue;
+            }
+            if let Some(v) = value {
+                effect.pause_move[k] = v;
+            }
+        }
         if let Some(v) = onhit {
             effect.remove_on_hit = v;
         }
@@ -620,6 +772,8 @@ fn execute_explod(
             < EXPLOD_OWNER_LIMIT
     {
         let mut effect = Explod::new(root, owner, c.actors[owner].palette);
+        effect.common = plan.common;
+        effect.ownpal = ownpal;
         if p.modern_explods {
             effect.anchor = ExplodAnchor::World;
         }
@@ -630,6 +784,148 @@ fn execute_explod(
     Ok(())
 }
 #[derive(Debug)]
+struct PausePlan {
+    super_pause: bool,
+    time: Option<Param>,
+    movetime: Option<Param>,
+    pausebg: Option<Param>,
+    endcmdbuftime: Option<Param>,
+    anim: Option<(bool, Param)>,
+    pos: [Option<Param>; 2],
+    sound: Option<SoundRefPlan>,
+    darken: Option<Param>,
+    poweradd: Option<Param>,
+    unhittable: Option<Param>,
+    p2defmul: Option<Param>,
+}
+#[derive(Clone, Copy, Default)]
+struct PauseSlot {
+    remaining: u32,
+    background: bool,
+    end_buffer: u32,
+    darken_owner: Option<usize>,
+}
+#[derive(Debug)]
+struct PalettePlan {
+    time: Option<Param>,
+    add: [Option<Param>; 3],
+    mul: [Option<Param>; 3],
+    sinadd: [Option<Param>; 4],
+    color: Option<Param>,
+    invert: Option<Param>,
+}
+#[derive(Debug, Clone, Copy, Default)]
+struct TimedPalette {
+    remaining: i32,
+    elapsed: u32,
+    color: crate::stage_scene::ColorFx,
+    wave: [i32; 3],
+    period: u32,
+}
+impl TimedPalette {
+    fn step(&mut self) {
+        if self.remaining != 0 {
+            self.elapsed = self.elapsed.saturating_add(1);
+            if self.remaining > 0 {
+                self.remaining -= 1;
+            }
+        }
+    }
+    fn sample(self) -> crate::stage_scene::ColorFx {
+        if self.remaining == 0 {
+            return Default::default();
+        }
+        let mut fx = self.color;
+        if self.period != 0 {
+            let wave = (std::f64::consts::TAU * f64::from(self.elapsed % self.period)
+                / f64::from(self.period))
+            .sin();
+            for n in 0..3 {
+                fx.add[n] = (f64::from(fx.add[n]) + wave * f64::from(self.wave[n])) as i32;
+            }
+        }
+        fx
+    }
+}
+#[derive(Default)]
+struct Shake {
+    remaining: u32,
+    elapsed: u32,
+    freq: f64,
+    ampl: f64,
+    phase: f64,
+}
+impl Shake {
+    fn step(&mut self) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.elapsed = self.elapsed.saturating_add(1);
+        }
+    }
+    fn offset(&self) -> f32 {
+        if self.remaining == 0 {
+            0.
+        } else {
+            (self.ampl
+                * (self.phase + self.freq * f64::from(self.elapsed))
+                    .to_radians()
+                    .sin()) as f32
+        }
+    }
+}
+#[derive(Default)]
+struct EnvironmentColor {
+    remaining: i32,
+    color: [u8; 3],
+    under: bool,
+}
+impl EnvironmentColor {
+    fn step(&mut self) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptZoom {
+    pub offset: [f32; 2],
+    pub scale: f32,
+    pub lag: f32,
+}
+#[derive(Default)]
+struct PauseClock {
+    background_fx: TimedPalette,
+    all_fx: TimedPalette,
+    shake: Shake,
+    env: EnvironmentColor,
+    zoom: Option<ScriptZoom>,
+    slots: [PauseSlot; 2],
+    active: Option<usize>,
+    current: PauseSlot,
+}
+impl PauseClock {
+    fn next(&self) -> Option<usize> {
+        (0..2).rev().find(|&k| self.slots[k].remaining > 0)
+    }
+    fn begin(&mut self) {
+        self.background_fx.step();
+        self.all_fx.step();
+        self.shake.step();
+        self.env.step();
+        self.zoom = None;
+        self.active = self.next();
+        self.current = PauseSlot::default();
+        if let Some(k) = self.active {
+            self.slots[k].remaining -= 1;
+            self.current = self.slots[k];
+        }
+    }
+    fn frozen(&self, actor: &Actor) -> bool {
+        self.active.is_some_and(|k| actor.pause_move[k] == 0)
+    }
+}
+
+#[derive(Debug)]
 struct HelperPlan {
     id: Option<Param>,
     state: Option<Param>,
@@ -638,13 +934,20 @@ struct HelperPlan {
     facing: Option<Param>,
     scale: [Option<Param>; 2],
     keyctrl: Option<Param>,
+    pause_move: [Option<Param>; 2],
 }
 #[derive(Debug)]
 enum Op {
+    Pause(Box<PausePlan>),
+    PaletteFx(u8, Box<PalettePlan>),
+    EnvShake([Option<Param>; 4]),
+    EnvColor([Option<Param>; 3], Option<Param>, Option<Param>),
+    Zoom([Option<Param>; 2], Option<Param>, Option<Param>),
     Helper(Box<HelperPlan>),
     DestroySelf(Option<Param>, Option<Param>),
     Bind(bool, Option<Param>, Option<Param>, [Option<Param>; 2]),
     AngleDraw(Option<Param>, [Option<Param>; 2]),
+    Offset([Option<Param>; 2]),
     TargetBind(Option<Param>, Option<Param>, [Option<Param>; 2]),
     TargetState(Param, Option<Param>),
     TargetLifeAdd(Param, Option<Param>, Option<Param>, Option<Param>),
@@ -703,6 +1006,8 @@ const NO_CROUCH_GUARD: u16 = 1024;
 const NO_AIR_GUARD: u16 = 2048;
 const UNGUARDABLE: u16 = 4096;
 const INVISIBLE: u16 = 8192;
+const NO_BG: u16 = 16384;
+const NO_FG: u16 = 32768;
 fn movement_flag(s: &str) -> u16 {
     match s.trim().to_ascii_lowercase().as_str() {
         "nowalk" => NO_WALK,
@@ -719,6 +1024,8 @@ fn movement_flag(s: &str) -> u16 {
         "noairguard" => NO_AIR_GUARD,
         "unguardable" => UNGUARDABLE,
         "invisible" => INVISIBLE,
+        "nobg" => NO_BG,
+        "nofg" => NO_FG,
         _ => 0,
     }
 }
@@ -847,6 +1154,7 @@ pub struct RuntimeProgram {
     author_name: Option<Arc<str>>,
     local_width: f64,
     modern_explods: bool,
+    super_target_defence_mul: f64,
     physics: PhysicsProfile,
     params: Params,
     states: BTreeMap<i32, State>,
@@ -872,6 +1180,7 @@ impl RuntimeProgram {
             author_name: scripts.author_name.as_deref().map(Arc::from),
             local_width: f64::from(scripts.local_width),
             modern_explods: scripts.modern_explods,
+            super_target_defence_mul: scripts.super_target_defence_mul,
             triggers,
             params: Params::default(),
             states: BTreeMap::new(),
@@ -963,7 +1272,11 @@ impl RuntimeProgram {
                     .map(|s| s.trim().parse::<i32>())
                     .transpose();
                 let op = (|| -> Result<Op> {
-                    let mut optional = |key| get(key).map(|x| p.params.add(x)).transpose();
+                    let mut optional = |key| {
+                        get(key)
+                            .map(|x| p.params.controller_param(key, x))
+                            .transpose()
+                    };
                     Ok(match ty.as_str() {
                         "changestate" => Op::State(
                             optional("value")?.ok_or_else(|| err("Missing state value"))?,
@@ -1099,6 +1412,10 @@ impl RuntimeProgram {
                                 facing: optional("facing")?,
                                 scale: [optional("size.xscale")?, optional("size.yscale")?],
                                 keyctrl: optional("keyctrl")?,
+                                pause_move: [
+                                    optional("pausemovetime")?,
+                                    optional("supermovetime")?,
+                                ],
                                 pos: hit_pair(get("pos"), &mut p.params)?,
                                 anchor,
                             }))
@@ -1137,6 +1454,7 @@ impl RuntimeProgram {
                             [optional("x")?, optional("y")?],
                         ),
                         "targetdrop" => Op::TargetDrop(optional("excludeid")?),
+                        "offset" => Op::Offset([optional("x")?, optional("y")?]),
                         "angledraw" => Op::AngleDraw(
                             optional("value")?,
                             hit_pair(get("scale"), &mut p.params)?,
@@ -1206,6 +1524,26 @@ impl RuntimeProgram {
                             });
                             let spark_xy =
                                 hit_pair(get("sparkxy"), &mut p.params).unwrap_or_default();
+                            // Snap overrides both distance limits; optional third field is bind time.
+                            let (min_dist, max_dist, snap_time) = if let Some(raw) = get("snap") {
+                                let (x, rest) = pair(raw).unwrap_or((raw, ""));
+                                let (y, time) = pair(rest).unwrap_or((rest, ""));
+                                let mut opt = |v: &str| {
+                                    if v.trim().is_empty() {
+                                        None
+                                    } else {
+                                        p.params.add(v).ok()
+                                    }
+                                };
+                                let d = [opt(x), opt(y)];
+                                (d, d, opt(time))
+                            } else {
+                                (
+                                    hit_pair(get("mindist"), &mut p.params).unwrap_or_default(),
+                                    hit_pair(get("maxdist"), &mut p.params).unwrap_or_default(),
+                                    None,
+                                )
+                            };
                             let mut optional = |key| get(key).map(|x| p.params.add(x)).transpose();
                             let anim = hit_anim(get("animtype").unwrap_or("light"))?;
                             let ty = hit_type(get("ground.type").unwrap_or("high"))?;
@@ -1213,6 +1551,9 @@ impl RuntimeProgram {
                                 sounds,
                                 sparks,
                                 spark_xy,
+                                min_dist,
+                                max_dist,
+                                snap_time,
                                 draw_priority: [
                                     if get("p1sprpriority").is_some() {
                                         optional("p1sprpriority")?
@@ -1328,6 +1669,91 @@ impl RuntimeProgram {
                                     hit_pair(player, &mut p.params)?,
                                 )
                             }
+                        }
+                        "palfx" | "bgpalfx" | "allpalfx" => Op::PaletteFx(
+                            match ty.as_str() {
+                                "bgpalfx" => 1,
+                                "allpalfx" => 2,
+                                _ => 0,
+                            },
+                            Box::new(PalettePlan {
+                                time: optional("time")?,
+                                color: optional("color")?,
+                                invert: optional("invertall")?,
+                                add: tuple_params(get("add"), &mut p.params)?,
+                                mul: tuple_params(get("mul"), &mut p.params)?,
+                                sinadd: tuple_params(get("sinadd"), &mut p.params)?,
+                            }),
+                        ),
+                        "envshake" => Op::EnvShake([
+                            optional("time")?,
+                            optional("freq")?,
+                            optional("ampl")?,
+                            optional("phase")?,
+                        ]),
+                        "envcolor" => {
+                            let time = optional("time")?;
+                            let under = optional("under")?;
+                            Op::EnvColor(tuple_params(get("value"), &mut p.params)?, time, under)
+                        }
+                        "zoom" => {
+                            let scale = optional("scale")?;
+                            let lag = optional("lag")?;
+                            Op::Zoom(hit_pair(get("pos"), &mut p.params)?, scale, lag)
+                        }
+                        "pause" | "superpause" => {
+                            let super_pause = ty == "superpause";
+                            let time = optional("time")?;
+                            let movetime = optional("movetime")?;
+                            let pausebg = optional("pausebg")?;
+                            let endcmdbuftime = optional("endcmdbuftime")?;
+                            let darken = optional("darken")?;
+                            let poweradd = optional("poweradd")?;
+                            let unhittable = optional("unhittable")?;
+                            let p2defmul = optional("p2defmul")?;
+                            let anim = if super_pause {
+                                let raw = get("anim").unwrap_or("F100").trim();
+                                let (common, value) = match raw.as_bytes().first() {
+                                    Some(b'S' | b's') => (false, &raw[1..]),
+                                    Some(b'F' | b'f') => (true, &raw[1..]),
+                                    _ => (true, raw),
+                                };
+                                Some((common, p.params.add(value)?))
+                            } else {
+                                None
+                            };
+                            let pos = hit_pair(get("pos"), &mut p.params)?;
+                            let sound = if super_pause {
+                                get("sound")
+                                    .map(|raw| {
+                                        if pair(raw).is_none() {
+                                            SoundRefPlan::parse(
+                                                &format!("{raw},0"),
+                                                true,
+                                                &mut p.params,
+                                            )
+                                        } else {
+                                            SoundRefPlan::parse(raw, true, &mut p.params)
+                                        }
+                                    })
+                                    .transpose()?
+                            } else {
+                                None
+                            };
+                            Op::Pause(Box::new(PausePlan {
+                                super_pause,
+                                time,
+                                movetime,
+                                pausebg,
+                                endcmdbuftime,
+                                anim,
+                                pos,
+                                sound,
+                                darken,
+                                poweradd,
+                                unhittable,
+                                p2defmul,
+                            }))
                         }
                         "poweradd" => Op::PowerAdd(
                             optional("value")?.ok_or_else(|| err("Missing power value"))?,
@@ -1488,6 +1914,82 @@ impl RuntimeProgram {
         }
         actions
     }
+    pub fn effect_actions(&self, state_id: i32, common: bool) -> Vec<i32> {
+        let mut actions = Vec::new();
+        let mut seen = BTreeSet::new();
+        let Some(state) = self.states.get(&state_id) else {
+            return actions;
+        };
+        for &index in &state.controllers {
+            let reference = match &self.controllers[index].op {
+                Op::Explod(plan, false) => plan.action.map(|id| (plan.common, id)),
+                Op::Pause(plan) => plan.anim,
+                _ => None,
+            };
+            if let Some((source, param)) = reference
+                && source == common
+            {
+                for action in self.params.programs[param as usize].static_integer_choices() {
+                    if (common || self.actions.contains_key(&action)) && seen.insert(action) {
+                        actions.push(action);
+                        if actions.len() == 64 {
+                            return actions;
+                        }
+                    }
+                }
+            }
+        }
+        actions
+    }
+    pub fn startup_effect_actions(&self) -> Vec<i32> {
+        // Intro effects, then idle particles. They can spawn on the first tick.
+        let mut states = vec![190, 191, 192, 193, 194, 195, 5900, 0, -2, -3];
+        let mut cursor = 0;
+        let mut result = Vec::new();
+        let mut seen = BTreeSet::new();
+        while cursor < states.len() && cursor < 40 {
+            let state = states[cursor];
+            cursor += 1;
+            for action in self.effect_actions(state, false) {
+                if seen.insert(action) {
+                    result.push(action);
+                }
+            }
+            if let Some(state) = self.states.get(&state) {
+                for &i in &state.controllers {
+                    if let Op::Helper(plan) = &self.controllers[i].op
+                        && let Some(param) = plan.state
+                    {
+                        for n in self.params.programs[param as usize].static_integer_choices() {
+                            if states.len() < 40 && !states.contains(&n) {
+                                states.push(n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+    pub fn special_effect_actions(&self) -> Vec<i32> {
+        let mut seen = BTreeSet::new();
+        self.states
+            .keys()
+            .filter(|&&n| (1000..3000).contains(&n))
+            .flat_map(|&n| self.effect_actions(n, false))
+            .filter(|id| seen.insert(*id))
+            .take(128)
+            .collect()
+    }
+    pub fn common_effect_actions(&self) -> Vec<i32> {
+        let mut seen = BTreeSet::new();
+        self.states
+            .keys()
+            .flat_map(|&n| self.effect_actions(n, true))
+            .filter(|id| seen.insert(*id))
+            .take(128)
+            .collect()
+    }
     /// Literal spark choices can be warmed with the existing bounded sprite cache.
     pub fn spark_actions(&self, common: bool) -> Vec<i32> {
         let mut seen = BTreeSet::new();
@@ -1548,6 +2050,7 @@ impl RuntimeProgram {
             if let Some(state) = self.states.get(&id) {
                 for &controller in &state.controllers {
                     if let Op::Explod(plan, _) = &self.controllers[controller].op
+                        && !plan.common
                         && let Some(param) = plan.action
                     {
                         for action in self.params.programs[param as usize].static_integer_choices()
@@ -1601,6 +2104,7 @@ impl RuntimeProgram {
         }
         for controller in &self.controllers {
             if let Op::Explod(plan, _) = &controller.op
+                && !plan.common
                 && let Some(param) = plan.action
             {
                 for id in self.params.programs[param as usize].static_integer_choices() {
@@ -1643,7 +2147,9 @@ pub struct Actor {
     pub power_max: i32,
     pub palette: u16,
     pub sprpriority: i32,
+    palette_fx: TimedPalette,
     pub draw_angle: f64,
+    pub draw_offset: [f64; 2],
     pub draw_scale: [f64; 2],
     pub push: bool,
     pub screen_bound: bool,
@@ -1661,6 +2167,9 @@ pub struct Actor {
     pos_freeze: bool,
     width_edge: [f64; 2],
     width_player: [f64; 2],
+    pause_move: [u32; 2],
+    nohit_time: u32,
+    super_damage_scale: f64,
 }
 fn int(n: u64) -> Value {
     Value::Int(n.min(i32::MAX as u64) as i32)
@@ -1676,6 +2185,9 @@ fn constant(p: &RuntimeProgram, key: &str, default: i32) -> i32 {
         .unwrap_or(default)
 }
 impl Actor {
+    pub fn palette_effect(&self) -> crate::stage_scene::ColorFx {
+        self.palette_fx.sample()
+    }
     fn new(p: &RuntimeProgram, position: [f64; 2], facing: i8, anim: i32, owner: usize) -> Self {
         let life_max = constant(p, "data.life", 1000).max(1);
         Self {
@@ -1700,7 +2212,9 @@ impl Actor {
             power_max: constant(p, "data.power", 3000).max(0),
             palette: 1,
             sprpriority: 0,
+            palette_fx: TimedPalette::default(),
             draw_angle: 0.,
+            draw_offset: [0.; 2],
             draw_scale: [1.; 2],
             push: true,
             screen_bound: true,
@@ -1718,6 +2232,9 @@ impl Actor {
             pos_freeze: false,
             width_edge: [0.; 2],
             width_player: [0.; 2],
+            pause_move: [0; 2],
+            nohit_time: 0,
+            super_damage_scale: 1.,
         }
     }
     fn face(&mut self, facing: i8) {
@@ -1872,9 +2389,13 @@ struct LiveContext<'a> {
     commands: [Option<&'a CommandState>; 2],
     scales: [f64; 2],
     audio_view: (f64, f64),
+    camera_center: f64,
     edge_bounds: (f64, f64),
     sound_events: &'a mut Vec<SoundEvent>,
     explods: &'a mut Vec<Explod>,
+    common_effects: &'a BTreeMap<i32, Animation>,
+    pause: &'a mut PauseClock,
+    hit_sparks: &'a mut Vec<HitSpark>,
     tick: u64,
     initializing: bool,
     round_state: i32,
@@ -2096,7 +2617,7 @@ impl Context for LiveContext<'_> {
             "powermax" => Value::Int(a.power_max),
             "facing" => Value::Int(a.facing as i32),
             "id" => Value::Int(i as i32 + 1),
-            "pos x" => Value::Float(a.position[0]),
+            "pos x" => Value::Float(a.position[0] - self.camera_center / self.scales[root]),
             "pos y" => Value::Float(a.position[1]),
             "vel x" => Value::Float(a.velocity[0]),
             "vel y" => Value::Float(a.velocity[1]),
@@ -2522,7 +3043,7 @@ fn native_action(
 }
 fn apply_life_add(a: &mut Actor, mut delta: f64, kill: bool, absolute: bool, defence: i32) {
     if !absolute {
-        delta *= 100. / f64::from(defence.max(1));
+        delta *= 100. / f64::from(defence.max(1)) * a.super_damage_scale;
     }
     if delta < 0. && delta > -1. {
         delta = -1.;
@@ -2547,6 +3068,7 @@ fn execute(
 ) -> Result<bool> {
     let root = c.actors.root(i);
     let state_owner = c.actors[i].state_owner;
+    let state_scale = c.scales[state_owner];
     let combat_enabled = c.actors[i].combat.enabled;
     let initializing = c.initializing;
     let mut val = |id| p.params.eval(id, e, c, i as u32);
@@ -2649,6 +3171,7 @@ fn execute(
                     .map(|v| v.number())
                     .transpose()?,
             ];
+            let camera_center = c.camera_center / c.scales[root];
             let a = &mut c.actors[i];
             let facing = a.facing as f64;
             let dest = if *pos {
@@ -2658,8 +3181,12 @@ fn execute(
             };
             for (n, v) in values.into_iter().enumerate() {
                 if let Some(mut v) = v {
-                    if *pos && *add && n == 0 {
-                        v *= facing;
+                    if *pos && n == 0 {
+                        if *add {
+                            v *= facing;
+                        } else {
+                            v += camera_center;
+                        }
                     }
                     dest[n] = bounded(if *add { dest[n] + v } else { v });
                 }
@@ -2865,6 +3392,20 @@ fn execute(
                     .unwrap_or(0.)
                     .trunc()
             });
+            let mut dist = |pair: [Option<Param>; 2]| {
+                pair.map(|id| {
+                    id.and_then(|id| val(id).ok()?.number().ok())
+                        .filter(|v| v.is_finite() && *v != -1025.)
+                        .map(|v| bounded(v.trunc()))
+                })
+            };
+            let min_dist = dist(plan.min_dist);
+            let max_dist = dist(plan.max_dist);
+            let snap_time = plan
+                .snap_time
+                .and_then(|id| val(id).ok()?.integer().ok())
+                .unwrap_or(0)
+                .max(-1);
             let sounds = plan.sounds.each_ref().map(|sound| {
                 sound
                     .as_ref()
@@ -2886,7 +3427,7 @@ fn execute(
             if !(plan.attr.direct() || (plan.attr.throw() && p2_state >= 0)) {
                 c.actors[i].combat.attack = None;
                 return Err(err(
-                    "HitDef requires unsupported projectile or throw without a victim state",
+                    "HitDef requires an attack attribute or a throw with a victim state",
                 ));
             }
             if guard_dist >= 0. {
@@ -2897,6 +3438,9 @@ fn execute(
                 sounds,
                 sparks,
                 spark_xy,
+                min_dist: min_dist.map(|v| v.map(|v| bounded(v * c.scales[state_owner]))),
+                max_dist: max_dist.map(|v| v.map(|v| bounded(v * c.scales[state_owner]))),
+                snap_time,
                 attr: plan.attr,
                 p1_state: attacker_state,
                 p1_owner: state_owner,
@@ -3211,6 +3755,217 @@ fn execute(
             let defence = constant(&c.programs[root], "data.defence", 100);
             apply_life_add(&mut c.actors[i], delta, kill, absolute, defence);
         }
+        Op::PaletteFx(kind, plan) => {
+            if initializing {
+                return Ok(false);
+            }
+            let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
+                id.map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()
+                    .map(|v| v.unwrap_or(default))
+            };
+            let mut effect = TimedPalette::default();
+            effect.remaining = (num(plan.time, 0.)? as i32).max(-1);
+            effect.color.color = (num(plan.color, 256.)? as i32).clamp(0, 256);
+            effect.color.invert = num(plan.invert, 0.)? != 0.;
+            for n in 0..3 {
+                effect.color.add[n] = (num(plan.add[n], 0.)? as i32).clamp(-65536, 65536);
+                effect.color.mul[n] = (num(plan.mul[n], 256.)? as i32).clamp(-65536, 65536);
+                effect.wave[n] = (num(plan.sinadd[n], 0.)? as i32).clamp(-65536, 65536);
+            }
+            effect.period = (num(plan.sinadd[3], 0.)? as i32).max(0) as u32;
+            match kind {
+                1 => c.pause.background_fx = effect,
+                2 => c.pause.all_fx = effect,
+                _ => c.actors[i].palette_fx = effect,
+            }
+        }
+        Op::EnvShake(ids) => {
+            if initializing {
+                return Ok(false);
+            }
+            let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
+                id.map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()
+                    .map(|v| v.unwrap_or(default))
+            };
+            let freq = num(ids[1], 60.)?.abs().clamp(0.001, 36000.);
+            let ampl = num(ids[2], -4.)? * state_scale;
+            let phase = num(ids[3], if freq >= 90. { 90. } else { 0. })?;
+            c.pause.shake = Shake {
+                remaining: (num(ids[0], 0.)? as i32).max(0) as u32,
+                elapsed: 0,
+                freq,
+                ampl: ampl.clamp(-1024., 1024.),
+                phase,
+            };
+        }
+        Op::EnvColor(ids, time, under) => {
+            if initializing {
+                return Ok(false);
+            }
+            let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
+                id.map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()
+                    .map(|v| v.unwrap_or(default))
+            };
+            let mut effect = EnvironmentColor::default();
+            for n in 0..3 {
+                effect.color[n] = (num(ids[n], 255.)? as i32).clamp(0, 255) as u8;
+            }
+            effect.remaining = (num(*time, 1.)? as i32).max(-1);
+            effect.under = num(*under, 0.)? != 0.;
+            c.pause.env = effect;
+        }
+        Op::Zoom(ids, scale, lag) => {
+            if initializing {
+                return Ok(false);
+            }
+            let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
+                id.map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()
+                    .map(|v| v.unwrap_or(default))
+            };
+            let zoom = ScriptZoom {
+                offset: [num(ids[0], 1.)?, num(ids[1], 1.)?]
+                    .map(|v| (v * state_scale).clamp(-100000., 100000.) as f32),
+                scale: num(*scale, 1.)?.clamp(1., 4.) as f32,
+                lag: num(*lag, 0.)?.clamp(0., 1.) as f32,
+            };
+            c.pause.zoom = Some(zoom);
+        }
+        Op::Pause(plan) => {
+            if initializing {
+                return Ok(false);
+            }
+            let mut num = |id: Option<Param>, default: f64| -> Result<f64> {
+                Ok(id
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?
+                    .unwrap_or(default))
+            };
+            let duration =
+                (num(plan.time, if plan.super_pause { 30. } else { 0. })? as i32).max(0) as u32;
+            let valid = |v: f64| {
+                let v = v as i32;
+                if v >= 0 && v as u32 <= duration {
+                    v as u32
+                } else {
+                    0
+                }
+            };
+            let movetime = valid(num(plan.movetime, 0.)?);
+            let background = num(plan.pausebg, 1.)? != 0.;
+            let end_buffer = valid(num(plan.endcmdbuftime, 0.)?);
+            let k = usize::from(plan.super_pause);
+            let darken = plan.super_pause && num(plan.darken, 1.)? != 0.;
+            let power = if plan.super_pause {
+                num(plan.poweradd, 0.)? as i32
+            } else {
+                0
+            };
+            let unhittable = plan.super_pause && num(plan.unhittable, 1.)? != 0.;
+            let defmul = if plan.super_pause {
+                num(plan.p2defmul, 0.)?
+            } else {
+                1.
+            };
+            let defmul = if defmul > 0. {
+                defmul
+            } else {
+                p.super_target_defence_mul
+            };
+            let xy = [num(plan.pos[0], 0.)?, num(plan.pos[1], 0.)?];
+            let reference = plan.anim.and_then(|(common, id)| {
+                let action = val(id).ok()?.integer().ok()?;
+                (action >= 0).then_some(SparkRef { common, action })
+            });
+            let sound = plan
+                .sound
+                .as_ref()
+                .and_then(|p| p.evaluate(&mut val).ok().flatten());
+            c.pause.slots[k] = PauseSlot {
+                remaining: duration,
+                background,
+                end_buffer,
+                darken_owner: darken.then_some(root),
+            };
+            c.actors[i].pause_move[k] = movetime;
+            if plan.super_pause {
+                // Legacy applies the defence change only to existing targets
+                // outside guard distance, not every opposing character.
+                if defmul != 1.
+                    && let Some(link) = c.actors[i].target
+                    && link.entity < 2
+                    && !guard_distance(c.actors.roots, c.programs, c.scales, link.entity)
+                {
+                    let target = &mut c.actors[link.entity];
+                    target.super_damage_scale =
+                        (target.super_damage_scale / defmul).clamp(0.001, 1000.);
+                }
+                if unhittable {
+                    c.actors[i].nohit_time = c.actors[i].nohit_time.max(duration.saturating_add(1));
+                }
+                let a = &mut c.actors[root];
+                a.power = a.power.saturating_add(power).clamp(0, a.power_max);
+                let a = &c.actors[i];
+                if let Some(reference) = reference {
+                    let animation = if reference.common {
+                        c.common_effects.get(&reference.action)
+                    } else {
+                        c.programs[root].action(reference.action)
+                    };
+                    if let Some(animation) = animation {
+                        let duration = animation
+                            .finite_duration()
+                            .unwrap_or(HIT_SPARK_MAX_TICKS)
+                            .min(HIT_SPARK_MAX_TICKS);
+                        if duration > 0 {
+                            if c.hit_sparks.len() == HIT_SPARK_LIMIT {
+                                c.hit_sparks.remove(0);
+                            }
+                            c.hit_sparks.push(HitSpark {
+                                owner: root,
+                                reference,
+                                position: [
+                                    (a.position[0] + xy[0] * f64::from(a.facing)) * c.scales[root],
+                                    (a.position[1] + xy[1]) * c.scales[root],
+                                ],
+                                facing: a.facing,
+                                palette: a.palette,
+                                elapsed: 0,
+                                duration,
+                            });
+                        }
+                    }
+                }
+                if let Some(reference) = sound {
+                    let mut cue = PlaySound::cue(root, reference);
+                    cue.emitter = i;
+                    cue.volume = (100.
+                        * if reference.common {
+                            1.
+                        } else {
+                            character_volume(&c.programs[root])
+                        })
+                    .clamp(0., 100.) as u8;
+                    cue.pan = (100. * (a.position[0] * c.scales[root] - c.audio_view.0)
+                        / c.audio_view.1)
+                        .clamp(-100., 100.) as i8;
+                    queue_sound(c.sound_events, SoundEvent::Play(cue));
+                }
+            }
+        }
         Op::PowerAdd(id) => {
             if combat_enabled {
                 let v = val(*id)?.integer()?;
@@ -3274,6 +4029,8 @@ fn execute(
             ]
             .map(|v| v.clamp(-32., 32.));
             let keyctrl = num(plan.keyctrl, 0.)? != 0.;
+            let pause_move = [num(plan.pause_move[0], 0.)?, num(plan.pause_move[1], 0.)?]
+                .map(|v| (v as i32).max(0) as u32);
             if c.actors.helpers.len() >= HELPER_LIMIT
                 || c.actors.helper_count(root, 0) as usize >= HELPER_OWNER_LIMIT
             {
@@ -3291,6 +4048,7 @@ fn execute(
                     c.actors[1 - root].facing,
                 ),
                 ExplodAnchor::World => ([0.; 2], 1),
+                _ => return Err(err("Helper edge postype unavailable")),
             };
             let entity = *c.actors.next;
             if entity >= i32::MAX as usize - 1 {
@@ -3308,6 +4066,7 @@ fn execute(
                 root,
             );
             actor.palette = c.actors[i].palette;
+            actor.pause_move = pause_move;
             actor.state = state;
             actor.pending_entry = true;
             actor.ctrl = false;
@@ -3391,6 +4150,25 @@ fn execute(
                     pos,
                 });
                 c.actors.bind(i);
+            }
+        }
+        Op::Offset(ids) => {
+            let values = [
+                ids[0]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+                ids[1]
+                    .map(&mut val)
+                    .transpose()?
+                    .map(|v| v.number())
+                    .transpose()?,
+            ];
+            for (axis, value) in values.into_iter().enumerate() {
+                if let Some(v) = value {
+                    c.actors[i].draw_offset[axis] = (v * state_scale).clamp(-100000., 100000.);
+                }
             }
         }
         Op::AngleDraw(angle, scale) => {
@@ -3663,10 +4441,12 @@ pub struct LiveMatch {
     screen_limits: Option<((f64, f64), f64)>,
     gameplay_edges: Option<(f64, f64)>,
     audio_view: (f64, f64),
+    camera_center: f64,
     sound_events: Vec<SoundEvent>,
     explods: Vec<Explod>,
     hit_sparks: Vec<HitSpark>,
     common_sparks: Arc<BTreeMap<i32, Animation>>,
+    pause: PauseClock,
     helpers: BTreeMap<usize, Helper>,
     next_helper: usize,
     pub helper_stats: Stats,
@@ -3771,10 +4551,12 @@ impl LiveMatch {
             screen_limits: None,
             gameplay_edges: None,
             audio_view: (0., 160.),
+            camera_center: 0.,
             sound_events: Vec::new(),
             explods: Vec::new(),
             hit_sparks: Vec::new(),
             common_sparks: Arc::new(BTreeMap::new()),
+            pause: PauseClock::default(),
             helpers: BTreeMap::new(),
             next_helper: 2,
             helper_stats: Stats::default(),
@@ -3798,9 +4580,13 @@ impl LiveMatch {
                 commands: [None, None],
                 scales,
                 audio_view: m.audio_view,
+                camera_center: m.camera_center,
                 edge_bounds: m.bounds,
                 sound_events: &mut m.sound_events,
                 explods: &mut m.explods,
+                common_effects: &m.common_sparks,
+                pause: &mut m.pause,
+                hit_sparks: &mut m.hit_sparks,
                 tick: 0,
                 initializing: false,
                 round_state: m.round.phase.state(),
@@ -3922,9 +4708,13 @@ impl LiveMatch {
                     commands: [None, None],
                     scales: self.scales,
                     audio_view: self.audio_view,
+                    camera_center: self.camera_center,
                     edge_bounds,
                     sound_events: &mut self.sound_events,
                     explods: &mut self.explods,
+                    common_effects: &self.common_sparks,
+                    pause: &mut self.pause,
+                    hit_sparks: &mut self.hit_sparks,
                     tick: self.tick,
                     initializing: false,
                     round_state: self.round.phase.state(),
@@ -3985,6 +4775,12 @@ impl LiveMatch {
             self.clamp_axes();
         }
     }
+    /// Base camera center, not a scripted zoom or shake. Pos X and PosSet X are relative to it.
+    pub fn set_camera_center(&mut self, center: f64) {
+        if center.is_finite() {
+            self.camera_center = center;
+        }
+    }
     /// Current automatic camera edges (stage coordinates), including screen margins.
     pub fn set_gameplay_edges(&mut self, edges: (f64, f64)) {
         if edges.0.is_finite() && edges.1.is_finite() && edges.0 <= edges.1 {
@@ -4004,10 +4800,15 @@ impl LiveMatch {
     fn axis_bounds(&self, i: usize) -> (f64, f64) {
         let a = &self.actors[i];
         if a.screen_bound {
-            let screen = self
-                .screen_limits
-                .map(|(screen, _)| screen)
-                .unwrap_or(self.bounds);
+            let screen = if !a.move_camera[0] {
+                self.gameplay_edges
+                    .or(self.screen_limits.map(|(screen, _)| screen))
+                    .unwrap_or(self.bounds)
+            } else {
+                self.screen_limits
+                    .map(|(screen, _)| screen)
+                    .unwrap_or(self.bounds)
+            };
             let left = a.width_edge[usize::from(a.facing > 0)] * self.scales[i];
             let right = a.width_edge[usize::from(a.facing < 0)] * self.scales[i];
             let lo = self.bounds.0.max(screen.0 + left);
@@ -4052,6 +4853,14 @@ impl LiveMatch {
         }
         let (left, right) = (self.x_world(l), self.x_world(r));
         if right - left < required {
+            // Width determines separation, not contact. A cinematic can move
+            // through the opponent while either AIR frame has no Clsn2.
+            if !self
+                .collision_boxes(l, false)
+                .any(|a| self.collision_boxes(r, false).any(|b| a.overlaps(b)))
+            {
+                return;
+            }
             // Symmetric separation, redistributing displacement against walls.
             let low = ll.max(rl - required);
             let high = lh.min(rh - required);
@@ -4113,6 +4922,7 @@ impl LiveMatch {
         if a.move_type != 'a'
             || a.life <= 0
             || b.life <= 0
+            || b.nohit_time > 0
             || paused
             || a.combat.pause > 0
             || h.consumed
@@ -4262,6 +5072,27 @@ impl LiveMatch {
                 continue;
             };
             let j = 1 - i;
+            // Snapshot contact axes before state changes, facing changes or push.
+            let origin = self.actors[i].position.map(|v| v * self.scales[i]);
+            let mut position = self.actors[j].position.map(|v| v * self.scales[j]);
+            let mut relative = [
+                (position[0] - origin[0]) * f64::from(facing[i]),
+                position[1] - origin[1],
+            ];
+            if !guarding {
+                for axis in 0..2 {
+                    if let Some(min) = h.min_dist[axis] {
+                        relative[axis] = relative[axis].max(min);
+                    }
+                    if let Some(max) = h.max_dist[axis] {
+                        relative[axis] = relative[axis].min(max);
+                    }
+                }
+                position = [
+                    origin[0] + relative[0] * f64::from(facing[i]),
+                    origin[1] + relative[1],
+                ];
+            }
             self.actors[i].sprpriority = h.draw_priority[0];
             self.actors[j].sprpriority = h.draw_priority[1];
             if !guarding {
@@ -4279,9 +5110,13 @@ impl LiveMatch {
                 commands,
                 scales: self.scales,
                 audio_view: self.audio_view,
+                camera_center: self.camera_center,
                 edge_bounds,
                 sound_events: &mut self.sound_events,
                 explods: &mut self.explods,
+                common_effects: &self.common_sparks,
+                pause: &mut self.pause,
+                hit_sparks: &mut self.hit_sparks,
                 tick: self.tick,
                 initializing: false,
                 round_state: self.round.phase.state(),
@@ -4310,15 +5145,26 @@ impl LiveMatch {
             ctx.actors[i].target = Some(TargetLink {
                 entity: j,
                 hit_id: h.id,
-                bind_time: 0,
-                offset: [0.; 2],
+                bind_time: if guarding { 0 } else { h.snap_time },
+                offset: if !guarding && h.snap_time != 0 {
+                    relative.map(|v| v / self.scales[i])
+                } else {
+                    [0.; 2]
+                },
             });
             ctx.actors[j].target = None;
             let def = &mut ctx.actors[j];
+            if !guarding
+                && (h.min_dist.iter().any(Option::is_some)
+                    || h.max_dist.iter().any(Option::is_some))
+            {
+                def.position = position.map(|v| bounded(v / self.scales[j]));
+            }
             let attack = f64::from(constant(&self.programs[i], "data.attack", 100).max(0));
             let defence = f64::from(constant(&self.programs[j], "data.defence", 100).max(1));
-            let scaled =
-                f64::from(if guarding { h.guard.damage } else { h.damage }) * attack / defence;
+            let scaled = f64::from(if guarding { h.guard.damage } else { h.damage }) * attack
+                / defence
+                * def.super_damage_scale;
             let damage = if scaled > 0. {
                 scaled.round().clamp(1., 100000.) as i32
             } else {
@@ -4341,6 +5187,9 @@ impl LiveMatch {
             def.velocity = [0.; 2];
             def.combat.attack = None;
             def.combat.pause = 0;
+            if !guarding && let Some(kind) = ctx.pause.active {
+                def.pause_move[kind] = def.pause_move[kind].max(h.pause[1]);
+            }
             let previous_hit = def.combat.incoming;
             let fall = !guarding
                 && ((if air { h.air_fall } else { h.fall })
@@ -4431,7 +5280,7 @@ impl LiveMatch {
         while let Some((&i, _)) = self.helpers.range(next..).next() {
             next = i + 1;
             let h = self.helpers.get_mut(&i).unwrap();
-            if h.dead {
+            if h.dead || self.pause.frozen(&h.actor) {
                 continue;
             }
             let root = h.root;
@@ -4448,9 +5297,13 @@ impl LiveMatch {
                 commands,
                 scales: self.scales,
                 audio_view: self.audio_view,
+                camera_center: self.camera_center,
                 edge_bounds,
                 sound_events: &mut self.sound_events,
                 explods: &mut self.explods,
+                common_effects: &self.common_sparks,
+                pause: &mut self.pause,
+                hit_sparks: &mut self.hit_sparks,
                 tick: self.tick,
                 initializing: false,
                 round_state: self.round.phase.state(),
@@ -4458,10 +5311,14 @@ impl LiveMatch {
             let p = Arc::clone(&self.programs[root]);
             let a = &mut ctx.actors[i];
             a.movement_flags = 0;
+            a.palette_fx.step();
+            a.move_camera = [false; 2];
+            a.screen_bound = false;
             a.pos_freeze = false;
             a.width_edge = [0.; 2];
             a.width_player = [0.; 2];
             a.draw_angle = 0.;
+            a.draw_offset = [0.; 2];
             a.draw_scale = [1.; 2];
             ctx.actors.bind(i);
             evaluator.begin_tick(HELPER_WORK);
@@ -4500,6 +5357,9 @@ impl LiveMatch {
                 }
                 a.display_elapsed = a.anim_elapsed;
                 a.anim_elapsed = a.anim_elapsed.saturating_add(1);
+                if let Some(k) = ctx.pause.active {
+                    a.pause_move[k] = a.pause_move[k].saturating_sub(1);
+                }
                 ctx.actors.bind(i);
                 if let Some(b) = ctx.actors.helpers.get_mut(&i).unwrap().binding.as_mut() {
                     if b.time > 0 {
@@ -4569,6 +5429,19 @@ impl LiveMatch {
             duration,
         });
     }
+    pub fn explod_palette_effect(&self, effect: &Explod) -> crate::stage_scene::ColorFx {
+        if effect.common || effect.ownpal {
+            return Default::default();
+        }
+        if effect.entity < 2 {
+            self.actors[effect.entity].palette_effect()
+        } else {
+            self.helpers
+                .get(&effect.entity)
+                .map(|h| h.actor.palette_effect())
+                .unwrap_or_default()
+        }
+    }
     pub fn explods(&self) -> &[Explod] {
         &self.explods
     }
@@ -4607,11 +5480,67 @@ impl LiveMatch {
         }
         true
     }
+    /// Input history is always sampled; the final pause window retains commands.
+    pub fn end_command_buffer(&self, i: usize) -> bool {
+        self.pause.next().is_some_and(|k| {
+            self.actors[i].pause_move[k] == 0
+                && self.pause.slots[k].remaining.saturating_sub(1) < self.pause.slots[k].end_buffer
+        })
+    }
+    pub fn hidden_stage_layers(&self) -> [bool; 2] {
+        let flags = self
+            .actors
+            .iter()
+            .chain(self.helpers().map(|h| &h.actor))
+            .fold(0u16, |f, a| f | a.movement_flags);
+        [flags & NO_BG != 0, flags & NO_FG != 0]
+    }
+    pub fn background_palette(&self) -> crate::stage_scene::ColorFx {
+        self.pause.background_fx.sample()
+    }
+    pub fn all_palette(&self) -> crate::stage_scene::ColorFx {
+        self.pause.all_fx.sample()
+    }
+    pub fn screen_shake(&self) -> f32 {
+        self.pause.shake.offset()
+    }
+    pub fn environment_color(&self) -> Option<([u8; 3], bool)> {
+        (self.pause.env.remaining != 0).then_some((self.pause.env.color, self.pause.env.under))
+    }
+    pub fn script_zoom(&self) -> Option<ScriptZoom> {
+        self.pause.zoom
+    }
+    pub fn background_paused(&self) -> bool {
+        self.pause.active.is_some() && self.pause.current.background
+    }
+    pub fn darken_owner(&self) -> Option<usize> {
+        if self.pause.active == Some(1) && self.pause.current.remaining > 0 {
+            self.pause.current.darken_owner
+        } else {
+            None
+        }
+    }
+    /// Selected kind and post-decrement remaining ticks, for diagnostics.
+    pub fn active_pause(&self) -> Option<(bool, u32)> {
+        self.pause
+            .active
+            .map(|k| (k == 1, self.pause.current.remaining))
+    }
     pub fn advance(&mut self, commands: [Option<&CommandState>; 2]) {
-        self.begin_round_tick();
+        self.pause.begin();
+        if self.pause.active.is_none() {
+            self.begin_round_tick();
+        }
+        let frozen: [bool; 2] = self.actors.each_ref().map(|a| self.pause.frozen(a));
         let edge_bounds = self.trigger_edges();
         let paused = std::array::from_fn(|i| self.actors[i].combat.pause > 0);
-        advance_explods(&mut self.explods, &self.programs, paused);
+        advance_explods(
+            &mut self.explods,
+            &self.programs,
+            paused,
+            &self.common_sparks,
+            self.pause.active,
+        );
         self.hit_sparks.retain_mut(|spark| {
             spark.elapsed = spark.elapsed.saturating_add(1);
             spark.elapsed < spark.duration
@@ -4627,7 +5556,12 @@ impl LiveMatch {
             [1, 0]
         };
         for (i, a) in self.actors.iter_mut().enumerate() {
-            if paused[i] {
+            // PalFX ticks independently of local hitpause, but a global pause
+            // stops the owner unless that actor has remaining move allowance.
+            if !frozen[i] {
+                a.palette_fx.step();
+            }
+            if paused[i] || frozen[i] {
                 continue;
             }
             a.push = true;
@@ -4638,6 +5572,7 @@ impl LiveMatch {
             a.width_edge = [0.; 2];
             a.width_player = [0.; 2];
             a.draw_angle = 0.;
+            a.draw_offset = [0.; 2];
             a.draw_scale = [1.; 2];
         }
         // Attackers execute before defenders. In particular a P2 throw
@@ -4651,6 +5586,9 @@ impl LiveMatch {
         };
         let mut bound = false;
         for i in root_order {
+            if frozen[i] {
+                continue;
+            }
             let p = Arc::clone(&self.programs[i]);
             let mut ctx = LiveContext {
                 actors: Entities {
@@ -4662,9 +5600,13 @@ impl LiveMatch {
                 commands,
                 scales: self.scales,
                 audio_view: self.audio_view,
+                camera_center: self.camera_center,
                 edge_bounds,
                 sound_events: &mut self.sound_events,
                 explods: &mut self.explods,
+                common_effects: &self.common_sparks,
+                pause: &mut self.pause,
+                hit_sparks: &mut self.hit_sparks,
                 tick: self.tick,
                 initializing: false,
                 round_state: self.round.phase.state(),
@@ -4753,6 +5695,12 @@ impl LiveMatch {
                 }
                 let a = &mut ctx.actors[i];
                 let delay = constant(&p, "data.liedown.time", 60).max(0) as u32;
+                if a.move_type != 'h'
+                    || guard_state(a.state)
+                    || matches!(a.state, 5120 | 5200 | 5210) && a.time == 0
+                {
+                    a.super_damage_scale = 1.;
+                }
                 if a.move_type != 'h' {
                     a.combat.incoming.fall = false;
                     a.combat.incoming.id = 0;
@@ -4856,11 +5804,17 @@ impl LiveMatch {
                 // visible for the first defender update, not every later tick.
                 a.combat.incoming.damage = 0;
             }
+            if let Some(k) = ctx.pause.active {
+                a.pause_move[k] = a.pause_move[k].saturating_sub(1);
+            } else if a.move_type == 'h' {
+                a.pause_move = [0; 2];
+            }
             e.end_tick();
             bound |= self.apply_target_bind(i);
         }
         self.clamp_axes();
         if !bound
+            && !frozen.iter().any(|p| *p)
             && self.actors.iter().all(|a| a.screen_bound)
             && let Some((_, gap)) = self.screen_limits
         {
@@ -4880,10 +5834,13 @@ impl LiveMatch {
         } else {
             [1, 0]
         };
-        if !bound && !paused.iter().any(|p| *p) {
+        if !bound && !paused.iter().any(|p| *p) && !frozen.iter().any(|p| *p) {
             self.push_grounded(order);
         }
         for i in 0..2 {
+            if frozen[i] {
+                continue;
+            }
             let dx = self.x_world(1 - i) - self.x_world(i);
             let a = &mut self.actors[i];
             if !a.turned
@@ -4897,13 +5854,16 @@ impl LiveMatch {
                 a.face(if dx > 0. { 1 } else { -1 });
             }
         }
+        for a in &mut self.actors {
+            a.nohit_time = a.nohit_time.saturating_sub(1);
+        }
+        // Collision remains live for already-armed HitDefs while a scripted
+        // pause freezes state execution. The invulnerability timer protects
+        // a SuperPause issuer; neither pause kind invents blanket immunity.
         self.resolve_hits(commands, paused);
         self.advance_helpers(commands);
         for effect in &mut self.explods {
-            if effect.bindtime != 0
-                && effect.target().is_some()
-                && (effect.entity >= 2 || !paused[effect.owner] || effect.ignore_pause)
-            {
+            if effect.bindtime != 0 && effect.target().is_some() && effect.advanced {
                 let target = effect.target().unwrap();
                 let origin = if target < 2 {
                     self.actors[target]
@@ -4921,7 +5881,7 @@ impl LiveMatch {
             }
         }
         for (i, a) in self.actors.iter_mut().enumerate() {
-            if paused[i] {
+            if paused[i] || frozen[i] {
                 continue;
             }
             for f in a.combat.filters.iter_mut().flatten() {
@@ -4931,7 +5891,9 @@ impl LiveMatch {
             }
         }
         self.tick = self.tick.saturating_add(1);
-        self.round.end();
+        if self.pause.active.is_none() {
+            self.round.end();
+        }
     }
 }
 

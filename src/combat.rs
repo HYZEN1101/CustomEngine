@@ -78,7 +78,7 @@ impl Attr {
         }
     }
     pub fn direct(self) -> bool {
-        self.attacks != 0 && self.attacks & !7 == 0
+        self.attacks != 0 && !self.throw()
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -172,6 +172,9 @@ pub struct Hit {
     pub sounds: [Option<crate::audio::SoundRef>; 2],
     pub sparks: [Option<SparkRef>; 2],
     pub spark_xy: [f64; 2],
+    pub min_dist: [Option<f64>; 2],
+    pub max_dist: [Option<f64>; 2],
+    pub snap_time: i32,
     pub attr: Attr,
     pub p1_state: i32,
     pub p1_owner: usize,

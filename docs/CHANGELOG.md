@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.4.38 — Rotated effects and layered bursts
+
+- Keep Explod vertical texture mirroring separate from the authored turn.
+- Prioritize visible sprites over speculation. Allow eight small outstanding results with a byte watermark and a 24 MiB per-archive supplemental cache.
+- Bridge short decode gaps within the same continuous effect only; never extend the simulation or fill intentional blanks.
+
+## 0.4.37 — Cinematic alignment and intro text
+
+- Require overlapping AIR Clsn2 boxes before grounded width separation. Crossing during contact-free cinematic frames no longer displaces the target and its bound effects. Reference: Unleashed playerstate.c Players_Push; Ikemen-GO char.go pushable uses a looser presence check.
+- Preserve native resolution for BGPalFX and individual PalFX, applying brightness and color before texture blend encoding. Tinted cache variants use the existing shared budget. AllPalFX, EnvColor and renderer fallback retain the CPU path.
+
+## 0.4.36 — Cinematic helper compatibility
+
+- Preserve Helper and Explod controllers using oversized unsigned decimal pause durations by capping the duration at i32::MAX. Standard expressions retain their original limits.
+- Parse redirected expressions in two-component controller parameters, including enemy-relative zoom targets.
+- Verify camera helper peaks and release in the optional AkumaHY NEOMAX regression.
+
+## 0.4.35 — Screen-relative super effects
+
+- Resolve Explod back, front, left and right at spawn. Keep screen effects independent of tracking, zoom and shake on both render paths. Explicit stage-edge and player-bound screen effects remain unsupported.
+- Honor NoBG and NoFG from fighters and active helpers. Skip stage artwork during fully black background palette effects without suppressing fighters or effects.
+- Reserve space for the F1 debug panel instead of obscuring the top of the stage.
+- Behavior references: mugen-unleashed cc94cfe (explod.c, gameloop.c) and Ikemen-GO 810e163 (char.go, system.go).
+
+## 0.4.34 — Super camera, palette and NEOMAX compatibility
+
+- Accept root HitDefs with projectile-class attributes, including omitted-state ,AP, without enabling standalone projectiles. Preserve authored custom attacker/victim state transitions.
+- Decouple camera tracking from pausebg; include explicitly tracking Helpers, respect nontracking ScreenBound, and resolve Pos X / PosSet X relative to the base camera center. Add bounded presentation-only Zoom, Offset and EnvShake.
+- Execute BGPalFX, PalFX, AllPalFX and EnvColor; preserve alpha and use independent global and actor clocks. Non-ownpal Explods inherit their creator effect. Rich transforms use a temporary CPU compositor, not a permanent native renderer downgrade.
+- Add original regression fixtures and a local Akuma NEOMAX trace. Exact visual parity, implicit darkening palette groups and full projectile/helper combat remain unverified.
+
+## 0.4.33 — Scripted pause timing
+
+- Separate normal Pause, SuperPause and per-actor hitpause. SuperPause takes precedence, normal Pause resumes afterward; last controller wins per kind.
+- Keep root and helper movement allowances, Explod lifetime-based allowances, legacy supermove and end-of-pause command buffering. Stage and automatic camera obey pausebg.
+- Implement common/local flash and sound, poweradd, unhittable and legacy existing-target defence multiplier (including the config default). Basic CPU/native darkening is a group-by-root approximation, not full palette ownership.
+- F3 refills both meters in the battle workbench. Add pause, command and render fixtures plus a real Akuma level-one freeze trace. See the compatibility notes for unverified behavior.
+
+## 0.4.32 — Intro effects and DP follow-ups
+
+- Reserve bounded intro and special effect frames inside the existing 16 MiB/512-attempt artwork warmup; stream literal upcoming Explods and allow two outstanding decoded frames per archive. Streaming retention stays at 8 MiB; the second in-flight payload can transiently cost up to 8 MiB per unique archive.
+- Interpret F-prefixed Explods using the separate shared fightfx timeline and artwork, and preserve mirrored signed rotation. Implement PI and E constants for authored particle angle calculations.
+- Apply HitDef snap, mindist and maxdist on accepted direct contact in stage coordinates, with an optional 2D target bind. Legacy pre-1.0 Z parameters, partial-axis timed binding and exact corner/pause sequencing remain incomplete.
+- Regression checks for common effects, streaming throughput, math constants, real Infernox intro and Akuma chop/DP from both sides. Full palette effects, AfterImage and global pauses remain deferred.
+
 ## 0.4.31 — Hit and guard sparks
 
 - Executes HitDef sparkno, guard.sparkno and sparkxy independently of damage and hit sound. Supports character AIR actions (S prefix), shared fightfx AIR, default Data spark IDs and explicit -1 suppression.

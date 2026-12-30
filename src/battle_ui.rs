@@ -208,7 +208,11 @@ fn load_fightfx(
         320.,
     )
     .clamp(64., 4096.);
-    let preferred = runtime.iter().flatten().flat_map(|p| p.spark_actions(true));
+    let preferred = runtime.iter().flatten().flat_map(|p| {
+        p.spark_actions(true)
+            .into_iter()
+            .chain(p.common_effect_actions())
+    });
     Ok(FightFx::load(
         actions,
         preferred,
@@ -679,6 +683,14 @@ impl<'a> Workbench<'a> {
             }
             Keycode::F1 => self.debug = !self.debug,
             Keycode::F2 => self.collision_debug = !self.collision_debug,
+            // Workbench-only test convenience, no script or content edits.
+            Keycode::F3 => {
+                if let Some(live) = &mut self.live {
+                    for actor in &mut live.actors {
+                        actor.power = actor.power_max;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -919,7 +931,9 @@ impl<'a> Workbench<'a> {
                                     .live
                                     .as_ref()
                                     .is_some_and(|m| m.actors[i].combat.pause > 0);
-                                c.advance_with_hitpause(frame, s.facing[i], hitpause);
+                                let end_buffer =
+                                    self.live.as_ref().is_some_and(|m| m.end_command_buffer(i));
+                                c.advance_with_pause(frame, s.facing[i], hitpause, end_buffer);
                                 if self.debug && c.new_names().next().is_some() {
                                     let names =
                                         c.new_names().take(8).collect::<Vec<_>>().join(", ");
@@ -951,6 +965,7 @@ impl<'a> Workbench<'a> {
                             f64::from(a.stage.localcoord().0 * 0.5 / s.camera.zoom.max(0.001)),
                         );
                         if !s.manual_camera {
+                            live.set_camera_center(f64::from(s.camera.x));
                             let half = a.stage.localcoord().0 * 0.5;
                             let zoom = s.camera.zoom.max(0.001);
                             let (left, right) = a.layout.screen_margins;
@@ -1019,12 +1034,35 @@ impl<'a> Workbench<'a> {
                             log.info(format!("STATE warning: {d}"));
                         }
                         self.live_diagnostics = live.diagnostics.len();
-                        s.advance_view(
+                        s.set_extra_tracking(
+                            live.helpers()
+                                .map(|h| (live.helper_world_position(h), h.actor.move_camera)),
+                        );
+                        s.advance_view_clock(
                             &a.stage,
                             a.layout,
                             VisualInput::default(),
                             live.actors.each_ref().map(|actor| actor.move_camera),
+                            live.background_paused(),
                         );
+                        s.update_cinematic(a.layout, live.script_zoom());
+                        s.stage.hidden_layers = live.hidden_stage_layers();
+                        s.stage.color_fx = live.background_palette();
+                        s.stage.all_fx = live.all_palette();
+                        // A zero RGB multiplier makes every stage texel black.
+                        // With a black clear and no global tint, drawing those
+                        // layers cannot change the result. Leave actor FX intact.
+                        if s.stage.color_fx.mul == [0; 3] && s.stage.all_fx == Default::default() {
+                            s.stage.hidden_layers = [true; 2];
+                            s.stage.color_fx = Default::default();
+                        }
+                        s.stage.shake_y = live.screen_shake();
+                        s.stage.env_color = live.environment_color();
+                        s.stage.brightness = if live.darken_owner().is_some() {
+                            128
+                        } else {
+                            255
+                        };
                         if live.tick % 120 == 0 {
                             log.info(format!(
                                 "STATE tick {} P1 {:?} P2 {:?}",
@@ -1100,12 +1138,12 @@ impl<'a> Workbench<'a> {
                                 actor.anim
                             ));
                         }
-                        if wanted[slot].len() < 32 && !wanted[slot].contains(&id) {
+                        if wanted[slot].len() < 96 && !wanted[slot].contains(&id) {
                             wanted[slot].push(id);
                         }
                     }
                 }
-                for effect in live.explods() {
+                for effect in live.explods().iter().filter(|e| !e.common) {
                     let i = effect.owner;
                     let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i])
                     else {
@@ -1125,7 +1163,7 @@ impl<'a> Workbench<'a> {
                     let slot = Self::stream_slot(a, i);
                     if let Some(stream) = &self.streams[slot]
                         && !stream.missing(id)
-                        && wanted[slot].len() < 32
+                        && wanted[slot].len() < 96
                         && !wanted[slot].contains(&id)
                     {
                         wanted[slot].push(id);
@@ -1151,10 +1189,49 @@ impl<'a> Workbench<'a> {
                     let slot = Self::stream_slot(a, i);
                     if let Some(stream) = &self.streams[slot]
                         && !stream.missing(id)
-                        && wanted[slot].len() < 32
+                        && wanted[slot].len() < 96
                         && !wanted[slot].contains(&id)
                     {
                         wanted[slot].push(id);
+                    }
+                }
+            }
+            // Request the first few frames of literal Explods in the current
+            // state before their Animelem trigger fires. Current visible
+            // images remain ahead of speculation in the stream queue.
+            for (i, actor) in live
+                .actors
+                .iter()
+                .enumerate()
+                .chain(live.helpers().map(|h| (h.root, &h.actor)))
+            {
+                let (Some(program), Some(visuals)) =
+                    (&a.runtime[actor.state_owner], &a.action_visuals[i])
+                else {
+                    continue;
+                };
+                let slot = Self::stream_slot(a, i);
+                let Some(stream) = &self.streams[slot] else {
+                    continue;
+                };
+                let effects = program.effect_actions(actor.state, false);
+                for offset in 0..4 {
+                    for &action in &effects {
+                        let Some(frame) = program.action(action).and_then(|a| a.frames.get(offset))
+                        else {
+                            continue;
+                        };
+                        let Some(sprite) = frame.sprite.filter(|_| frame.duration != 0) else {
+                            continue;
+                        };
+                        let id = Id(sprite.0, sprite.1);
+                        if wanted[slot].len() < 96
+                            && !wanted[slot].contains(&id)
+                            && !a.fighters[i].has_action_sprite(visuals, id)
+                            && !stream.missing(id)
+                        {
+                            wanted[slot].push(id);
+                        }
                     }
                 }
             }
@@ -1202,9 +1279,15 @@ impl<'a> Workbench<'a> {
         let local = a.stage.localcoord();
         // Reserve space for the workbench controls instead of painting them
         // over fighters' feet. The game view can use the full window later.
-        let scale = (640. / local.0).min(379. / local.1);
+        let top = if self.debug && self.live.is_some() {
+            132.
+        } else {
+            67.
+        };
+        let available = 446. - top;
+        let scale = (640. / local.0).min(available / local.1);
         let (w, h) = (local.0 * scale, local.1 * scale);
-        let (x, y) = ((640. - w) * 0.5, 67. + (379. - h) * 0.5);
+        let (x, y) = ((640. - w) * 0.5, top + (available - h) * 0.5);
         let viewport = FRect::new(x, y, w, h);
         let mut ordered: Vec<_> = a
             .fighters
@@ -1229,7 +1312,13 @@ impl<'a> Workbench<'a> {
                             s.facing[i],
                             a.palettes[i],
                         )
-                        .map(|pose| (actor.sprpriority, pose));
+                        .map(|mut pose| {
+                            if live.darken_owner().is_some_and(|owner| owner != i) {
+                                pose.brightness = 128;
+                            }
+                            pose.color_fx = actor.palette_effect();
+                            (actor.sprpriority, pose)
+                        });
                 }
                 f.pose(s.tick, local.0, s.positions[i], s.facing[i], a.palettes[i])
                     .map(|pose| (0, pose))
@@ -1279,29 +1368,74 @@ impl<'a> Workbench<'a> {
                         pose.frame.y = pose.frame.y.saturating_neg();
                     }
                     pose.angle = actor.draw_angle as f32;
+                    pose.position.0 += actor.draw_offset[0] as f32;
+                    pose.position.1 += actor.draw_offset[1] as f32;
+                    if live.darken_owner().is_some_and(|owner| owner != i) {
+                        pose.brightness = 128;
+                    }
+                    pose.color_fx = actor.palette_effect();
                     ordered.push((actor.sprpriority, pose));
                 }
             }
             for effect in live.explods() {
                 let i = effect.owner;
-                let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i]) else {
-                    continue;
-                };
-                let stream = self.streams[Self::stream_slot(a, i)]
-                    .as_ref()
-                    .map(|s| &s.visuals);
-                if let Some(mut pose) = a.fighters[i].action_pose_streamed(
-                    visuals,
-                    stream,
-                    program,
-                    effect.action,
-                    effect.frame_time,
+                let (position, screen_scale) = effect.draw_transform(
                     local.0,
-                    (effect.position[0] as f32, effect.position[1] as f32),
-                    effect.facing,
-                    Some(effect.palette),
-                ) {
-                    let factor = local.0 / a.fighters[i].geometry.local_width;
+                    a.stage.ground() + s.stage.shake_y,
+                    s.draw_camera(),
+                );
+                let (pose, factor) = if effect.common {
+                    let Some(fx) = &a.fightfx else {
+                        continue;
+                    };
+                    (
+                        fx.action_pose(
+                            effect.action,
+                            effect.frame_time,
+                            local.0,
+                            position,
+                            effect.facing,
+                        ),
+                        local.0 / fx.local_width * fx.scale,
+                    )
+                } else {
+                    let (Some(program), Some(visuals)) = (&a.runtime[i], &a.action_visuals[i])
+                    else {
+                        continue;
+                    };
+                    let loader = self.streams[Self::stream_slot(a, i)].as_ref();
+                    let stream = loader.map(|s| &s.visuals);
+                    let Some(animation) = program.action(effect.action) else {
+                        continue;
+                    };
+                    let tick = effect_sample(animation, effect.frame_time, |id| {
+                        if a.fighters[i].has_action_sprite(visuals, id)
+                            || stream.is_some_and(|s| s.has(id))
+                        {
+                            Some(true)
+                        } else if loader.is_some_and(|s| !s.missing(id)) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    });
+                    (
+                        a.fighters[i].action_pose_streamed(
+                            visuals,
+                            stream,
+                            program,
+                            effect.action,
+                            tick,
+                            local.0,
+                            position,
+                            effect.facing,
+                            Some(effect.palette),
+                        ),
+                        local.0 / a.fighters[i].geometry.local_width,
+                    )
+                };
+                if let Some(mut pose) = pose {
+                    let factor = factor * screen_scale;
                     if effect.scale.iter().any(|v| *v == 0.) {
                         continue;
                     }
@@ -1309,19 +1443,25 @@ impl<'a> Workbench<'a> {
                         factor * effect.scale[0].abs() as f32,
                         factor * effect.scale[1].abs() as f32,
                     );
+                    let (flip_y, turn) =
+                        effect_transform(effect.angle, effect.vfacing, effect.scale);
                     pose.frame.flip_x ^= effect.scale[0] < 0.;
-                    pose.frame.flip_y ^= (effect.vfacing < 0) ^ (effect.scale[1] < 0.);
+                    pose.frame.flip_y ^= flip_y;
                     if effect.scale[0] < 0. {
                         pose.frame.x = pose.frame.x.saturating_neg();
                     }
-                    if (effect.vfacing < 0) ^ (effect.scale[1] < 0.) {
+                    if flip_y {
                         pose.frame.y = pose.frame.y.saturating_neg();
                     }
                     if let Some(blend) = effect.blend {
                         pose.frame.stage_blend = Some(blend);
                     }
                     pose.ontop = effect.ontop;
-                    pose.angle = effect.angle as f32 * f32::from(effect.vfacing);
+                    pose.angle = turn;
+                    if live.darken_owner().is_some_and(|owner| owner != i) {
+                        pose.brightness = 128;
+                    }
+                    pose.color_fx = live.explod_palette_effect(effect);
                     ordered.push((effect.priority, pose));
                 }
             }
@@ -1363,7 +1503,17 @@ impl<'a> Workbench<'a> {
         ordered.sort_by_key(|(submitted, (priority, pose))| {
             sprite_order(*priority, pose.ontop, *submitted)
         });
-        let actors: Vec<_> = ordered.into_iter().map(|(_, (_, pose))| pose).collect();
+        let actors: Vec<_> = ordered
+            .into_iter()
+            .map(|(_, (_, mut pose))| {
+                pose.all_fx = s.stage.all_fx;
+                pose
+            })
+            .collect();
+        let draw_camera = s.draw_camera();
+        let default_fx = custom_engine::stage_scene::ColorFx::default();
+        let effects_cpu = s.stage.all_fx != default_fx || s.stage.env_color.is_some();
+
         if self.backend.is_empty() {
             // SAFETY: Canvas owns a live renderer on this thread. SDL owns
             // the name pointer; copy immediately.
@@ -1377,13 +1527,18 @@ impl<'a> Workbench<'a> {
             };
             log.info(format!("Battle native renderer: {}", self.backend));
         }
-        if !self.cpu {
+        if !self.cpu && !effects_cpu {
             let result = a
                 .stage
-                .native_draws(&s.stage, s.camera, &actors)
+                .native_draws(&s.stage, draw_camera, &actors)
                 .and_then(|draws| {
-                    self.renderer
-                        .render(canvas, viewport, local, a.stage.background(), &draws)
+                    self.renderer.render(
+                        canvas,
+                        viewport,
+                        local,
+                        a.stage.battle_clear(&s.stage),
+                        &draws,
+                    )
                 });
             if let Err(e) = result {
                 log.info(format!("Native renderer fallback: {e}"));
@@ -1394,12 +1549,12 @@ impl<'a> Workbench<'a> {
                 canvas.clear();
             }
         }
-        if self.cpu {
-            if self.dirty || self.texture.is_none() {
+        if self.cpu || effects_cpu {
+            if effects_cpu || self.dirty || self.texture.is_none() {
                 let surface = self
                     .surface
                     .get_or_insert_with(|| BattleSurface::new(Arc::clone(&a.stage)));
-                let pixels = surface.render(&s.stage, s.camera, &actors)?;
+                let pixels = surface.render(&s.stage, draw_camera, &actors)?;
                 let size = (pixels.width, pixels.height);
                 if self.texture.is_none() || self.size != size {
                     let mut texture = self
@@ -1445,10 +1600,18 @@ impl<'a> Workbench<'a> {
                 });
                 for i in 0..2 {
                     for b in live.collision_boxes(i, attack) {
-                        let (l, t) =
-                            project_origin(local, a.stage.ground(), s.camera, (b.left, b.top));
-                        let (r, bottom) =
-                            project_origin(local, a.stage.ground(), s.camera, (b.right, b.bottom));
+                        let (l, t) = project_origin(
+                            local,
+                            a.stage.ground() + s.stage.shake_y,
+                            draw_camera,
+                            (b.left, b.top),
+                        );
+                        let (r, bottom) = project_origin(
+                            local,
+                            a.stage.ground() + s.stage.shake_y,
+                            draw_camera,
+                            (b.right, b.bottom),
+                        );
                         if r < 0. || l > local.0 || bottom < 0. || t > local.1 {
                             continue;
                         }
@@ -1471,7 +1634,8 @@ impl<'a> Workbench<'a> {
         if self.debug {
             canvas.set_draw_color(Color::RGB(255, 224, 70));
             for pos in s.positions {
-                let (ox, oy) = project_origin(local, a.stage.ground(), s.camera, pos);
+                let (ox, oy) =
+                    project_origin(local, a.stage.ground() + s.stage.shake_y, draw_camera, pos);
                 if (0. ..=local.0).contains(&ox) && (0. ..=local.1).contains(&oy) {
                     let (px, py) = (x + ox / local.0 * w, y + oy / local.1 * h);
                     canvas
@@ -1666,7 +1830,7 @@ impl<'a> Workbench<'a> {
             canvas,
             12.,
             466.,
-            "F1 INFO F2 BOX  SPACE PAUSE N STEP R RESET",
+            "F1 INFO F2 BOX F3 POWER  SPACE PAUSE N STEP R RESET",
             65,
         )?;
         canvas.set_draw_color(Color::RGB(32, 76, 75));
@@ -1695,6 +1859,38 @@ fn label(canvas: &mut WindowCanvas, x: f32, y: f32, s: &str, max: usize) -> Resu
         .map_err(|e| e.to_string())
 }
 
+// VFacing reflects the source around the SFF axis above. It must not
+// also reverse the authored sweep. WorldSprite handles horizontal facing.
+fn effect_transform(angle: f64, vfacing: i8, scale: [f64; 2]) -> (bool, f32) {
+    let turn = if (scale[0] < 0.) ^ (scale[1] < 0.) {
+        -angle as f32
+    } else {
+        angle as f32
+    };
+    ((vfacing < 0) ^ (scale[1] < 0.), turn)
+}
+
+// Only bridge pending artwork, not a missing sprite or a scripted blank.
+// Look backwards on this instance's timeline, never into an earlier spawn.
+pub(crate) fn effect_sample(
+    animation: &custom_engine::scene::Animation,
+    now: u64,
+    ready: impl Fn(Id) -> Option<bool>,
+) -> u64 {
+    for tick in (now.saturating_sub(6)..=now).rev() {
+        let frame = animation.frame_at(tick);
+        let Some(id) = frame.sprite.filter(|_| frame.duration != 0) else {
+            break;
+        };
+        match ready(Id(id.0, id.1)) {
+            Some(true) => return tick,
+            Some(false) => continue,
+            None => break,
+        }
+    }
+    now
+}
+
 // Draw back to front. This key is shared by the CPU and native render plans.
 fn sprite_order(priority: i32, ontop: bool, submitted: usize) -> (bool, i32, usize) {
     if ontop {
@@ -1707,6 +1903,30 @@ fn sprite_order(priority: i32, ontop: bool, submitted: usize) -> (bool, i32, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inverted_flame_sweeps_above_and_forward_from_axis() {
+        let (flip, turn) = effect_transform(90., -1, [1., 1.]);
+        assert!(flip);
+        // Source point right of and above the axis, after vertical flip.
+        let (x, y) =
+            custom_engine::stage_scene::rotate_point(40., 60., [0., 0., -turn.to_radians()]);
+        assert!((x - 60.).abs() < 0.001 && (y + 40.).abs() < 0.001);
+        assert_eq!(effect_transform(120., 1, [1., 1.]), (false, 120.));
+    }
+    #[test]
+    fn effect_sample_bridges_only_pending_contiguous_frames() {
+        let a = custom_engine::scene::animation(
+            &Def::parse("[Begin Action 1]\n2,0,0,0,1\n2,1,0,0,1\n-1,-1,0,0,1\n2,2,0,0,1"),
+            1,
+        )
+        .unwrap();
+        let pending = |id: Id| Some(id.1 == 0);
+        assert_eq!(effect_sample(&a, 1, pending), 0);
+        assert_eq!(effect_sample(&a, 1, |_| Some(true)), 1);
+        assert_eq!(effect_sample(&a, 1, |id| (id.1 == 0).then_some(true)), 1);
+        assert_eq!(effect_sample(&a, 2, pending), 2);
+        assert_eq!(effect_sample(&a, 3, pending), 3);
+    }
     #[test]
     fn equal_priority_kick_effect_draws_before_fighter_and_high_priority_after() {
         // Akuma's state 240 uses body=1, action 231=1 and action 232=10.
@@ -1856,6 +2076,137 @@ mod tests {
         assert_eq!(fx.actions.keys().copied().collect::<Vec<_>>(), [2, 40]);
         assert_eq!(fx.scale, 2.);
         assert!(fx.bytes > 0 && fx.bytes < 2048);
+    }
+
+    #[test]
+    #[ignore = "requires authorized Infernox and Akuma HY files under CE_COMPAT_ROOT"]
+    fn local_intro_and_special_effect_warmup() {
+        use std::collections::BTreeSet;
+        let base = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+        let archives = ArchiveCache::default();
+        for (folder, relative, effects) in [
+            (
+                "infernox-cd-diagnostic",
+                "chars/Infernox-CKOFM/Infernox-CKOFM.def",
+                &[8012, 8020, 8021, 8022][..],
+            ),
+            (
+                "akuma-diagnostic",
+                "chars/AkumaHY/AkumaHY.def",
+                &[1301, 1302, 1502, 1503][..],
+            ),
+        ] {
+            let root = base.join(folder);
+            let path = root.join(relative);
+            let manifest = Def::load(&path).unwrap();
+            let air = resolve(
+                &root,
+                path.parent().unwrap(),
+                manifest.get("files", "anim").unwrap(),
+            )
+            .unwrap();
+            let scripts = CharacterScripts::load(&root, &path, &|| false).unwrap();
+            let commands = Arc::new(CommandBank::compile(&scripts, &|| false).unwrap());
+            let expressions = Arc::new(CompiledTriggers::compile(&scripts, &|| false).unwrap());
+            let program = Arc::new(
+                RuntimeProgram::build(
+                    &scripts,
+                    expressions,
+                    custom_engine::scene::animations(&Def::load(&air).unwrap()),
+                    &|| false,
+                )
+                .unwrap(),
+            );
+            let fighter = load_fighter(&root, &path, &archives, &|| false).unwrap();
+            let prepared = preview_data::prepare(&root, &path, Kind::Large).1.unwrap();
+            let warm = load_action_visuals(
+                &fighter,
+                &program,
+                Some(&program),
+                &prepared.archive,
+                &archives,
+                &|| false,
+            )
+            .unwrap();
+            for &action in effects {
+                let animation = program.action(action).unwrap();
+                let ids: BTreeSet<_> = animation
+                    .frames
+                    .iter()
+                    .filter(|f| f.duration != 0)
+                    .filter_map(|f| f.sprite.map(|s| Id(s.0, s.1)))
+                    .collect();
+                let count = ids
+                    .iter()
+                    .filter(|&&id| fighter.has_action_sprite(&warm, id))
+                    .count();
+                let first = animation
+                    .frames
+                    .iter()
+                    .filter(|f| f.duration != 0)
+                    .find_map(|f| f.sprite)
+                    .unwrap();
+                eprintln!(
+                    "{folder}: effect {action}, {count}/{} distinct sprites warmed; first={}",
+                    ids.len(),
+                    fighter.has_action_sprite(&warm, Id(first.0, first.1))
+                );
+                assert!(
+                    fighter.has_action_sprite(&warm, Id(first.0, first.1)),
+                    "{folder}: missing first frame for action {action}"
+                );
+            }
+            if folder.starts_with("infernox") {
+                let mut live = LiveMatch::new_round(
+                    [program.clone(), program.clone()],
+                    [(-90., 0.), (90., 0.)],
+                    [1, -1],
+                    [1., 1.],
+                    [0, 0],
+                    [1, 1],
+                    custom_engine::round_runtime::RoundTiming::default(),
+                );
+                live.set_stage_bounds((-300., 300.));
+                let mut cmds = [
+                    CommandState::new(commands.clone()),
+                    CommandState::new(commands),
+                ];
+                let mut actions = BTreeSet::new();
+                let mut states = BTreeSet::new();
+                let mut rotated_particles = 0;
+                for _ in 0..600 {
+                    for i in 0..2 {
+                        cmds[i].advance(
+                            custom_engine::command::InputFrame::default(),
+                            live.actors[i].facing,
+                        );
+                    }
+                    live.advance([Some(&cmds[0]), Some(&cmds[1])]);
+                    states.insert(live.actors[0].state);
+                    rotated_particles += live
+                        .helpers()
+                        .filter(|h| {
+                            matches!(h.actor.state, 8553 | 8558) && h.actor.draw_angle.abs() > 0.001
+                        })
+                        .count();
+                    actions.extend(live.explods().iter().map(|e| e.action));
+                }
+                eprintln!(
+                    "Infernox intro states {states:?}, effect actions {actions:?}, diagnostics {:?}",
+                    live.diagnostics
+                );
+                assert!(states.contains(&191));
+                assert!(rotated_particles > 0, "intro particle angles must evaluate");
+                assert!(
+                    live.diagnostics
+                        .iter()
+                        .all(|s| !s.contains("Unavailable live query: pi"))
+                );
+                assert!(
+                    actions.contains(&8020) || actions.contains(&8021) || actions.contains(&8022)
+                );
+            }
+        }
     }
 
     #[test]

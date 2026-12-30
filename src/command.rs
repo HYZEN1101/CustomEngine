@@ -511,8 +511,19 @@ impl CommandState {
     /// a completed tap/motion's buffer is frozen. Held-only predicates
     /// remain live and expire on release even if rendering is frozen.
     pub fn advance_with_hitpause(&mut self, input: InputFrame, facing: i8, hitpause: bool) {
+        self.advance_with_pause(input, facing, hitpause, false);
+    }
+    /// Scripted pause samples physical inputs normally. In the authored
+    /// endcmdbuftime window, keep active motions alive into the next tick.
+    pub fn advance_with_pause(
+        &mut self,
+        input: InputFrame,
+        facing: i8,
+        hitpause: bool,
+        end_buffer: bool,
+    ) {
         self.held.fill(false);
-        if hitpause {
+        if hitpause || end_buffer {
             for expiry in &mut self.until {
                 if *expiry != 0 && *expiry >= self.tick {
                     *expiry = expiry.saturating_add(1);
@@ -608,9 +619,9 @@ impl CommandState {
                     if pat.steps.len() == 1 && step.hold_only() {
                         self.held[pat.name] = true;
                     } else {
-                        *until = (*until).max(
-                            tick.saturating_add(u64::from(pat.buffer) - 1 + u64::from(hitpause)),
-                        );
+                        *until = (*until).max(tick.saturating_add(
+                            u64::from(pat.buffer) - 1 + u64::from(hitpause || end_buffer),
+                        ));
                     }
                     // Do not recycle an already completed final step as a new prefix.
                     *slot = Progress::default();

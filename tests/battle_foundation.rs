@@ -46,6 +46,9 @@ fn foreground_stays_above_native_sprite_even_when_stage_is_static() {
     });
     let b = solid(4, 4, (2, 4), [20, 200, 50, 255]);
     let a = WorldSprite {
+        brightness: 255,
+        color_fx: Default::default(),
+        all_fx: Default::default(),
         ontop: false,
         angle: 0.,
         bitmap: &b,
@@ -70,6 +73,15 @@ fn foreground_stays_above_native_sprite_even_when_stage_is_static() {
     let second = surface.render(&state, s.camera(), &[]).unwrap();
     assert_eq!(pixel(&second, 158, 196), [20, 30, 40, 255]); // no stale actor
     assert_eq!(pixel(&second, 159, 198), [230, 40, 20, 255]);
+    let mut state = state;
+    state.hidden_layers = [true, true];
+    let hidden = surface.render(&state, s.camera(), &[a]).unwrap();
+    assert_eq!(pixel(&hidden, 159, 198), [20, 200, 50, 255]);
+    assert_eq!(pixel(&hidden, 158, 200), [0, 0, 0, 255]);
+    assert_eq!(s.native_draws(&state, s.camera(), &[a]).unwrap().len(), 1);
+    state.hidden_layers = [false, true];
+    let restored = surface.render(&state, s.camera(), &[]).unwrap();
+    assert_eq!(pixel(&restored, 159, 198), [20, 30, 40, 255]);
 }
 #[test]
 fn projection_preserves_axes_facing_local_scale_and_camera() {
@@ -83,6 +95,9 @@ fn projection_preserves_axes_facing_local_scale_and_camera() {
         zoom: 2.,
     };
     let a = WorldSprite {
+        brightness: 255,
+        color_fx: Default::default(),
+        all_fx: Default::default(),
         ontop: false,
         angle: 0.,
         bitmap: &b,
@@ -122,6 +137,9 @@ fn indexed_actor_palette_and_exact_blend_are_per_instance() {
     let mut f = frame();
     f.stage_blend = Some(StageBlend::Add(256, 128));
     let a = WorldSprite {
+        brightness: 255,
+        color_fx: Default::default(),
+        all_fx: Default::default(),
         ontop: false,
         angle: 0.,
         bitmap: &b,
@@ -335,6 +353,9 @@ fn native_plan_preserves_cpu_order_clip_tiles_parallax_and_flips() {
     });
     let actor_bitmap = solid(8, 8, (4, 8), [255, 0, 25, 255]);
     let actor = WorldSprite {
+        brightness: 255,
+        color_fx: Default::default(),
+        all_fx: Default::default(),
         ontop: false,
         angle: 0.,
         bitmap: &actor_bitmap,
@@ -573,6 +594,9 @@ fn rotated_effect_uses_axis_and_native_rotation_matches_cpu() {
     let s = scene(&d, |_| Ok(solid(320, 240, (160, 0), [0, 0, 0, 255])));
     let bitmap = solid(2, 1, (0, 0), [255, 0, 0, 255]);
     let effect = WorldSprite {
+        brightness: 255,
+        color_fx: Default::default(),
+        all_fx: Default::default(),
         bitmap: &bitmap,
         frame: frame(),
         position: (0., 0.),
@@ -606,6 +630,9 @@ fn rotated_air_offset_stays_at_translated_axis_for_both_facings() {
         f.y = -5;
         f.flip_x = true;
         let effect = WorldSprite {
+            brightness: 255,
+            color_fx: Default::default(),
+            all_fx: Default::default(),
             bitmap: &bitmap,
             frame: f,
             position: (0., 0.),
@@ -741,5 +768,129 @@ value=ifelse(1,8518,8519)
         asset
             .scripted_pose(&warm, None, &enemy, victim, 320., (17., -10.), -1, None)
             .is_none()
+    );
+}
+
+#[test]
+fn scripted_background_pause_and_darken_invalidate_cpu_base() {
+    let d = Def::parse(
+        "[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[Camera]\nboundleft=-30\nboundright=30\n[BG back]\nspriteno=0,0\nstart=0,0",
+    );
+    let scene = scene(&d, |_| Ok(solid(320, 240, (160, 0), [100, 80, 60, 255])));
+    let layout = BattleLayout::parse(&d, &scene);
+    let mut state = BattleState::new(&scene, layout);
+    state.manual_camera = true;
+    let original = state.camera;
+    let input = VisualInput {
+        camera_x: 1,
+        ..Default::default()
+    };
+    state.advance_view_clock(&scene, layout, input, [[true; 2]; 2], true);
+    assert_ne!(state.camera, original);
+    assert_eq!(state.stage.tick(), 0);
+    assert_eq!(state.tick, 1);
+    state.advance_view_clock(&scene, layout, input, [[true; 2]; 2], false);
+    assert_eq!(state.stage.tick(), 1);
+    assert_ne!(state.camera, original);
+    let bitmap = solid(4, 4, (2, 4), [200, 100, 50, 255]);
+    let owner = WorldSprite {
+        brightness: 255,
+        color_fx: Default::default(),
+        all_fx: Default::default(),
+        bitmap: &bitmap,
+        frame: frame(),
+        position: (0., 0.),
+        scale: (1., 1.),
+        facing: 1,
+        palette: None,
+        ontop: false,
+        angle: 0.,
+    };
+    let other = WorldSprite {
+        brightness: 128,
+        color_fx: Default::default(),
+        all_fx: Default::default(),
+        position: (10., 0.),
+        ..owner
+    };
+    let mut surface = BattleSurface::new(&scene);
+    let first = surface
+        .render(&state.stage, original, &[owner, other])
+        .unwrap();
+    assert_eq!(pixel(&first, 0, 0), [100, 80, 60, 255]);
+    state.stage.brightness = 128;
+    let dim = surface
+        .render(&state.stage, original, &[owner, other])
+        .unwrap();
+    assert_eq!(pixel(&dim, 0, 0), [50, 40, 30, 255]);
+    assert_eq!(pixel(&dim, 159, 198), [200, 100, 50, 255]);
+    assert_eq!(pixel(&dim, 169, 198), [100, 50, 25, 255]);
+    let draws = scene
+        .native_draws(&state.stage, original, &[owner, other])
+        .unwrap();
+    assert_eq!(
+        draws.iter().map(|d| d.brightness).collect::<Vec<_>>(),
+        [128, 255, 128]
+    );
+    state.stage.brightness = 255;
+    let restored = surface
+        .render(&state.stage, original, &[owner, other])
+        .unwrap();
+    assert_eq!(first.rgba, restored.rgba);
+}
+
+#[test]
+fn script_zoom_and_shake_are_visual_and_palette_changes_invalidate_prefix() {
+    use custom_engine::{stage_scene::ColorFx, state_runtime::ScriptZoom};
+    let d = Def::parse(
+        "[StageInfo]\nlocalcoord=320,240\nzoffset=200\n[Camera]\nboundleft=-100\nboundright=100\n[BG back]\nspriteno=0,0\nstart=0,0",
+    );
+    let scene = scene(&d, |_| Ok(solid(320, 240, (160, 0), [100, 80, 60, 255])));
+    let layout = BattleLayout::parse(&d, &scene);
+    let mut state = BattleState::new(&scene, layout);
+    let camera = state.camera;
+    let positions = state.positions;
+    state.update_cinematic(
+        layout,
+        Some(ScriptZoom {
+            offset: [50., 0.],
+            scale: 2.,
+            lag: 0.,
+        }),
+    );
+    assert!(state.draw_camera().zoom > camera.zoom);
+    assert_eq!(state.camera, camera);
+    assert_eq!(state.positions, positions);
+    state.update_cinematic(layout, None);
+    assert_eq!(state.draw_camera(), camera);
+    let mut surface = BattleSurface::new(&scene);
+    let first = surface.render(&state.stage, camera, &[]).unwrap();
+    state.stage.color_fx = ColorFx {
+        mul: [128, 64, 256],
+        ..Default::default()
+    };
+    let colored = surface.render(&state.stage, camera, &[]).unwrap();
+    assert_eq!(pixel(&colored, 160, 20), [50, 20, 60, 255]);
+    state.stage.color_fx = Default::default();
+    let reverted = surface.render(&state.stage, camera, &[]).unwrap();
+    assert_eq!(first.rgba, reverted.rgba);
+    state.stage.env_color = Some(([13, 14, 15], true));
+    let flash = surface.render(&state.stage, camera, &[]).unwrap();
+    assert_eq!(pixel(&flash, 160, 20), [13, 14, 15, 255]);
+    assert_eq!(
+        ColorFx {
+            invert: true,
+            ..Default::default()
+        }
+        .apply([12, 34, 56, 0]),
+        [12, 34, 56, 0]
+    );
+    assert_eq!(
+        ColorFx {
+            invert: true,
+            ..Default::default()
+        }
+        .apply([12, 34, 56, 255]),
+        [243, 221, 199, 255]
     );
 }

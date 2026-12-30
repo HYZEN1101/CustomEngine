@@ -632,6 +632,14 @@ impl<'a> Parser<'a> {
                 body,
             });
         }
+        // Legacy numeric constants are values, not entity-dependent queries.
+        if !has_call {
+            match name.as_str() {
+                "pi" => return self.literal(Value::Float(f64::from(std::f32::consts::PI))),
+                "e" => return self.literal(Value::Float(f64::from(std::f32::consts::E))),
+                _ => {}
+            }
+        }
         if !has_call
             && matches!(
                 name.as_str(),
@@ -777,6 +785,19 @@ fn attack_attr(a: &str) -> bool {
         a,
         "na" | "sa" | "ha" | "np" | "sp" | "hp" | "nt" | "st" | "ht" | "aa" | "ap" | "at"
     )
+}
+
+/// Let the expression grammar consume redirections and nested commas
+/// before deciding where the next controller parameter starts.
+pub(crate) fn parameter_boundary(source: &str) -> Option<usize> {
+    let mut p = Parser {
+        tokens: lex(source).ok()?,
+        pos: 0,
+        nodes: Vec::new(),
+        depth: 0,
+    };
+    p.expr(0, true).ok()?;
+    (p.kind() == Kind::Comma).then(|| p.tokens[p.pos].offset)
 }
 
 pub fn compile(source: &str) -> Result<Program, CompileError> {

@@ -68,12 +68,14 @@ impl Drop for Fixture {
 }
 fn tick(m: &mut LiveMatch, c: &mut [CommandState; 2], buttons: [u16; 2]) {
     for i in 0..2 {
-        c[i].advance(
+        c[i].advance_with_pause(
             InputFrame {
                 buttons: buttons[i],
                 ..Default::default()
             },
             m.actors[i].facing,
+            false,
+            m.end_command_buffer(i),
         );
     }
     m.advance([Some(&c[0]), Some(&c[1])]);
@@ -612,7 +614,10 @@ value=0
 "#,
         "",
     );
-    let (mut m, mut c) = f.build();
+    let (mut m, mut c) = f.build_with(
+        "[Begin Action 0]\nClsn2: 1\nClsn2[0]=-20,-60,20,0\n0,0,0,0,-1",
+        [1., 1.],
+    );
     m.set_stage_bounds((-30., 30.));
     m.actors[0].position[0] = -25.;
     m.actors[1].position[0] = -10.;
@@ -4505,4 +4510,697 @@ fn spark_misses_do_not_spawn_and_facing_mirrors_world_offset() {
     assert_eq!(m.actors[1].life, 900);
     assert_eq!(m.hit_sparks()[0].position, [100., -22.]);
     assert_eq!(m.hit_sparks()[0].facing, -1);
+}
+
+#[test]
+fn hitdef_snap_and_limits_place_victim_with_coordinates_and_facing() {
+    // With axes 40 apart, the standard hurtboxes reach only 12 + 24.
+    // No separation: mindist clamps to 45. Wider hurtboxes overlap,
+    // so grounded width separation still produces 48 before contact.
+    let wide = COMBAT_AIR.replace("-12,-35,12,0", "-16,-35,16,0");
+    for (field, air, expected) in [
+        ("snap=60,-40", COMBAT_AIR, [60., -40.]),
+        ("mindist=45,-30\nmaxdist=50,-20", COMBAT_AIR, [45., -20.]),
+        ("mindist=45,-30\nmaxdist=50,-20", wide.as_str(), [48., -20.]),
+    ] {
+        let source = COMBAT_CNS.replace("damage=100,0", &format!("damage=100,0\n{field}"));
+        let f = Fixture::new(&source, COMBAT_COMMON);
+        for face in [-1, 1] {
+            let (mut m, mut c) = f.build_with(air, [1., 2.]);
+            m.set_combat(true);
+            m.actors[0].position = [-20. * f64::from(face), 0.];
+            m.actors[0].facing = face;
+            m.actors[1].position = [10. * f64::from(face), 0.];
+            m.actors[1].facing = -face;
+            tick(&mut m, &mut c, [button_bit('a'), 0]);
+            assert_eq!(m.actors[1].life, 900, "{field}: {:?}", m.diagnostics);
+            let dx = (m.actors[1].position[0] * 2. - m.actors[0].position[0]) * f64::from(face);
+            assert_eq!([dx, m.actors[1].position[1] * 2.], expected, "{field}");
+        }
+    }
+}
+
+#[test]
+fn common_explod_uses_shared_timeline_not_character_action() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+physics=N
+anim=0
+[State 0, fx]
+type=Explod
+trigger1=time=0
+anim=F64
+pos=8,-15
+postype=p1
+bindtime=-1
+removetime=-2
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build_with(
+        "[Begin Action 0]\n0,0,0,0,-1\n[Begin Action 64]\n1,0,0,0,10",
+        [1., 1.],
+    );
+    m.set_common_sparks(Arc::new(animations(&Def::parse(
+        "[Begin Action 64]\n2,0,0,0,3",
+    ))));
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.explods().len(), 2);
+    assert!(m.explods().iter().all(|e| e.common && e.action == 64));
+    assert_eq!(m.explods()[0].position, [-12., -15.]);
+    for _ in 0..3 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert!(m.explods().is_empty());
+}
+
+#[test]
+#[ignore = "requires authorized Akuma HY files in CE_COMPAT_ROOT"]
+fn local_akuma_dp_followup_contact_and_snap() {
+    for i in 0..2 {
+        let (mut m, mut c) = roster_pair("chars/AkumaHY/AkumaHY.def");
+        m.set_stage_bounds((-300., 300.));
+        m.actors[0].position = [-17., 0.];
+        m.actors[1].position = [17., 0.];
+        m.set_combat(true);
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        let j = 1 - i;
+        let facing = m.actors[i].facing;
+        for (x, y, b) in [(0, 1, 0), (-facing, 0, 0), (-facing, 0, button_bit('a'))] {
+            c[i].advance(InputFrame { x, y, buttons: b }, m.actors[i].facing);
+            c[j].advance(InputFrame::default(), m.actors[j].facing);
+            m.advance([Some(&c[0]), Some(&c[1])]);
+        }
+        assert_eq!(m.actors[i].state, 1500, "{:?}", m.diagnostics);
+        let mut states = std::collections::BTreeSet::new();
+        let mut effects = std::collections::BTreeSet::new();
+        let mut previous_hits = 0;
+        for k in 0..240 {
+            states.insert(m.actors[i].state);
+            effects.extend(
+                m.explods()
+                    .iter()
+                    .filter(|e| e.owner == i)
+                    .map(|e| e.action),
+            );
+            // Press during the authored followup window, after hitpause.
+            let a = &m.actors[i];
+            let b = if a.state == 1500 && a.time >= 14 && a.time <= 20 && k % 2 == 0 {
+                button_bit('a')
+            } else {
+                0
+            };
+            let mut buttons = [0, 0];
+            buttons[i] = b;
+            tick(&mut m, &mut c, buttons);
+            if m.actors[i].combat.hits != previous_hits {
+                eprintln!(
+                    "P{} tick {k} hit {} state {} victim {} dx {:.2} dy {:.2}",
+                    i + 1,
+                    m.actors[i].combat.hits,
+                    m.actors[i].state,
+                    m.actors[j].state,
+                    (m.actors[j].position[0] - m.actors[i].position[0])
+                        * f64::from(m.actors[i].facing),
+                    m.actors[j].position[1] - m.actors[i].position[1]
+                );
+                previous_hits = m.actors[i].combat.hits;
+                if m.actors[i].state == 1501 {
+                    let dx = (m.actors[j].position[0] - m.actors[i].position[0])
+                        * f64::from(m.actors[i].facing);
+                    let dy = m.actors[j].position[1] - m.actors[i].position[1];
+                    assert!((dx - 60.).abs() < 0.01 && (dy + 40.).abs() < 0.01);
+                }
+            }
+        }
+        eprintln!(
+            "DP states {states:?} effects {effects:?} hits {previous_hits}; diagnostics {:?}",
+            m.diagnostics
+        );
+        assert!(states.contains(&1501));
+        assert_eq!(previous_hits, 4);
+        assert!(effects.contains(&1502) && effects.contains(&1503));
+    }
+}
+
+#[test]
+#[ignore = "requires authorized Akuma HY files in CE_COMPAT_ROOT"]
+fn local_akuma_chop_bound_flame_offsets() {
+    for i in 0..2 {
+        let (mut m, mut c) = roster_pair("chars/AkumaHY/AkumaHY.def");
+        m.set_stage_bounds((-300., 300.));
+        m.actors[0].position = [-35., 0.];
+        m.actors[1].position = [35., 0.];
+        m.set_combat(true);
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        let j = 1 - i;
+        let facing = m.actors[i].facing;
+        for (x, y, b) in [(0, 1, 0), (-facing, 0, 0), (-facing, 0, button_bit('x'))] {
+            c[i].advance(InputFrame { x, y, buttons: b }, m.actors[i].facing);
+            c[j].advance(InputFrame::default(), m.actors[j].facing);
+            m.advance([Some(&c[0]), Some(&c[1])]);
+        }
+        assert_eq!(m.actors[i].state, 1300);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            tick(&mut m, &mut c, [0, 0]);
+            for effect in m.explods().iter().filter(|e| e.owner == i) {
+                let (x, y, v) = match effect.action {
+                    1301 => (40., -120., -1),
+                    1302 => (30., -10., 1),
+                    _ => continue,
+                };
+                let pos = m.actors[i].position;
+                assert!((effect.position[0] - pos[0] - x * f64::from(facing)).abs() < 0.01);
+                assert!((effect.position[1] - pos[1] - y).abs() < 0.01);
+                assert_eq!(effect.vfacing, v);
+                assert_eq!(effect.facing, facing);
+                seen.insert(effect.action);
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [1301, 1302]);
+    }
+}
+
+#[test]
+fn scripted_pause_clocks_helpers_explods_and_superflash() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+movetype=I
+physics=N
+anim=0
+ctrl=0
+[State 0, frozen effect]
+type=Explod
+trigger1=time=0
+id=1
+anim=201
+removetime=-1
+bindtime=0
+vel=1,0
+[State 0, free effect]
+type=Explod
+trigger1=time=0
+id=2
+anim=201
+removetime=-1
+bindtime=0
+pausemovetime=-1
+supermove=1
+vel=1,0
+[State 0, helper]
+type=Helper
+trigger1=time=0
+id=3
+stateno=300
+pausemovetime=2
+supermovetime=1
+[State 0, pause]
+type=Pause
+trigger1=time=0 && pos x < 0
+time=4
+movetime=2
+pausebg=0
+[State 0, super]
+type=SuperPause
+trigger1=time=1 && pos x < 0
+time=3
+movetime=1
+anim=S200
+pos=5,-6
+sound=S1,2
+poweradd=100
+[Statedef 300]
+type=S
+physics=N
+anim=0
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.active_pause(), None);
+    assert_eq!(m.actors.each_ref().map(|a| a.time), [1, 1]);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.active_pause(), Some((false, 3)));
+    assert!(!m.background_paused());
+    assert_eq!(m.actors.each_ref().map(|a| a.time), [2, 1]);
+    assert_eq!(m.actors[0].power, 100);
+    assert_eq!(m.hit_sparks().len(), 1);
+    assert_eq!(m.hit_sparks()[0].position, [-15., -6.]);
+    assert_eq!(m.hit_sparks()[0].elapsed, 0);
+    assert!(
+        m.drain_sound_events()
+            .any(|ev| matches!(ev, custom_engine::audio::SoundEvent::Play(cue) if cue.id == (1,2)))
+    );
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.active_pause(), Some((true, 2)));
+    assert!(m.background_paused());
+    assert_eq!(m.darken_owner(), Some(0));
+    assert_eq!(m.actors.each_ref().map(|a| a.time), [3, 1]);
+    assert_eq!(m.hit_sparks()[0].elapsed, 1);
+    for _ in 0..2 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.active_pause(), Some((true, 0)));
+    assert_eq!(m.actors.each_ref().map(|a| a.time), [3, 1]);
+    assert_eq!(m.darken_owner(), None);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.active_pause(), Some((false, 2)));
+    assert_eq!(m.actors.each_ref().map(|a| a.time), [4, 1]);
+    for _ in 0..2 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.actors.each_ref().map(|a| a.time), [4, 1]);
+    assert!(m.helpers().all(|h| h.actor.time == 4));
+    assert!(m.explods().iter().filter(|e| e.id == 1).all(|e| e.age == 0));
+    assert!(m.explods().iter().filter(|e| e.id == 2).all(|e| e.age == 7));
+    assert!(m.hit_sparks().is_empty());
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.active_pause(), None);
+    assert_eq!(m.actors.each_ref().map(|a| a.time), [5, 2]);
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+}
+
+#[test]
+fn scripted_pause_end_buffer_and_last_writer() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+movetype=I
+physics=N
+anim=0
+ctrl=1
+[State 0, initial]
+type=Pause
+trigger1=time=0
+time=ifelse(pos x < 0,8,4)
+movetime=99
+endcmdbuftime=2
+[Statedef 200]
+type=S
+physics=N
+anim=200
+ctrl=0
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    tick(&mut m, &mut c, [0, 0]);
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    assert_eq!(m.active_pause(), Some((false, 3)));
+    tick(&mut m, &mut c, [0, 0]);
+    assert!(!c[0].active("tap"));
+    assert!(m.end_command_buffer(1));
+    tick(&mut m, &mut c, [0, button_bit('a')]);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.actors.each_ref().map(|a| a.state), [0, 0]);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.actors.each_ref().map(|a| a.state), [0, 200]);
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+}
+
+#[test]
+#[ignore = "requires local authorized AkumaHY character"]
+fn local_akuma_superpause_lv1() {
+    let (mut m, mut c) = roster_pair("chars/AkumaHY/AkumaHY.def");
+    m.set_combat(true);
+    m.actors[0].power = 3000;
+    for _ in 0..15 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    let facing = m.actors[0].facing;
+    for (x, y, b) in [
+        (0, 1, 0),
+        (facing, 0, 0),
+        (0, 1, 0),
+        (facing, 0, button_bit('x')),
+    ] {
+        c[0].advance(InputFrame { x, y, buttons: b }, m.actors[0].facing);
+        c[1].advance(InputFrame::default(), m.actors[1].facing);
+        m.advance([Some(&c[0]), Some(&c[1])]);
+    }
+    assert_eq!(m.actors[0].state, 2000, "{:?}", m.diagnostics);
+    let mut frozen_ticks = 0;
+    for _ in 0..90 {
+        let before = (
+            m.actors[1].time,
+            m.actors[1].position,
+            m.actors[1].render_elapsed(),
+        );
+        tick(&mut m, &mut c, [0, 0]);
+        if let Some((true, _)) = m.active_pause() {
+            frozen_ticks += 1;
+            assert_eq!(
+                (
+                    m.actors[1].time,
+                    m.actors[1].position,
+                    m.actors[1].render_elapsed()
+                ),
+                before
+            );
+        }
+    }
+    assert_eq!(frozen_ticks, 58, "{:?}", m.diagnostics);
+}
+
+#[test]
+fn superpause_unhittable_does_not_make_the_opponent_immune() {
+    for unhittable in [0, 1] {
+        let cns = COMBAT_CNS.replace(
+            "[Statedef 200]",
+            &format!(
+                r#"
+[State 0, super]
+type=SuperPause
+trigger1=time=0 && pos x < 0
+time=3
+movetime=0
+unhittable={unhittable}
+anim=-1
+sound=-1
+[Statedef 200]"#
+            ),
+        );
+        let f = Fixture::new(&cns, COMBAT_COMMON);
+        let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+        m.set_combat(true);
+        tick(&mut m, &mut c, [0, button_bit('a')]);
+        assert_eq!(
+            m.actors[0].life,
+            if unhittable == 1 { 1000 } else { 900 },
+            "{:?}",
+            m.diagnostics
+        );
+        assert!(m.hit_sparks().is_empty());
+        assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+    }
+}
+
+#[test]
+#[ignore = "requires local authorized AkumaHY character"]
+fn local_akuma_neomax_root_ap_hit() {
+    let (mut m, mut c) = roster_pair("chars/AkumaHY/AkumaHY.def");
+    m.set_combat(true);
+    m.actors[0].power = 3000;
+    m.actors[0].position[0] = -100.;
+    m.actors[1].position[0] = 100.;
+    for _ in 0..15 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    let facing = m.actors[0].facing;
+    for (x, y, b) in [
+        (0, 1, 0),
+        (facing, 0, 0),
+        (0, 1, 0),
+        (facing, 0, button_bit('z')),
+    ] {
+        player_input(&mut m, &mut c, x, y, b);
+    }
+    assert_eq!(m.actors[0].state, 2600, "{:?}", m.diagnostics);
+    let hp = m.actors[1].life;
+    let mut contacted = false;
+    let mut seen = [false; 2];
+    let mut peaks = [0f32; 3];
+    for t in 0..2500 {
+        tick(&mut m, &mut c, [0, 0]);
+        for fx in m.explods().iter().filter(|fx| fx.owner == 0) {
+            if matches!(fx.action, 2608 | 2609) {
+                seen[(fx.action - 2608) as usize] = true;
+            }
+        }
+        if m.actors[0].state == 2601 && m.actors[0].time == 312 {
+            assert!(
+                m.actors[1].position[0].abs() < 0.01,
+                "rush target drifted: {:?}",
+                m.actors[1].position
+            );
+        }
+        if let Some(zoom) = m.script_zoom() {
+            for h in m
+                .helpers()
+                .filter(|h| (420431..=420433).contains(&h.actor.state))
+            {
+                let idx = (h.actor.state - 420431) as usize;
+                peaks[idx] = peaks[idx].max(zoom.scale);
+            }
+        }
+        if m.actors[0].state == 2601 && !contacted {
+            contacted = true;
+            eprintln!(
+                "NEOMAX contact tick {t}: {:?}, HP {}",
+                m.actors.each_ref().map(|a| a.state),
+                m.actors[1].life
+            );
+            assert!(m.actors[1].life < hp);
+            assert_eq!(m.actors[1].state, 2610);
+        }
+        if t % 250 == 0 {
+            eprintln!(
+                "{t}: states {:?}, HP {}",
+                m.actors.each_ref().map(|a| a.state),
+                m.actors[1].life
+            );
+        }
+    }
+    assert!(contacted, "{:?}", m.diagnostics);
+    assert_eq!(seen, [true, true], "missing screen effect");
+    assert!(
+        peaks[0] > 1.9 && peaks[1] >= 1.49 && peaks[2] >= 1.99,
+        "missing cinematic zoom: {peaks:?}"
+    );
+    assert!(m.script_zoom().is_none());
+    assert_eq!(
+        m.actors[1].life, 0,
+        "authored finishing TargetLifeAdd must execute"
+    );
+    assert_eq!(m.actors[0].state, 0, "NEOMAX must return to idle");
+    eprintln!(
+        "NEOMAX end states {:?}, HP {}, diagnostics {:?}",
+        m.actors.each_ref().map(|a| a.state),
+        m.actors[1].life,
+        m.diagnostics
+    );
+}
+
+#[test]
+fn root_hitdef_projectile_attribute_is_not_a_projectile_entity() {
+    for attr in [",AP", "S,NP", "S,SP", "S,HP"] {
+        let source = COMBAT_CNS.replace("attr=S,NA", &format!("attr={attr}"));
+        let f = Fixture::new(&source, COMBAT_COMMON);
+        let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+        m.set_combat(true);
+        tick(&mut m, &mut c, [button_bit('a'), 0]);
+        assert_eq!(m.actors[1].life, 900, "{attr}: {:?}", m.diagnostics);
+    }
+}
+
+#[test]
+fn super_visual_effects_have_independent_clocks_and_camera_coordinates() {
+    let source = COMBAT_CNS.replace(
+        "[Statedef 200]",
+        r#"
+[State 0, color]
+type=BGPalFX
+trigger1=time=0 && teamside=1
+time=4
+mul=128,64,256
+sinadd=20,40,60,4
+[State 0, actor]
+type=PalFX
+trigger1=time=0 && teamside=1
+time=4
+add=20,30,40
+[State 0, flash]
+type=EnvColor
+trigger1=time=0 && teamside=1
+value=30,60,90
+time=1
+under=1
+[State 0, shake]
+type=EnvShake
+trigger1=time=0 && teamside=1
+time=3
+freq=90
+ampl=6
+[State 0, zoom]
+type=Zoom
+trigger1=time=0 && teamside=1
+scale=2
+pos=pos x,0
+[State 0, pos roundtrip]
+type=PosSet
+trigger1=time=0 && teamside=1
+x=pos x
+[State 0, pause]
+type=SuperPause
+trigger1=time=0 && teamside=1
+time=3
+movetime=0
+darken=0
+anim=-1
+sound=-1
+[Statedef 200]"#,
+    );
+    let f = Fixture::new(&source, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    m.set_camera_center(40.);
+    let positions = m.actors.each_ref().map(|a| a.position);
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.actors.each_ref().map(|a| a.position), positions);
+    assert_eq!(m.background_palette().mul, [128, 64, 256]);
+    assert_eq!(m.actors[0].palette_effect().add, [20, 30, 40]);
+    assert_eq!(m.actors[1].palette_effect(), Default::default());
+    assert_eq!(m.environment_color(), Some(([30, 60, 90], true)));
+    assert_eq!(m.screen_shake(), 6.);
+    assert_eq!(
+        m.script_zoom().unwrap().offset[0],
+        positions[0][0] as f32 - 40.
+    );
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.background_palette().add, [20, 40, 60]);
+    assert_eq!(m.environment_color(), None);
+    assert!(m.script_zoom().is_none());
+    assert_eq!(m.actors[0].palette_effect().add, [20, 30, 40]); // frozen owner
+    for _ in 0..3 {
+        tick(&mut m, &mut c, [0, 0]);
+    }
+    assert_eq!(m.background_palette(), Default::default());
+    assert_eq!(m.screen_shake(), 0.);
+    assert_eq!(m.actors[0].palette_effect().add, [20, 30, 40]);
+    assert_eq!(m.actors.each_ref().map(|a| a.position), positions);
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+}
+
+#[test]
+fn super_edges_follow_screen_not_camera_or_shake() {
+    use custom_engine::stage_scene::{Camera, project_origin};
+    let mut script = String::from(
+        "[Statedef 0]\ntype=S\nmovetype=I\nphysics=N\nanim=0\n[State 0, stage]\ntype=AssertSpecial\ntrigger1=time=0\nflag=nobg\nflag2=nofg\n",
+    );
+    for edge in ["back", "front", "left", "right"] {
+        script.push_str(&format!("[State 0, edge]\ntype=Explod\ntrigger1=time=0\nanim=201\npos=12,40\npostype={edge}\nremovetime=-1\n"));
+    }
+    let f = Fixture::new(&script, "");
+    let (mut m, mut c) = f.build_with(
+        "[Begin Action 0]\n0,0,0,0,2\n[Begin Action 201]\n0,1,0,0,-1",
+        [1., 1.],
+    );
+    m.actors[0].facing = 1;
+    m.actors[1].facing = -1;
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.hidden_stage_layers(), [true, true]);
+    for owner in 0..2 {
+        let poses: Vec<_> = m.explods().iter().filter(|e| e.owner == owner).collect();
+        assert_eq!(poses.len(), 4);
+        let expected = if owner == 0 {
+            [12., 332., 12., 332.]
+        } else {
+            [308., 12., 12., 332.]
+        };
+        for (effect, x) in poses.iter().zip(expected) {
+            let camera = Camera {
+                x: 47.,
+                y: -35.,
+                zoom: 2.,
+            };
+            let (pos, scale) = effect.draw_transform(320., 207., camera);
+            assert_eq!(scale, 0.5);
+            assert_eq!(project_origin((320., 240.), 207., camera, pos), (x, 40.));
+        }
+    }
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.hidden_stage_layers(), [false, false]);
+}
+
+#[test]
+fn redirected_zoom_and_oversized_pause_timers() {
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+movetype=I
+physics=N
+anim=0
+[State 0, effect]
+type=Explod
+trigger1=time=0 && pos x < 0
+anim=201
+supermovetime=9999999999
+pausemovetime=9999999999
+[State 0, cinematic]
+type=Helper
+trigger1=time=0 && pos x < 0
+stateno=3300
+supermovetime=9999999999
+pausemovetime=9999999999
+[Statedef 3300]
+type=S
+movetype=I
+physics=N
+anim=0
+[State 3300, track]
+type=Zoom
+trigger1=1
+scale=1.75
+pos=enemy, pos x, enemy, pos y
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build_with(
+        "[Begin Action 0]\n0,0,0,0,-1\n[Begin Action 201]\n0,1,0,0,-1",
+        [1., 1.],
+    );
+    m.actors[0].position = [-50., 0.];
+    m.actors[1].position = [70., -23.];
+    tick(&mut m, &mut c, [0, 0]);
+    assert_eq!(m.helpers().count(), 1);
+    assert_eq!(m.explods().len(), 1);
+    let z = m.script_zoom().unwrap();
+    assert_eq!(z.scale, 1.75);
+    assert_eq!(z.offset, [70., -23.]);
+}
+
+#[test]
+fn cinematic_crossing_does_not_drag_enemy_explod_without_hurt_overlap() {
+    let f = Fixture::new(
+        r#"
+[Size]
+ground.front=15
+ground.back=15
+[Statedef 0]
+type=S
+physics=N
+anim=0
+ctrl=0
+[State 0, impact]
+type=Explod
+trigger1=time=0 && pos x < 0
+anim=201
+postype=p2
+pos=0,-50
+bindtime=-1
+"#,
+        "",
+    );
+    for boxes in ["", "Clsn2: 1\nClsn2[0]=-1,-40,1,0\n"] {
+        let air = format!("[Begin Action 0]\n{boxes}0,0,0,0,-1\n[Begin Action 201]\n0,1,0,0,-1");
+        let (mut m, mut c) = f.build_with(&air, [1., 1.]);
+        m.actors[0].position = [-10., 0.];
+        m.actors[1].position = [0., 0.];
+        m.actors[0].velocity[0] = 20.;
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(m.stats[0].push_ticks, 0);
+        assert_eq!(m.actors[1].position, [0., 0.]);
+        assert_eq!(m.explods()[0].position, [0., -50.]);
+    }
 }

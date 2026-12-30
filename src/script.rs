@@ -536,6 +536,7 @@ pub struct CharacterScripts {
     pub author_name: Option<String>,
     pub local_width: f32,
     pub modern_explods: bool,
+    pub super_target_defence_mul: f64,
     pub files: Vec<ScriptFile>,
     pub states: Vec<StateBlock>,
     pub state_index: BTreeMap<i32, Vec<usize>>,
@@ -636,6 +637,16 @@ impl CharacterScripts {
                 .and_then(|s| s.trim().split_once('.'))
                 .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
                 .is_some_and(|v| v >= (1, 1)),
+            super_target_defence_mul: from_base(&root, &root, "data/mugen.cfg")
+                .ok()
+                .and_then(|path| Def::load(&path).ok())
+                .and_then(|cfg| {
+                    cfg.get("rules", "super.targetdefencemul")?
+                        .parse::<f64>()
+                        .ok()
+                })
+                .filter(|v| v.is_finite() && *v > 0.)
+                .unwrap_or(1.),
             files: Vec::new(),
             states: Vec::new(),
             state_index: BTreeMap::new(),
