@@ -10,6 +10,7 @@ use crate::{
     round_runtime::{RoundClock, RoundPhase, RoundTiming},
     scene::{Animation, StageBlend},
     script::{CharacterScripts, SectionRef},
+    sprite_file::Id,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -286,6 +287,53 @@ fn hit_pair(raw: Option<&str>, params: &mut Params) -> Result<[Option<Param>; 2]
         Ok([Some(params.add(raw)?), None])
     }
 }
+// Shared by reference unless ownpal snapshots the current table.
+// Keep only IDs here: pixels and immutable color tables belong to the archive.
+#[derive(Debug, Clone, Default)]
+pub struct PaletteMap(Arc<std::sync::Mutex<Vec<(Option<Id>, Id)>>>);
+impl PaletteMap {
+    fn fork(&self, private: bool) -> Self {
+        if !private {
+            return self.clone();
+        }
+        Self(Arc::new(std::sync::Mutex::new(
+            self.0.lock().unwrap().clone(),
+        )))
+    }
+    pub fn lookup(&self, source: Option<Id>) -> Option<Id> {
+        let id = source?;
+        let table = self.0.lock().unwrap();
+        table
+            .iter()
+            .find(|(s, _)| *s == Some(id))
+            .or_else(|| table.iter().find(|(s, _)| s.is_none()))
+            .map(|(_, d)| *d)
+    }
+    fn set(&self, source: Option<Id>, dest: Option<Id>) -> Result<()> {
+        let mut table = self.0.lock().unwrap();
+        if source.is_none() {
+            table.clear();
+        }
+        if dest.is_none() || source == dest {
+            table.retain(|(s, _)| *s != source);
+        } else if let Some((_, d)) = table.iter_mut().find(|(s, _)| *s == source) {
+            *d = dest.unwrap();
+        } else if table.len() < 8 {
+            table.push((source, dest.unwrap()));
+        } else {
+            return Err(err("Palette remap limit reached"));
+        }
+        Ok(())
+    }
+}
+fn palette_id(group: i32, index: i32) -> Result<Option<Id>> {
+    if group == -1 {
+        return Ok(None);
+    }
+    let component = |n| u16::try_from(n).map_err(|_| err("Invalid palette coordinate"));
+    Ok(Some(Id(component(group)?, component(index)?)))
+}
+
 // Independent, owner-scoped visual entities. No hitboxes or state execution.
 // A compact pool is deliberately bounded separately from sprite memory.
 const EXPLOD_LIMIT: usize = 128;
@@ -323,6 +371,7 @@ struct ExplodPlan {
     supermove: Option<Param>,
     remove_on_hit: Option<Param>,
     ownpal: Option<Param>,
+    remappal: [Option<Param>; 2],
     blend: Option<StageBlend>,
     alpha: [Option<Param>; 2],
 }
@@ -395,6 +444,15 @@ impl ExplodPlan {
         let accel = hit_pair(get("accel"), params)?;
         let scale = hit_pair(get("scale"), params)?;
         let alpha = hit_pair(get("alpha"), params)?;
+        // ModifyExplod does not reinitialize palette ownership.
+        let remappal = hit_pair(
+            if modify || common {
+                None
+            } else {
+                get("remappal")
+            },
+            params,
+        )?;
         let blend = match get("trans")
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
@@ -433,6 +491,7 @@ impl ExplodPlan {
             supermove: opt("supermove")?,
             remove_on_hit: opt("removeongethit")?,
             ownpal: opt("ownpal")?,
+            remappal,
             blend,
             alpha,
         })
@@ -442,6 +501,8 @@ impl ExplodPlan {
 pub struct Explod {
     pub common: bool,
     pub ownpal: bool,
+    pub remappal: Option<crate::sprite_file::Id>,
+    pub mappings: PaletteMap,
     pub owner: usize,
     pub entity: usize,
     pub id: i32,
@@ -475,6 +536,8 @@ impl Explod {
         Self {
             common: false,
             ownpal: false,
+            remappal: None,
+            mappings: PaletteMap::default(),
             owner,
             entity,
             id: 0,
@@ -613,7 +676,18 @@ fn execute_explod(
     let top = num(plan.ontop)?.map(|v| v != 0.);
     let ignore = num(plan.ignore_pause)?.map(|v| v != 0.);
     let onhit = num(plan.remove_on_hit)?.map(|v| v != 0.);
-    let ownpal = num(plan.ownpal)?.is_some_and(|v| v != 0.);
+    let ownpal = num(plan.ownpal)?.map_or(plan.common, |v| v != 0.);
+    let remappal = if ownpal && !modify && !plan.common {
+        let group = num(plan.remappal[0])?.unwrap_or(-1.) as i32;
+        let number = num(plan.remappal[1])?.unwrap_or(0.) as i32;
+        // -1 snapshots the selected character palette. Do not wrap invalid IDs.
+        match (u16::try_from(group), u16::try_from(number)) {
+            (Ok(g), Ok(n)) => Some(crate::sprite_file::Id(g, n)),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let pause_move =
         [num(plan.pause_move[0])?, num(plan.pause_move[1])?].map(|v| v.map(|x| (x as i32).max(-2)));
     let supermove = num(plan.supermove)?.is_some_and(|v| v != 0.);
@@ -774,6 +848,10 @@ fn execute_explod(
         let mut effect = Explod::new(root, owner, c.actors[owner].palette);
         effect.common = plan.common;
         effect.ownpal = ownpal;
+        effect.remappal = remappal;
+        if !plan.common {
+            effect.mappings = c.actors[owner].mappings.fork(ownpal);
+        }
         if p.modern_explods {
             effect.anchor = ExplodAnchor::World;
         }
@@ -927,6 +1005,8 @@ impl PauseClock {
 
 #[derive(Debug)]
 struct HelperPlan {
+    ownpal: Option<Param>,
+    remappal: [Option<Param>; 2],
     id: Option<Param>,
     state: Option<Param>,
     pos: [Option<Param>; 2],
@@ -938,6 +1018,8 @@ struct HelperPlan {
 }
 #[derive(Debug)]
 enum Op {
+    Remap([Option<Param>; 2], [Option<Param>; 2]),
+    Trans(StageBlend, [Option<Param>; 2]),
     Pause(Box<PausePlan>),
     PaletteFx(u8, Box<PalettePlan>),
     EnvShake([Option<Param>; 4]),
@@ -1412,10 +1494,12 @@ impl RuntimeProgram {
                                 facing: optional("facing")?,
                                 scale: [optional("size.xscale")?, optional("size.yscale")?],
                                 keyctrl: optional("keyctrl")?,
+                                ownpal: optional("ownpal")?,
                                 pause_move: [
                                     optional("pausemovetime")?,
                                     optional("supermovetime")?,
                                 ],
+                                remappal: hit_pair(get("remappal"), &mut p.params)?,
                                 pos: hit_pair(get("pos"), &mut p.params)?,
                                 anchor,
                             }))
@@ -1669,6 +1753,25 @@ impl RuntimeProgram {
                                     hit_pair(player, &mut p.params)?,
                                 )
                             }
+                        }
+                        "remappal" => Op::Remap(
+                            hit_pair(get("source"), &mut p.params)?,
+                            hit_pair(get("dest"), &mut p.params)?,
+                        ),
+                        "trans" => {
+                            let mode = match get("trans")
+                                .unwrap_or("none")
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "sub" => StageBlend::Sub,
+                                "none" => StageBlend::Normal,
+                                "add" | "addalpha" => StageBlend::Add(256, 256),
+                                "add1" => StageBlend::Add(256, 128),
+                                _ => return Err(err("Unsupported Trans mode")),
+                            };
+                            Op::Trans(mode, hit_pair(get("alpha"), &mut p.params)?)
                         }
                         "palfx" | "bgpalfx" | "allpalfx" => Op::PaletteFx(
                             match ty.as_str() {
@@ -2148,6 +2251,8 @@ pub struct Actor {
     pub palette: u16,
     pub sprpriority: i32,
     palette_fx: TimedPalette,
+    pub mappings: PaletteMap,
+    pub draw_blend: Option<StageBlend>,
     pub draw_angle: f64,
     pub draw_offset: [f64; 2],
     pub draw_scale: [f64; 2],
@@ -2213,6 +2318,8 @@ impl Actor {
             palette: 1,
             sprpriority: 0,
             palette_fx: TimedPalette::default(),
+            mappings: PaletteMap::default(),
+            draw_blend: None,
             draw_angle: 0.,
             draw_offset: [0.; 2],
             draw_scale: [1.; 2],
@@ -3755,6 +3862,34 @@ fn execute(
             let defence = constant(&c.programs[root], "data.defence", 100);
             apply_life_add(&mut c.actors[i], delta, kill, absolute, defence);
         }
+        Op::Remap(source, dest) => {
+            let mut part = |id: Option<Param>| -> Result<i32> {
+                id.map(&mut val)
+                    .transpose()?
+                    .map(|v| v.integer())
+                    .transpose()
+                    .map(|v| v.unwrap_or(1))
+            };
+            let src = palette_id(part(source[0])?, part(source[1])?)?;
+            let dst = palette_id(part(dest[0])?, part(dest[1])?)?;
+            c.actors[i].mappings.set(src, dst)?;
+        }
+        Op::Trans(mode, alpha) => {
+            let mut channel = |id: Option<Param>, default: u16| -> Result<u16> {
+                id.map(&mut val)
+                    .transpose()?
+                    .map(|v| v.integer())
+                    .transpose()
+                    .map(|v| v.map_or(default, |n| n.clamp(0, 256) as u16))
+            };
+            let blend = match *mode {
+                StageBlend::Add(a, b) => {
+                    StageBlend::Add(channel(alpha[0], a)?, channel(alpha[1], b)?)
+                }
+                x => x,
+            };
+            c.actors[i].draw_blend = Some(blend);
+        }
         Op::PaletteFx(kind, plan) => {
             if initializing {
                 return Ok(false);
@@ -4029,6 +4164,15 @@ fn execute(
             ]
             .map(|v| v.clamp(-32., 32.));
             let keyctrl = num(plan.keyctrl, 0.)? != 0.;
+            let private = num(plan.ownpal, 0.)? != 0.;
+            let destination = if private {
+                palette_id(
+                    num(plan.remappal[0], -1.)? as i32,
+                    num(plan.remappal[1], 0.)? as i32,
+                )?
+            } else {
+                None
+            };
             let pause_move = [num(plan.pause_move[0], 0.)?, num(plan.pause_move[1], 0.)?]
                 .map(|v| (v as i32).max(0) as u32);
             if c.actors.helpers.len() >= HELPER_LIMIT
@@ -4066,6 +4210,10 @@ fn execute(
                 root,
             );
             actor.palette = c.actors[i].palette;
+            actor.mappings = c.actors[i].mappings.fork(private);
+            if destination.is_some() {
+                actor.mappings.set(None, destination)?;
+            }
             actor.pause_move = pause_move;
             actor.state = state;
             actor.pending_entry = true;
@@ -5317,6 +5465,7 @@ impl LiveMatch {
             a.pos_freeze = false;
             a.width_edge = [0.; 2];
             a.width_player = [0.; 2];
+            a.draw_blend = None;
             a.draw_angle = 0.;
             a.draw_offset = [0.; 2];
             a.draw_scale = [1.; 2];
@@ -5571,6 +5720,7 @@ impl LiveMatch {
             a.pos_freeze = false;
             a.width_edge = [0.; 2];
             a.width_player = [0.; 2];
+            a.draw_blend = None;
             a.draw_angle = 0.;
             a.draw_offset = [0.; 2];
             a.draw_scale = [1.; 2];

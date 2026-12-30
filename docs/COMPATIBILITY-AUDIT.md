@@ -109,3 +109,42 @@ Reviewed the same two source snapshots (Unleashed cc94cfe, Ikemen GO 0319e5b); i
 - Unleashed sctrl.c:1809–1827,2202–2209,2908–2934, camera.c:44–91,189–204, and round.c:971–982; Ikemen bytecode.go:12705–12826 and system.go:7388–7477: Zoom is rendered separately from gameplay camera, Offset only shifts artwork, EnvShake is a uniform screen projection displacement. Helpers contribute only when their movecamera flags are set. The original zoom lag, camera edge smoothing, redirected queries across different localcoords, and exact interpolated 3D/parallax behavior are not fully equivalent.
 - Unleashed gameloop.c:209–230,277–359,421–540, sctrl.c:3155–3245, playerstate.c:2900–2959, palette.c:512–570 and Ikemen image.go:282–291,403–423: global BG/all FX tick independently, per-actor effects respect pause, negative multiply clamps after add/multiply in sprite palette conversion, and EnvColor can cover or replace stage layers. Legacy RGB coefficients, alpha preservation and bounded transforms are used. For rich palette effects, the CPU compositor renders at the existing bounded battle resolution (no permanent GPU fallback). Exact AllPalFX composition, shared Helper palette groups, default SuperPause darken factors, HitDef PalFX/shake payloads and effect-specific shader blending remain incomplete.
 - Original executable differential replay is still required for camera/effect pixel parity. No asset or script modifications are necessary.
+
+## 0.4.39 — Explod remappal
+
+Compared Unleashed cc94cfe (sctrl.c Explod defaults and explod.c creation)
+with Ikemen GO f8e28b2 (char.go Explod setup and forceRemapPal).
+For character artwork ownpal defaults off. Only private effects take an
+explicit destination; group -1 retains the selected palette. Shared fight
+effects do not look up the fighter's palette. A destination identifies an
+SFF palette, not a selectable costume. Keep each table alive with its
+fighter asset; texture keys include palette identity. Missing valid-range
+IDs log once per side/ID up to 32 per workbench when a pose is drawn.
+Negative or out-of-range pairs do not wrap. Palette depth compatibility,
+arbitrary source mappings and inheritance of subsequent standalone
+RemapPal changes remain unverified or deferred. Test PAL-01 with the
+matching character before claiming visual parity.
+
+## 0.4.40 — Standalone RemapPal and Trans
+
+Behavioral references: Unleashed cc94cfe (sctrl.c, palette.c, helper.c,
+explod.c, sprite.c) and Ikemen GO f8e28b2 (char.go helper/Explod ownership
+and remapPal). A source is a palette ID, not a sprite ID, slot ordinal or
+decoded color comparison. Keep overlays independent of the source archive.
+Repeated sources replace the previous destination. Source group -1 clears
+the table before applying a wildcard; identity and disabled entries remove
+the mapping. Shared children follow updates and private children keep a copy.
+
+King's intro AIR 194 uses sprites in group 7400 backed by palette 7100,0;
+state -2 selects 7100,PalNo. The supplied archive has variants 1–7, not
+all 12. MYTH's projectile helpers 1001 and 1002 use AIR 1001, whose 7038
+artwork uses palette 0,68. The destination is 11111,0 and Trans overrides
+AIR addition with subtraction. Separate Projectile controllers are not
+implemented. Do not substitute the helper's whole sprite for a hitbox.
+
+Limits: the base costume selection remains separate from the script map.
+Helper remappal parameters use the creator's expression context. Palette
+depth differences, uncommon linked-source aliases, Trans edge cases, and
+full shared PalFX ownership need additional tests. No extension to hit
+sparks or projectile entities here. A missing destination keeps the
+existing colors. Retain the 0.4.39 preload bounds.

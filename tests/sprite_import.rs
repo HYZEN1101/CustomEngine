@@ -441,6 +441,27 @@ fn embedded_v2_palette_slots_remap_only_main_palette_and_resolve_links() {
     let info = palette::configure(&fixture.0, &manifest, &def, &mut file, None, || false).unwrap();
     assert_eq!(info.slots, vec![1, 2, 3]);
     assert_eq!(info.chosen, Some(3));
+    let mut bank = palette::load_bank(&fixture.0, &manifest, &def, &mut file, || false).unwrap();
+    assert!(bank.load_effects(&mut file, || true).is_err());
+    bank.load_effects(&mut file, || false).unwrap();
+    assert!(bank.effect_colors(Id(9, 9)).is_none());
+    let linked = bank.effect_colors(Id(1, 3)).unwrap();
+    let independent = bank.effect_colors(Id(2, 1)).unwrap();
+    let bitmap =
+        custom_engine::stage_scene::Bitmap::indexed(2, 1, (0, 0), vec![0, 1], vec![[255; 4]; 256])
+            .unwrap();
+    assert_eq!(
+        &bitmap.native_rgba(true, Some(linked))[4..],
+        &[1, 2, 3, 255]
+    );
+    assert_eq!(
+        &bitmap.native_rgba(true, Some(independent))[4..],
+        &[220, 33, 44, 255]
+    );
+    assert_eq!(bitmap.native_rgba(true, Some(linked))[3], 0);
+    assert_eq!(&bitmap.native_rgba(true, None)[4..], &[255; 4]);
+    let rgba = custom_engine::stage_scene::Bitmap::rgba(1, 1, (0, 0), vec![9, 8, 7, 255]).unwrap();
+    assert_eq!(rgba.native_rgba(true, Some(independent)), [9, 8, 7, 255]);
     let get = |f: &mut SpriteFile, id: Id| {
         let ImageData::Indexed(_, pal) = f.decode(f.find(id).unwrap()).unwrap().data else {
             panic!("expected indexed");

@@ -1,15 +1,10 @@
 # Custom Engine — maintainer handoff
 
-**Snapshot: 2026-12-30 · Custom Engine 0.4.38 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). The next task is PAL-01, King HY’s white effects, not another general combat rewrite.
+**Snapshot: 2026-12-30 · Custom Engine 0.4.40 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). Verify PAL-01 and FX-02 on Windows, then start the separate Projectile controller.
 
 ## Recover the right code first
 
-[Repository](https://github.com/HYZEN1101/CustomEngine). Do not assume a fresh checkout matches the user's local build. In the documentation workspace, local main was 43af56a (0.4.31), local/super-debug HEAD was 6b0a2a5 (0.4.37), and **0.4.38 was in the working tree**. These are local observations, not a claim about the current remote. The owner applied 0.4.38 and confirmed the flame fixes. This documentation does not bump the version.
-
-1. Inspect git status, git log -1, Cargo.toml, Cargo.lock and docs/CHANGELOG.md. Back up uncommitted and untracked work. Do not reset, clean or apply with rejects to force a mismatch.
-2. Already on 0.4.38? Skip all runtime patches. Confirm src/battle_ui.rs contains effect_transform and effect_sample and src/battle_stream.rs has the layered burst test. On a later build, reconcile changes instead of downgrading.
-3. Only for the exact clean 43af56a943d3e229e15d4d30d510f735fd6263c2 baseline: the accompanying custom-engine-v0.4.31-to-v0.4.38-recovery.patch contains the cumulative runtime changes, not these two documents. Use a separate branch/worktree. Do not stack it with incremental patches. Other starting versions need their matching patches or the owner's current source snapshot.
-4. Save a reviewed source checkpoint including Cargo.lock and tests, excluding game assets, private logs, local audit outputs, target and dist. The docs-only patch simply adds these two root files; skip it if they are already present.
+[Repository](https://github.com/HYZEN1101/CustomEngine). The owner pushed 0.4.38 including both Markdown files at 2e43a6e. Apply 0.4.39 to that baseline before the incremental 0.4.40 patch; it is not a remote push. Check git status, git log -1, Cargo.toml and docs/CHANGELOG.md before applying. Back up local work, do not force rejected hunks or stack the historical 0.4.31 recovery patch on this checkout. Do not distribute character files or private audit results.
 
 ## Build and run
 
@@ -74,12 +69,9 @@ All module names below are under src/. Shared immutable definitions and per-inst
 
 ## Open defects and next investigation
 
-**PAL-01:** King HY effects appear white. Explod remappal and the standalone controller are absent. White output is user-reported; the exact failing action and destination palette are not yet confirmed. Obtain the matching private character files, not the whole multi-gigabyte roster. The recovery patch includes no characters.
+**PAL-01 and FX-02:** Supplied King-HY and MYTH scripts use standalone RemapPal. Version 0.4.40 adds source-aware color selection and actor Trans. See docs/COMPATIBILITY-AUDIT.md for the exact destinations. The first 1,024 SFF2 records per archive are eligible. Inspect sprite_file.rs → preview_ui::sprite_bitmap → stage_scene::Bitmap.palette_source → state_runtime::PaletteMap → battle_ui.rs. Do not mutate shared palette buffers: native texture keys rely on stable palette identity.
 
-1. Start in state_runtime.rs: follow ownpal parsing, Explod creation from actor.palette and explod_palette_effect. Inspect omitted defaults versus explicit 0/1. Separate palette-index mapping from PalFX color transforms and Trans blending.
-2. In sprite_file.rs inspect named_palette, canonical_palette, embedded_character_palette and uses_character_palette. Resolve the authored group/index independently of playable color slots. Test linked entries and the actual SFF version.
-3. Follow battle_ui.rs into FighterAsset::action_pose_streamed in battle.rs. Check the recolor gate for effect-specific sprites. In battle_gpu.rs the cache key uses immutable palette addresses: do not mutate a shared buffer or recycle addresses beneath live textures. Compare CPU and native pixels.
-4. Use [TODO.md](TODO.md) for acceptance tests. Do not special-case King. Record differences between the original executable, reference projects and this implementation.
+For the local trace, extract the two character directories directly under the authorized content root’s chars directory. Set CE_COMPAT_ROOT to that root and run `cargo test --locked --test state_runtime local_king_myth_palette_traces -- --ignored --nocapture`. Recheck both intro colors, then MYTH's two projectile speeds. The moving effect is a helper. The authored two-tick Projectile instances are separate; their artwork and damage are still pending. New target for that work: 0.4.41.
 
 **Other limitations:** AILevel, NumProj, MoveReversed and InGuardDist currently return zero in the runtime dispatch. Visual helpers are not full combatants. Full KO/results, projectile contacts, 3D rotation and some palette ownership, stage-edge and timing behavior remain incomplete. Preview budgets can truncate large stages; cold archive indexing may still delay initial art. A prior cold pillar diagnostic missed the first ten ticks; the prefetched test does not guarantee cold playback. Treat historical performance figures as observations, not guarantees.
 
@@ -87,7 +79,8 @@ All module names below are under src/. Shared immutable definitions and per-inst
 
 - Historical local inventory: 248 named slots, 178 available, 70 unresolved; 24 empty and 16 unlisted grid positions. 226 stages listed, 219 available. Deleted characters intentionally leave stale select.def entries. Re-run before reporting current counts.
 - Historical 0.4.0 audit: 178 parsed, no failed or incomplete dependencies, 826 diagnostics. This was read-only parsing. Do not assume later script compatibility from that number.
-- Last recorded 0.4.38 Linux suite: 226 passed, 36 ignored by default. Eight optional Akuma gameplay tests passed separately. A prefetched local archive replay sampled four pillar actions over 90 ticks without missing or bridged samples. The owner confirmed the visible fixes on their setup. No independent Windows release certification is implied.
+- 0.4.40: the optional King/MYTH palette trace passed using both supplied archives. The separate local_king_normals_hit_and_hard_kick_stops test fails at the first hit-count assertion on both 0.4.39 and 0.4.40 with this King archive. Do not count this as a visual palette failure.
+- Last recorded 0.4.39 Linux suite: 227 passed, 36 ignored by default. Eight optional Akuma gameplay tests passed separately. A prefetched local archive replay sampled four pillar actions over 90 ticks without missing or bridged samples. The owner confirmed the visible fixes on their setup. No independent Windows release certification is implied.
 - Local character tests require exact relative paths. The King normals test checks combat, **not** PAL-01. Do not blindly enable every ignored test: some require SDL dummy drivers, codecs, other fighters or stage fixtures.
 
 ~~~powershell

@@ -304,14 +304,22 @@ pub(crate) fn sprite_bitmap(sprites: &mut SpriteFile, index: usize) -> Result<Bi
     let axis = sprites.axis(index).ok_or("Missing sprite axis")?;
     let image = sprites.decode(index)?;
     let (w, h) = (image.width, image.height);
-    match image.data {
+    let indexed = matches!(
+        &image.data,
+        ImageData::Indexed(..) | ImageData::IndexedPng(..)
+    );
+    let mut bitmap = match image.data {
         ImageData::Indexed(indices, palette) => Bitmap::indexed(w, h, axis, indices, palette),
         ImageData::IndexedPng(bytes, palette) => {
             Bitmap::indexed(w, h, axis, content_ui::png_indices(&bytes, w, h)?, palette)
         }
         ImageData::TruecolorPng(bytes) => Bitmap::rgba(w, h, axis, truecolor_png(&bytes, w, h)?),
         ImageData::Rgba(data) => Bitmap::rgba(w, h, axis, data),
+    }?;
+    if indexed {
+        bitmap.palette_source = sprites.palette_source(index);
     }
+    Ok(bitmap)
 }
 
 fn thumbnail(image: Image, kind: Kind) -> Result<Pixels, String> {

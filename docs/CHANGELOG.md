@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.40 — Standalone palette controllers and helper blending
+
+- Resolve RemapPal source/destination pairs at controller execution and keep the SFF source ID on each indexed battle image. Use immutable destination tables for both warm and streamed art.
+- Shared helpers and effects follow their owner's map; private ones snapshot it. Explicit Explod destinations still take precedence. Limit each map to eight entries and keep mirrored players independent.
+- Support per-tick Trans on actors and helpers, including subtraction overriding additive AIR frames. This does not implement separate Projectile hitboxes, contact, removal, or damage.
+
+## 0.4.39 — Private Explod palette destinations
+
+- Evaluate remappal on creation of character-local Explods with ownpal=1. Keep inherited and common effects separate. ModifyExplod does not reinitialize the private destination.
+- Look up SFF2 IDs independently from fighter selection slots; group 1 can also use loaded ACT slots. Limit battle-only preload to the first 1,024 records per archive. Invalid or missing destinations retain existing colors. No new work in roster previews.
+- Apply immutable colors to the shared CPU/native pose before blend, including independent indexed sprites. No standalone RemapPal controller yet. King HY visual reproduction is pending.
+
 ## 0.4.38 — Rotated effects and layered bursts
 
 - Keep Explod vertical texture mirroring separate from the authored turn.

@@ -4551,6 +4551,8 @@ anim=0
 type=Explod
 trigger1=time=0
 anim=F64
+ownpal=1
+remappal=42,10
 pos=8,-15
 postype=p1
 bindtime=-1
@@ -4567,7 +4569,11 @@ removetime=-2
     ))));
     tick(&mut m, &mut c, [0, 0]);
     assert_eq!(m.explods().len(), 2);
-    assert!(m.explods().iter().all(|e| e.common && e.action == 64));
+    assert!(
+        m.explods()
+            .iter()
+            .all(|e| e.common && e.action == 64 && e.remappal.is_none())
+    );
     assert_eq!(m.explods()[0].position, [-12., -15.]);
     for _ in 0..3 {
         tick(&mut m, &mut c, [0, 0]);
@@ -5202,5 +5208,206 @@ bindtime=-1
         assert_eq!(m.stats[0].push_ticks, 0);
         assert_eq!(m.actors[1].position, [0., 0.]);
         assert_eq!(m.explods()[0].position, [0., -50.]);
+    }
+}
+
+#[test]
+fn explod_remappal_is_private_and_evaluated_at_creation() {
+    use custom_engine::{scene::StageBlend, sprite_file::Id};
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+physics=N
+movetype=I
+anim=0
+[State 0, private]
+type=Explod
+trigger1=time=0
+id=31
+anim=201
+ownpal=1
+remappal=ifelse(time=0,42,9), 10+time
+trans=sub
+[State 0, inherited]
+type=Explod
+trigger1=time=0
+id=32
+anim=201
+ownpal=0
+remappal=42,11
+[State 0, snapshot]
+type=Explod
+trigger1=time=0
+id=33
+anim=201
+ownpal=1
+remappal=-1,0
+[State 0, second private]
+type=Explod
+trigger1=time=0
+id=34
+anim=201
+ownpal=1
+remappal=42,11
+[State 0, modify]
+type=ModifyExplod
+trigger1=time=1
+id=31
+remappal=42,99
+sprpriority=7
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build_with(
+        "[Begin Action 0]\n0,0,0,0,-1\n[Begin Action 201]\n0,1,0,0,-1",
+        [1., 1.],
+    );
+    for t in 0..2 {
+        tick(&mut m, &mut c, [0, 0]);
+        for owner in 0..2 {
+            let fx = |id| {
+                m.explods()
+                    .iter()
+                    .find(|x| x.owner == owner && x.id == id)
+                    .unwrap()
+            };
+            assert_eq!(fx(31).remappal, Some(Id(42, 10)));
+            assert_eq!(fx(31).blend, Some(StageBlend::Sub));
+            assert_eq!(fx(32).remappal, None);
+            assert_eq!(fx(33).remappal, None);
+            assert_eq!(fx(34).remappal, Some(Id(42, 11)));
+            if t == 1 {
+                assert_eq!(fx(31).priority, 7);
+            }
+        }
+    }
+}
+
+#[test]
+fn standalone_palettes_follow_or_snapshot_and_trans_expires() {
+    use custom_engine::{scene::StageBlend, sprite_file::Id};
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+anim=0
+physics=N
+[State 0, change]
+type=RemapPal
+trigger1=time<2
+source=7100,0
+dest=7100,palno+time
+[State 0, follow]
+type=Explod
+trigger1=time=0
+anim=201
+id=1
+ownpal=0
+[State 0, snapshot]
+type=Explod
+trigger1=time=0
+anim=201
+id=2
+ownpal=1
+[State 0, override]
+type=Trans
+trigger1=time=0
+trans=sub
+[State 0, reset]
+type=RemapPal
+trigger1=time=2
+source=-1,0
+dest=-1,0
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    m.actors[1].palette = 3;
+    for t in 0..3 {
+        tick(&mut m, &mut c, [0, 0]);
+        assert_eq!(m.actors[0].draw_blend, (t == 0).then_some(StageBlend::Sub));
+        assert_eq!(m.explods().len(), 4);
+        for x in m.explods() {
+            let start = if x.owner == 0 { 1 } else { 3 };
+            let expected = if x.id == 2 {
+                Some(Id(7100, start))
+            } else if t == 2 {
+                None
+            } else {
+                Some(Id(7100, start + t))
+            };
+            assert_eq!(x.mappings.lookup(Some(Id(7100, 0))), expected);
+            assert_eq!(x.mappings.lookup(Some(Id(7101, 0))), None);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires local King-HY and MYTH archives under CE_COMPAT_ROOT"]
+fn local_king_myth_palette_traces() {
+    use custom_engine::{
+        scene::StageBlend,
+        sprite_file::{Id, SpriteFile},
+    };
+    let root = PathBuf::from(std::env::var_os("CE_COMPAT_ROOT").unwrap());
+    let (base, mut c) = roster_pair("chars/King-HY/King-HY.def");
+    let mut king = LiveMatch::new_round(
+        base.programs.clone(),
+        [(-70., 0.), (70., 0.)],
+        [1, -1],
+        [1., 1.],
+        [0, 0],
+        [1, 2],
+        RoundTiming::default(),
+    );
+    let mut file = SpriteFile::open(&root.join("chars/King-HY/King.sff")).unwrap();
+    let colors = file.effect_palettes(|| false).unwrap();
+    let mut seen = [false; 2];
+    for _ in 0..180 {
+        tick(&mut king, &mut c, [0, 0]);
+        for x in king.explods().iter().filter(|x| x.action == 194) {
+            let src = file.palette_source(file.find(Id(7400, 0)).unwrap());
+            let d = Id(7100, 1 + x.owner as u16);
+            assert_eq!(
+                x.mappings.lookup(src),
+                Some(d),
+                "tick {}, source {src:?}",
+                king.tick
+            );
+            assert_ne!(colors[&d], colors[&src.unwrap()]);
+            seen[x.owner] = true;
+        }
+    }
+    assert_eq!(seen, [true, true], "{:?}", king.diagnostics);
+    let mut file = SpriteFile::open(&root.join("chars/MYTH/slender1.0.sff")).unwrap();
+    let src = file.palette_source(file.find(Id(7038, 0)).unwrap());
+    assert_eq!(src, Some(Id(0, 68)));
+    let colors = file.effect_palettes(|| false).unwrap();
+    assert_ne!(colors[&Id(11111, 0)], colors[&src.unwrap()]);
+    for (button, state) in [('x', 1001), ('y', 1002)] {
+        let (mut m, mut cmd) = roster_pair("chars/MYTH/MYTH.def");
+        for _ in 0..15 {
+            tick(&mut m, &mut cmd, [0, 0]);
+        }
+        player_input(&mut m, &mut cmd, 0, 1, 0);
+        player_input(&mut m, &mut cmd, 1, 0, button_bit(button));
+        let mut frames = 0;
+        for _ in 0..70 {
+            tick(&mut m, &mut cmd, [0, 0]);
+            for h in m
+                .helpers()
+                .filter(|h| h.actor.state == state && h.actor.time > 0)
+            {
+                assert_eq!(h.actor.mappings.lookup(src), Some(Id(11111, 0)));
+                assert_eq!(h.actor.draw_blend, Some(StageBlend::Sub));
+                assert_eq!(m.actors[0].mappings.lookup(src), None);
+                frames += 1;
+            }
+        }
+        assert!(
+            frames > 2,
+            "state {state}, frames {frames}, {:?}",
+            m.diagnostics
+        );
     }
 }

@@ -531,6 +531,43 @@ impl SpriteFile {
         }
     }
 
+    /// Absolute SFF2 palette destinations, independent of playable slots.
+    /// Resolve links via the same bounded reader as sprite decoding. Do not
+    /// consult the current character remap or modify the archive.
+    pub fn effect_palettes(
+        &mut self,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<BTreeMap<Id, Palette>, String> {
+        let mut out = BTreeMap::new();
+        // At most 1 MiB of RGBA tables per unique battle archive.
+        for index in 0..self.directory.palettes.len().min(1024) {
+            if cancelled() {
+                return Err("Cancelled".into());
+            }
+            let id = self.directory.palettes[index].id;
+            if !out.contains_key(&id)
+                && let Ok(colors) = self.raw_palette_v2(index)
+            {
+                out.insert(id, colors);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Original table identity, not the ID of a decoded color variant.
+    pub fn palette_source(&self, index: usize) -> Option<Id> {
+        if self.directory.major == 1 {
+            return self.uses_character_palette(index).then_some(Id(1, 1));
+        }
+        let selected = self.directory.records.get(index)?;
+        let source = self.source(index).ok()?;
+        let slot = selected
+            .palette
+            .filter(|&p| p != usize::from(u16::MAX))
+            .or(source.palette)?;
+        Some(self.directory.palettes.get(slot)?.id)
+    }
+
     pub fn embedded_character_palette(&mut self, slot: u16) -> Result<Option<Palette>, String> {
         let Some(index) = self.named_palette(slot) else {
             return Ok(None);

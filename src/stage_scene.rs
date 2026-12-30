@@ -390,6 +390,7 @@ enum BitmapData {
 }
 static NEXT_BITMAP_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Bitmap {
+    pub palette_source: Option<crate::sprite_file::Id>,
     identity: u64,
     w: u32,
     h: u32,
@@ -408,6 +409,7 @@ impl Bitmap {
             return Err("Invalid indexed stage bitmap".into());
         }
         Ok(Self {
+            palette_source: None,
             identity: NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed),
             w,
             h,
@@ -420,6 +422,7 @@ impl Bitmap {
             return Err("Invalid RGBA stage bitmap".into());
         }
         Ok(Self {
+            palette_source: None,
             identity: NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed),
             w,
             h,

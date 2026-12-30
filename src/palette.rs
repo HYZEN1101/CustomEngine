@@ -2,7 +2,7 @@
 //! opens palette files; ordinary portraits and stages retain authored colors.
 use crate::{
     catalog::{Def, read_bounded, resolve},
-    sprite_file::SpriteFile,
+    sprite_file::{Id, SpriteFile},
 };
 use std::{collections::BTreeMap, path::Path};
 
@@ -33,6 +33,7 @@ pub fn parse_act(bytes: &[u8]) -> Result<Vec<[u8; 4]>, String> {
 pub struct PaletteBank {
     pub info: PaletteInfo,
     options: BTreeMap<u16, Vec<[u8; 4]>>,
+    effects: BTreeMap<Id, Vec<[u8; 4]>>,
 }
 impl PaletteBank {
     pub fn chosen(&self, requested: Option<u16>) -> Option<u16> {
@@ -45,8 +46,34 @@ impl PaletteBank {
             .get(&self.chosen(requested)?)
             .map(Vec::as_slice)
     }
+    /// Loaded once by the battle worker, not by roster preview jobs.
+    pub fn load_effects(
+        &mut self,
+        sprites: &mut SpriteFile,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        self.effects = sprites.effect_palettes(cancelled)?;
+        Ok(())
+    }
+    /// No fallback to the selected player slot on an invalid explicit ID.
+    pub fn effect_colors(&self, id: Id) -> Option<&[[u8; 4]]> {
+        self.effects
+            .get(&id)
+            .or_else(|| {
+                if id.0 == 1 {
+                    self.options.get(&id.1)
+                } else {
+                    None
+                }
+            })
+            .map(Vec::as_slice)
+    }
     pub fn bytes(&self) -> usize {
-        self.options.values().map(|c| c.capacity() * 4).sum()
+        self.options
+            .values()
+            .chain(self.effects.values())
+            .map(|c| c.capacity() * 4)
+            .sum()
     }
 }
 pub fn configure(
@@ -121,6 +148,7 @@ pub fn load_bank(
             default,
         },
         options,
+        effects: BTreeMap::new(),
     })
 }
 

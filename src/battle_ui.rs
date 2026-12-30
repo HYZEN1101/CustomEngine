@@ -115,7 +115,8 @@ fn load_fighter(
     let geometry = FighterGeometry::parse(prepared.definition(), constants.as_ref());
     let candidates = prepared.battle_candidates(root, cancel)?;
     let (mut sprites, _) = prepared.open(Some(archives))?;
-    let palette = load_bank(root, path, prepared.definition(), &mut sprites, cancel)?;
+    let mut palette = load_bank(root, path, prepared.definition(), &mut sprites, cancel)?;
+    palette.load_effects(&mut sprites, cancel)?;
     let mut errors = Vec::new();
     for (action, timeline) in candidates {
         if cancel() {
@@ -539,6 +540,7 @@ pub struct Workbench<'a> {
     live: Option<LiveMatch>,
     live_diagnostics: usize,
     last_states: [i32; 2],
+    missing_palettes: std::collections::BTreeSet<(usize, Id)>,
     live_logged_actions: std::collections::BTreeSet<(usize, i32)>,
     command_focused: bool,
     clock: FixedClock,
@@ -610,6 +612,7 @@ impl<'a> Workbench<'a> {
             live: None,
             live_diagnostics: 0,
             last_states: [0; 2],
+            missing_palettes: Default::default(),
             live_logged_actions: Default::default(),
             command_focused: true,
             clock: FixedClock::default(),
@@ -1316,6 +1319,7 @@ impl<'a> Workbench<'a> {
                             if live.darken_owner().is_some_and(|owner| owner != i) {
                                 pose.brightness = 128;
                             }
+                            apply_actor_palette(&mut pose, actor, f);
                             pose.color_fx = actor.palette_effect();
                             (actor.sprpriority, pose)
                         });
@@ -1373,6 +1377,7 @@ impl<'a> Workbench<'a> {
                     if live.darken_owner().is_some_and(|owner| owner != i) {
                         pose.brightness = 128;
                     }
+                    apply_actor_palette(&mut pose, actor, &a.fighters[i]);
                     pose.color_fx = actor.palette_effect();
                     ordered.push((actor.sprpriority, pose));
                 }
@@ -1455,6 +1460,20 @@ impl<'a> Workbench<'a> {
                     }
                     if let Some(blend) = effect.blend {
                         pose.frame.stage_blend = Some(blend);
+                    }
+                    // Override even independent indexed artwork, on both warm
+                    // and streamed paths. Truecolor pixels ignore palettes.
+                    if let Some(id) = effect
+                        .remappal
+                        .or_else(|| effect.mappings.lookup(pose.bitmap.palette_source))
+                    {
+                        if let Some(colors) = a.fighters[i].palette.effect_colors(id) {
+                            pose.palette = Some(colors);
+                        } else if self.missing_palettes.len() < 32
+                            && self.missing_palettes.insert((i, id))
+                        {
+                            log.info(format!("P{} Explod {}: unavailable RemapPal {},{}; keeping original colors",i+1,effect.action,id.0,id.1));
+                        }
                     }
                     pose.ontop = effect.ontop;
                     pose.angle = turn;
@@ -1857,6 +1876,21 @@ fn label(canvas: &mut WindowCanvas, x: f32, y: f32, s: &str, max: usize) -> Resu
     canvas
         .draw_debug_text(&s, FPoint::new(x, y))
         .map_err(|e| e.to_string())
+}
+
+fn apply_actor_palette<'a>(
+    pose: &mut custom_engine::stage_scene::WorldSprite<'a>,
+    actor: &custom_engine::state_runtime::Actor,
+    fighter: &'a FighterAsset,
+) {
+    if let Some(id) = actor.mappings.lookup(pose.bitmap.palette_source)
+        && let Some(colors) = fighter.palette.effect_colors(id)
+    {
+        pose.palette = Some(colors);
+    }
+    if let Some(mode) = actor.draw_blend {
+        pose.frame.stage_blend = Some(mode);
+    }
 }
 
 // VFacing reflects the source around the SFF axis above. It must not
