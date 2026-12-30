@@ -1,10 +1,10 @@
 # Custom Engine — maintainer handoff
 
-**Snapshot: 2026-12-30 · Custom Engine 0.4.40 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). Verify PAL-01 and FX-02 on Windows, then start the separate Projectile controller.
+**Snapshot: 2026-12-30 · Custom Engine 0.4.41 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). King colors confirmed by user. Verify MYTH visual layering on Windows, then implement projectile combat.
 
 ## Recover the right code first
 
-[Repository](https://github.com/HYZEN1101/CustomEngine). The owner pushed 0.4.38 including both Markdown files at 2e43a6e. Apply 0.4.39 to that baseline before the incremental 0.4.40 patch; it is not a remote push. Check git status, git log -1, Cargo.toml and docs/CHANGELOG.md before applying. Back up local work, do not force rejected hunks or stack the historical 0.4.31 recovery patch on this checkout. Do not distribute character files or private audit results.
+[Repository](https://github.com/HYZEN1101/CustomEngine). The owner pushed 0.4.38 including both Markdown files at 2e43a6e. Apply 0.4.39 to that baseline before the incremental 0.4.40 and 0.4.41 patches; these are not remote pushes. Check git status, git log -1, Cargo.toml and docs/CHANGELOG.md before applying. Back up local work, do not force rejected hunks or stack the historical 0.4.31 recovery patch on this checkout. Do not distribute character files or private audit results.
 
 ## Build and run
 
@@ -71,7 +71,7 @@ All module names below are under src/. Shared immutable definitions and per-inst
 
 **PAL-01 and FX-02:** Supplied King-HY and MYTH scripts use standalone RemapPal. Version 0.4.40 adds source-aware color selection and actor Trans. See docs/COMPATIBILITY-AUDIT.md for the exact destinations. The first 1,024 SFF2 records per archive are eligible. Inspect sprite_file.rs → preview_ui::sprite_bitmap → stage_scene::Bitmap.palette_source → state_runtime::PaletteMap → battle_ui.rs. Do not mutate shared palette buffers: native texture keys rely on stable palette identity.
 
-For the local trace, extract the two character directories directly under the authorized content root’s chars directory. Set CE_COMPAT_ROOT to that root and run `cargo test --locked --test state_runtime local_king_myth_palette_traces -- --ignored --nocapture`. Recheck both intro colors, then MYTH's two projectile speeds. The moving effect is a helper. The authored two-tick Projectile instances are separate; their artwork and damage are still pending. New target for that work: 0.4.41.
+For the local trace, extract the two character directories directly under the authorized content root’s chars directory. Set CE_COMPAT_ROOT to that root and run `cargo test --locked --test state_runtime local_king_myth_palette_traces -- --ignored --nocapture`. Recheck both intro colors, then MYTH's two projectile speeds. The moving effect is a helper. The authored two-tick Projectile instances are separate; 0.4.41 adds their artwork in an independent bounded pool; damage, hit/guard/cancel events and exact bounds remain pending. The fast move uses a deliberately blank AIR action. Do not substitute an arbitrary colored sprite.
 
 **Other limitations:** AILevel, NumProj, MoveReversed and InGuardDist currently return zero in the runtime dispatch. Visual helpers are not full combatants. Full KO/results, projectile contacts, 3D rotation and some palette ownership, stage-edge and timing behavior remain incomplete. Preview budgets can truncate large stages; cold archive indexing may still delay initial art. A prior cold pillar diagnostic missed the first ten ticks; the prefetched test does not guarantee cold playback. Treat historical performance figures as observations, not guarantees.
 

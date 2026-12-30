@@ -497,6 +497,266 @@ impl ExplodPlan {
         })
     }
 }
+// Projectile artwork is a root-owned entity, not an Explod or a helper.
+// Combat contacts and projectile cancellation are a separate compatibility milestone.
+#[derive(Debug)]
+struct ProjectilePlan {
+    action: Param,
+    remove_action: Option<Param>,
+    id: Option<Param>,
+    duration: Option<Param>,
+    priority: Option<Param>,
+    ownpal: Option<Param>,
+    remappal: [Option<Param>; 2],
+    offset: [Option<Param>; 2],
+    velocity: [Option<Param>; 2],
+    acceleration: [Option<Param>; 2],
+    multiplier: [Option<Param>; 2],
+    scale: [Option<Param>; 2],
+    remove_velocity: [Option<Param>; 2],
+    pause_move: [Option<Param>; 2],
+    anchor: ExplodAnchor,
+}
+impl ProjectilePlan {
+    fn parse<'a>(
+        get: impl Fn(&'static str) -> Option<&'a str>,
+        params: &mut Params,
+    ) -> Result<Self> {
+        let anchor = match get("postype")
+            .unwrap_or("p1")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "p1" => ExplodAnchor::Owner,
+            "p2" => ExplodAnchor::Enemy,
+            "none" => ExplodAnchor::World,
+            _ => return Err(err("Unsupported Projectile postype")),
+        };
+        let remappal = hit_pair(get("remappal"), params)?;
+        let offset = hit_pair(get("offset"), params)?;
+        let velocity = hit_pair(get("velocity"), params)?;
+        let acceleration = hit_pair(get("accel"), params)?;
+        let multiplier = hit_pair(get("velmul"), params)?;
+        let scale = hit_pair(get("projscale"), params)?;
+        let remove_velocity = hit_pair(get("remvelocity"), params)?;
+        let mut opt = |key| {
+            get(key)
+                .map(|v| params.controller_param(key, v))
+                .transpose()
+        };
+        Ok(Self {
+            action: opt("projanim")?.ok_or_else(|| err("Missing Projectile projanim"))?,
+            remove_action: if get("projremanim").is_some() {
+                opt("projremanim")?
+            } else {
+                opt("projhitanim")?
+            },
+            id: opt("projid")?,
+            duration: opt("projremovetime")?,
+            priority: opt("projsprpriority")?,
+            ownpal: opt("ownpal")?,
+            remappal,
+            offset,
+            velocity,
+            acceleration,
+            multiplier,
+            scale,
+            remove_velocity,
+            anchor,
+            pause_move: [opt("pausemovetime")?, opt("supermovetime")?],
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ProjectileVisual {
+    pub owner: usize,
+    pub id: i32,
+    pub action: i32,
+    pub frame_time: u64,
+    pub age: u64,
+    pub position: [f64; 2],
+    pub facing: i8,
+    pub scale: [f64; 2],
+    pub priority: i32,
+    pub palette: u16,
+    pub mappings: PaletteMap,
+    pub ownpal: bool,
+    velocity: [f64; 2],
+    acceleration: [f64; 2],
+    multiplier: [f64; 2],
+    duration: i32,
+    remove_action: i32,
+    remove_velocity: [f64; 2],
+    removing: bool,
+    pause_move: [i32; 2],
+}
+fn execute_projectile(
+    plan: &ProjectilePlan,
+    p: &RuntimeProgram,
+    e: &mut Evaluator,
+    c: &mut LiveContext<'_>,
+    emitter: usize,
+) -> Result<()> {
+    if c.initializing {
+        return Ok(());
+    }
+    let root = c.actors.root(emitter);
+    if c.projectiles.len() >= 128 || c.projectiles.iter().filter(|x| x.owner == root).count() >= 64
+    {
+        return Ok(());
+    }
+    let mut num = |param: Option<Param>, default: f64| -> Result<f64> {
+        param
+            .map(|id| {
+                p.params
+                    .eval(id, e, c, emitter as u32)
+                    .and_then(|v| v.number())
+            })
+            .transpose()
+            .map(|v| v.unwrap_or(default))
+    };
+    let action = num(Some(plan.action), -1.)? as i32;
+    let remove_action = num(plan.remove_action, -1.)? as i32;
+    let duration = match num(plan.duration, -1.)? as i32 {
+        n if n < -1 => 1,
+        n => n,
+    };
+    let id = (num(plan.id, 0.)? as i32).max(0);
+    let priority = num(plan.priority, 3.)? as i32;
+    let ownpal = num(plan.ownpal, 0.)? != 0.;
+    let remap = [
+        num(plan.remappal[0], -1.)? as i32,
+        num(plan.remappal[1], 0.)? as i32,
+    ];
+    let pause_move = [
+        num(plan.pause_move[0], 0.)? as i32,
+        num(plan.pause_move[1], 0.)? as i32,
+    ];
+    let mut pair = |params: [Option<Param>; 2], default: f64| -> Result<[f64; 2]> {
+        Ok([num(params[0], default)?, num(params[1], default)?])
+    };
+    let offset = pair(plan.offset, 0.)?;
+    let velocity = pair(plan.velocity, 0.)?;
+    let acceleration = pair(plan.acceleration, 0.)?;
+    let multiplier = pair(plan.multiplier, 1.)?;
+    let remove_velocity = pair(plan.remove_velocity, 0.)?;
+    let scale = pair(plan.scale, 1.)?.map(|v| v.clamp(-64., 64.));
+    if action >= 0 {
+        animation_offset(&c.programs[root], action, 1)?;
+    }
+    let emitter_facing = c.actors[emitter].facing;
+    let (origin, facing) = match plan.anchor {
+        ExplodAnchor::Enemy => (
+            c.actors[1 - root].position.map(|x| x * c.scales[1 - root]),
+            emitter_facing,
+        ),
+        ExplodAnchor::World => ([0., 0.], emitter_facing),
+        _ => (
+            c.actors[emitter].position.map(|x| x * c.scales[root]),
+            emitter_facing,
+        ),
+    };
+    let state_scale = c.scales[c.actors[emitter].state_owner];
+    let world = |v: [f64; 2]| {
+        [
+            bounded(v[0] * state_scale * f64::from(facing)),
+            bounded(v[1] * state_scale),
+        ]
+    };
+    let offset = world(offset);
+    // Legacy Projectile_Fire uses the root's shared map by default;
+    // a private palette snapshots the firing entity instead.
+    let mappings = if ownpal {
+        c.actors[emitter].mappings.fork(true)
+    } else {
+        c.actors[root].mappings.clone()
+    };
+    if ownpal && let Some(dest) = palette_id(remap[0], remap[1])? {
+        mappings.set(None, Some(dest))?;
+    }
+    c.projectiles.push(ProjectileVisual {
+        owner: root,
+        id,
+        action,
+        frame_time: 0,
+        age: 0,
+        position: [
+            bounded(origin[0] + offset[0]),
+            bounded(origin[1] + offset[1]),
+        ],
+        facing,
+        scale,
+        priority,
+        palette: c.actors[root].palette,
+        mappings,
+        ownpal,
+        velocity: world(velocity),
+        acceleration: world(acceleration),
+        multiplier,
+        duration,
+        remove_action,
+        remove_velocity: world(remove_velocity),
+        removing: false,
+        pause_move,
+    });
+    Ok(())
+}
+fn advance_projectiles(
+    projectiles: &mut Vec<ProjectileVisual>,
+    programs: &[Arc<RuntimeProgram>; 2],
+    active: Option<usize>,
+    bounds: (f64, f64),
+) {
+    projectiles.retain_mut(|x| {
+        if let Some(k) = active {
+            if x.pause_move[k] == 0 {
+                return true;
+            }
+            if x.pause_move[k] > 0 {
+                x.pause_move[k] -= 1;
+            }
+        }
+        x.age = x.age.saturating_add(1);
+        x.frame_time = x.frame_time.saturating_add(1);
+        let finished = programs[x.owner]
+            .action(x.action)
+            .and_then(|a| a.finite_duration())
+            .is_some_and(|n| x.frame_time >= n.max(1));
+        let expired = if x.removing {
+            finished || x.age >= 600
+        } else {
+            (x.duration >= 0 && x.age >= x.duration.max(1) as u64)
+                || x.position[0] < bounds.0 - 320.
+                || x.position[0] > bounds.1 + 320.
+                || x.position[1].abs() > 2048.
+        };
+        if expired {
+            if !x.removing
+                && x.remove_action >= 0
+                && programs[x.owner].action(x.remove_action).is_some()
+            {
+                x.removing = true;
+                x.action = x.remove_action;
+                x.frame_time = 0;
+                x.age = 0;
+                x.velocity = x.remove_velocity;
+                x.acceleration = [0.; 2];
+                x.multiplier = [1.; 2];
+            } else {
+                return false;
+            }
+        }
+        for axis in 0..2 {
+            x.position[axis] = bounded(x.position[axis] + x.velocity[axis]);
+            x.velocity[axis] =
+                bounded((x.velocity[axis] + x.acceleration[axis]) * x.multiplier[axis]);
+        }
+        true
+    });
+}
+
 #[derive(Debug)]
 pub struct Explod {
     pub common: bool,
@@ -1050,6 +1310,7 @@ enum Op {
     Gravity,
     HitDef(Box<HitPlan>),
     Explod(Box<ExplodPlan>, bool),
+    Projectile(Box<ProjectilePlan>),
     RemoveExplod(Option<Param>),
     ExplodBindTime(Option<Param>, Param),
     SprPriority(Param),
@@ -1543,6 +1804,9 @@ impl RuntimeProgram {
                             optional("value")?,
                             hit_pair(get("scale"), &mut p.params)?,
                         ),
+                        "projectile" => {
+                            Op::Projectile(Box::new(ProjectilePlan::parse(get, &mut p.params)?))
+                        }
                         "explod" | "modifyexplod" => Op::Explod(
                             Box::new(ExplodPlan::parse(get, &mut p.params, ty == "modifyexplod")?),
                             ty == "modifyexplod",
@@ -2026,6 +2290,7 @@ impl RuntimeProgram {
         for &index in &state.controllers {
             let reference = match &self.controllers[index].op {
                 Op::Explod(plan, false) => plan.action.map(|id| (plan.common, id)),
+                Op::Projectile(plan) => Some((false, plan.action)),
                 Op::Pause(plan) => plan.anim,
                 _ => None,
             };
@@ -2500,6 +2765,7 @@ struct LiveContext<'a> {
     edge_bounds: (f64, f64),
     sound_events: &'a mut Vec<SoundEvent>,
     explods: &'a mut Vec<Explod>,
+    projectiles: &'a mut Vec<ProjectileVisual>,
     common_effects: &'a BTreeMap<i32, Animation>,
     pause: &'a mut PauseClock,
     hit_sparks: &'a mut Vec<HitSpark>,
@@ -4347,6 +4613,7 @@ fn execute(
                 }
             }
         }
+        Op::Projectile(plan) => execute_projectile(plan, p, e, c, i)?,
         Op::Explod(plan, modify) => execute_explod(plan, *modify, p, e, c, i)?,
         Op::RemoveExplod(id) => {
             let id = id
@@ -4592,6 +4859,7 @@ pub struct LiveMatch {
     camera_center: f64,
     sound_events: Vec<SoundEvent>,
     explods: Vec<Explod>,
+    projectiles: Vec<ProjectileVisual>,
     hit_sparks: Vec<HitSpark>,
     common_sparks: Arc<BTreeMap<i32, Animation>>,
     pause: PauseClock,
@@ -4702,6 +4970,7 @@ impl LiveMatch {
             camera_center: 0.,
             sound_events: Vec::new(),
             explods: Vec::new(),
+            projectiles: Vec::new(),
             hit_sparks: Vec::new(),
             common_sparks: Arc::new(BTreeMap::new()),
             pause: PauseClock::default(),
@@ -4732,6 +5001,7 @@ impl LiveMatch {
                 edge_bounds: m.bounds,
                 sound_events: &mut m.sound_events,
                 explods: &mut m.explods,
+                projectiles: &mut m.projectiles,
                 common_effects: &m.common_sparks,
                 pause: &mut m.pause,
                 hit_sparks: &mut m.hit_sparks,
@@ -4860,6 +5130,7 @@ impl LiveMatch {
                     edge_bounds,
                     sound_events: &mut self.sound_events,
                     explods: &mut self.explods,
+                    projectiles: &mut self.projectiles,
                     common_effects: &self.common_sparks,
                     pause: &mut self.pause,
                     hit_sparks: &mut self.hit_sparks,
@@ -5262,6 +5533,7 @@ impl LiveMatch {
                 edge_bounds,
                 sound_events: &mut self.sound_events,
                 explods: &mut self.explods,
+                projectiles: &mut self.projectiles,
                 common_effects: &self.common_sparks,
                 pause: &mut self.pause,
                 hit_sparks: &mut self.hit_sparks,
@@ -5449,6 +5721,7 @@ impl LiveMatch {
                 edge_bounds,
                 sound_events: &mut self.sound_events,
                 explods: &mut self.explods,
+                projectiles: &mut self.projectiles,
                 common_effects: &self.common_sparks,
                 pause: &mut self.pause,
                 hit_sparks: &mut self.hit_sparks,
@@ -5591,6 +5864,9 @@ impl LiveMatch {
                 .unwrap_or_default()
         }
     }
+    pub fn projectiles(&self) -> &[ProjectileVisual] {
+        &self.projectiles
+    }
     pub fn explods(&self) -> &[Explod] {
         &self.explods
     }
@@ -5683,6 +5959,12 @@ impl LiveMatch {
         let frozen: [bool; 2] = self.actors.each_ref().map(|a| self.pause.frozen(a));
         let edge_bounds = self.trigger_edges();
         let paused = std::array::from_fn(|i| self.actors[i].combat.pause > 0);
+        advance_projectiles(
+            &mut self.projectiles,
+            &self.programs,
+            self.pause.active,
+            self.bounds,
+        );
         advance_explods(
             &mut self.explods,
             &self.programs,
@@ -5754,6 +6036,7 @@ impl LiveMatch {
                 edge_bounds,
                 sound_events: &mut self.sound_events,
                 explods: &mut self.explods,
+                projectiles: &mut self.projectiles,
                 common_effects: &self.common_sparks,
                 pause: &mut self.pause,
                 hit_sparks: &mut self.hit_sparks,

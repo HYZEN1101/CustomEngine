@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.41 — Projectile visual foundation
+
+- Add a bounded standalone projectile visual pool with authored AIR, facing, priority, movement, lifetime, removal animation and pause allowance. It is separate from Explods and helpers.
+- Shared projectile palettes use the originating root; ownpal snapshots the emitting entity. Preserve AIR blending rather than inheriting helper Trans. Pre-request standalone projectile frames and draw through the shared CPU/native sprite path.
+- MYTH slow state 1001 has an additive two-tick projectile over a subtractive helper. Fast state 1002 uses a blank projectile action; do not invent an overlay. Hit/guard/cancel events, exact bounds and combat queries remain unimplemented. King colors confirmed by user on 0.4.40.
+
 ## 0.4.40 — Standalone palette controllers and helper blending
 
 - Resolve RemapPal source/destination pairs at controller execution and keep the SFF source ID on each indexed battle image. Use immutable destination tables for both warm and streamed art.

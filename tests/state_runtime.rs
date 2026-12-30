@@ -5392,8 +5392,30 @@ fn local_king_myth_palette_traces() {
         player_input(&mut m, &mut cmd, 0, 1, 0);
         player_input(&mut m, &mut cmd, 1, 0, button_bit(button));
         let mut frames = 0;
+        let mut projectile_frames = 0;
         for _ in 0..70 {
             tick(&mut m, &mut cmd, [0, 0]);
+            for x in m
+                .projectiles()
+                .iter()
+                .filter(|x| x.owner == 0 && x.id == 1000)
+            {
+                assert_eq!(x.action, if state == 1001 { 1001 } else { 1005 });
+                assert_eq!(x.mappings.lookup(src), None);
+                assert_eq!(x.priority, 10);
+                assert!(x.age < 2);
+                let frame = m.programs[0]
+                    .action(x.action)
+                    .unwrap()
+                    .frame_at(x.frame_time);
+                if state == 1001 {
+                    assert!(frame.sprite.is_some());
+                    assert!(matches!(frame.stage_blend, Some(StageBlend::Add(..))));
+                } else {
+                    assert!(frame.sprite.is_none());
+                }
+                projectile_frames += 1;
+            }
             for h in m
                 .helpers()
                 .filter(|h| h.actor.state == state && h.actor.time > 0)
@@ -5405,9 +5427,90 @@ fn local_king_myth_palette_traces() {
             }
         }
         assert!(
-            frames > 2,
-            "state {state}, frames {frames}, {:?}",
+            frames > 2 && projectile_frames > 2,
+            "state {state}, helper frames {frames}, projectile frames {projectile_frames}, {:?}",
             m.diagnostics
         );
     }
+}
+
+#[test]
+fn projectile_visuals_use_root_map_and_survive_emitter_independently() {
+    use custom_engine::sprite_file::Id;
+    let f = Fixture::new(
+        r#"
+[Statedef 0]
+type=S
+physics=N
+anim=0
+[State 0, spawn]
+type=Helper
+trigger1=time=0
+id=100
+stateno=100
+ownpal=1
+[State 0, change root map]
+type=RemapPal
+trigger1=time=2
+source=0,68
+dest=4,2
+[Statedef 100]
+type=S
+physics=N
+anim=0
+[State 100, private map]
+type=RemapPal
+trigger1=time=0
+source=0,68
+dest=9,9
+[State 100, shared projectile]
+type=Projectile
+trigger1=time=0
+projid=7
+projanim=200
+projremovetime=3
+velocity=2,0
+projsprpriority=10
+[State 100, private projectile]
+type=Projectile
+trigger1=time=0
+projid=8
+projanim=200
+projremovetime=3
+ownpal=1
+[State 100, disappear]
+type=DestroySelf
+trigger1=time=1
+"#,
+        "",
+    );
+    let (mut m, mut c) = f.build();
+    let mut seen = false;
+    let mut changed = false;
+    let mut starts = [None; 2];
+    for _ in 0..10 {
+        tick(&mut m, &mut c, [0, 0]);
+        assert!(m.explods().is_empty());
+        for x in m.projectiles() {
+            seen = true;
+            let source = Some(Id(0, 68));
+            if x.id == 8 {
+                assert_eq!(x.mappings.lookup(source), Some(Id(9, 9)));
+            } else {
+                assert_eq!(x.priority, 10);
+                assert_eq!(
+                    x.mappings.lookup(source),
+                    m.actors[x.owner].mappings.lookup(source)
+                );
+                changed |= x.mappings.lookup(source) == Some(Id(4, 2));
+                let start = *starts[x.owner].get_or_insert(x.position[0]);
+                assert_eq!(
+                    x.position[0],
+                    start + 2. * f64::from(x.facing) * x.age as f64
+                );
+            }
+        }
+    }
+    assert!(seen && changed, "{:?}", m.diagnostics);
+    assert!(m.projectiles().is_empty());
 }

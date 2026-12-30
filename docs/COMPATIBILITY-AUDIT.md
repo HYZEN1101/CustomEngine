@@ -148,3 +148,12 @@ depth differences, uncommon linked-source aliases, Trans edge cases, and
 full shared PalFX ownership need additional tests. No extension to hit
 sparks or projectile entities here. A missing destination keeps the
 existing colors. Retain the 0.4.39 preload bounds.
+
+
+## 0.4.41 — Projectile visuals (partial)
+
+Unleashed cc94cfe, sctrl.c Projectile_Fire and playerstate.c Projectiles_UpdateDraw: default shared projectile remap/PalFX belong to the root that owns the projectile list, even when a helper emits it. Private palette snapshots come from the emitter or explicit destination. Projectile drawing uses its own AIR, velocity and sprite priority; it does not copy helper Trans. Ikemen-GO f8e28b2 compiler_functions.go also models Projectile separately from Explod and Helper. This Rust implementation follows the legacy root palette rule rather than assuming both references have identical semantics.
+
+The supplied MYTH DEF uses AI/Oswald_XI.air. specialNEW.cns state 1001 spawns action 1001 every four ticks with lifetime two and priority ten. The helper uses private white destination 11111,0 and subtraction, while the projectile uses original red palette 0,68 and additive AIR. State 1002 fires action 1005, which contains a blank frame: this is not a missing texture. No character-specific logic or sprite substitution was introduced.
+
+Current limits: visual lifecycle only, bounded pool and conservative stage/height bounds; no hit/guard/clash resolution, hit animations, contact history or NumProj* integration. Full parity requires those next, along with pause, bounds, coordinate and scale validation. Windows visual comparison remains necessary.

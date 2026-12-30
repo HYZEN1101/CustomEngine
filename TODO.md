@@ -1,10 +1,10 @@
 # Custom Engine — development queue
 
-**Baseline: 0.4.40 · 2026-12-30 · Next: verify colors on Windows and implement projectile entities.** See [HANDOFF.md](HANDOFF.md) for setup, source map, evidence and release steps. Version numbers below are planning targets, not shipped releases. Split work rather than claiming compatibility early.
+**Baseline: 0.4.41 · 2026-12-30 · Next: verify MYTH projectile layering on Windows and implement projectile combat.** See [HANDOFF.md](HANDOFF.md) for setup, source map, evidence and release steps. Version numbers below are planning targets, not shipped releases. Split work rather than claiming compatibility early.
 
 ## P0 · 0.4.39–40 — Palette ownership and RemapPal
 
-**PAL-01 / FX-02:** King HY white effects and MYTH projectile appearance. 0.4.39 alone was insufficient: both characters use standalone RemapPal. Visual acceptance pending.
+**PAL-01 / FX-02:** King HY white effects and MYTH projectile appearance. 0.4.39 alone was insufficient: both characters use standalone RemapPal. King colors confirmed by user on 0.4.40; MYTH layering acceptance pending.
 
 - [x] Inspect both supplied DEF/CNS/AIR/SFF sets and the three recordings. See docs/COMPATIBILITY-AUDIT.md for exact palette IDs.
 - [x] Implement bounded actor remaps, live vs private helper and Explod maps, and actor Trans subtraction.
@@ -24,7 +24,9 @@
 
 ### 0.4.41 — Standalone projectiles
 
-- [ ] Implement bounded projectile instances: owner, IDs, spawn transform, velocity, acceleration, lifetime, off-screen removal, hit/cancel/removal animations and pause handling.
+- [x] Implement bounded projectile artwork instances, owner, IDs, spawn transform, velocity, acceleration, lifetime, authored removal animation and shared/private palette rules.
+- [ ] Complete exact projectile stage/screen/height bounds, pause scheduling, hit/cancel animations, projremove, projhits and projpriority. Current visual pool uses conservative bounds, no hits.
+- [ ] Confirm MYTH slow down-forward + X shows additive color over black; fast down-forward + Y stays faithful to authored blank collision animation. Recheck both renderers.
 - [ ] Integrate hit, guard, cancellation and contact history with the combat runtime. Wire NumProj, NumProjID and relevant projectile event/time queries to real instances.
 - [ ] Pass miss, hit, guard, projectile clash, repeated ID, mirror match, pause and cleanup traces. Preserve existing AP-class direct HitDefs.
 
