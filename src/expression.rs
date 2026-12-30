@@ -926,12 +926,15 @@ impl Evaluator {
         self.random_below(1000) as i32
     }
     pub(crate) fn random_below(&mut self, upper: u32) -> u32 {
+        self.random_span(u64::from(upper.max(1))) as u32
+    }
+    pub(crate) fn random_span(&mut self, upper: u64) -> u64 {
         // SplitMix64: fixed integer operations, independent of platform.
         self.random = self.random.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.random;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        ((z ^ (z >> 31)) % u64::from(upper.max(1))) as u32
+        (z ^ (z >> 31)) % upper.max(1)
     }
     pub fn eval(
         &mut self,

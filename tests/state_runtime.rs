@@ -5952,3 +5952,195 @@ fn local_good_man_projectile_variants() {
         );
     }
 }
+
+#[test]
+fn varrandom_ranges_and_helper_screenbound_are_deterministic() {
+    let cns = r#"
+[Statedef 0]
+type=S
+physics=N
+anim=0
+[State 0, spawn]
+type=Helper
+trigger1=time=0 && teamside=1
+id=7
+stateno=700
+[Statedef 700]
+type=A
+physics=N
+anim=0
+[State 700, equal range]
+type=VarRandom
+trigger1=time=0
+v=0
+range=7,7
+[State 700, reverse range]
+type=VarRandom
+trigger1=time=0
+v=1
+range=10,2
+[State 700, single]
+type=VarRandom
+trigger1=time=0
+v=2
+range=-5
+[State 700, full span]
+type=VarRandom
+trigger1=time=0
+v=3
+range=-2147483648,2147483647
+[State 700, speed]
+type=VelSet
+trigger1=time=0
+x=var(0)
+[State 700, bounds]
+type=ScreenBound
+trigger1=1
+value=1
+[State 700, bounce]
+type=VelMul
+trigger1=vel x>0 && frontedgedist<3
+trigger2=vel x<0 && backedgedist<3
+x=-1
+"#;
+    let f = Fixture::new(cns, "");
+    let mut traces = Vec::new();
+    for _ in 0..2 {
+        let (mut m, mut c) = f.build();
+        m.set_gameplay_edges((-60., 60.));
+        let mut trace = Vec::new();
+        for _ in 0..60 {
+            tick(&mut m, &mut c, [0, 0]);
+            let h = m.helpers().find(|h| h.id == 7).unwrap();
+            let v = |i| h.actor.vars.read("var", i).unwrap().integer().unwrap();
+            assert_eq!(v(0), 7);
+            assert!((2..=10).contains(&v(1)));
+            assert!((-5..=0).contains(&v(2)));
+            assert!((-60.0..=60.0).contains(&h.actor.position[0]));
+            trace.push((h.actor.position[0], h.actor.velocity[0], v(3)));
+        }
+        assert!(trace.iter().any(|(_, v, _)| *v < 0.));
+        assert_eq!(m.helper_stats.errors, 0, "{:?}", m.diagnostics);
+        traces.push(trace);
+    }
+    assert_eq!(traces[0], traces[1]);
+}
+
+#[test]
+fn authored_hitdef_palfx_applies_only_on_hit_and_expires() {
+    let source=COMBAT_CNS.replace("damage=100,0","damage=100,0\npalfx.time=8\npalfx.add=0,-200,-200\npalfx.mul=256,256,256\npalfx.invertall=1\npalfx.color=0");
+    let f = Fixture::new(&source, COMBAT_COMMON);
+    let (mut m, mut c) = f.build_with(COMBAT_AIR, [1., 1.]);
+    m.set_combat(true);
+    assert_eq!(m.actors[1].palette_effect(), Default::default());
+    tick(&mut m, &mut c, [button_bit('a'), 0]);
+    let mut seen = false;
+    for _ in 0..40 {
+        tick(&mut m, &mut c, [0, 0]);
+        let fx = m.actors[1].palette_effect();
+        if fx.invert {
+            assert_eq!(fx.add, [0, -200, -200]);
+            assert_eq!(fx.color, 0);
+            seen = true;
+        }
+        assert_eq!(m.actors[0].palette_effect(), Default::default());
+    }
+    assert!(seen);
+    assert_eq!(m.actors[1].palette_effect(), Default::default());
+}
+
+#[test]
+#[ignore = "requires supplied Exile Haiaosi character under CE_COMPAT_ROOT"]
+fn local_exile_orb_and_kick() {
+    for (button, special) in [('c', true), ('b', false), ('a', true), ('b', true)] {
+        let (exile, commands) = roster_pair("chars/Exile Haiaosi-CKOFM/Exile Haiaosi-CKOFM.def");
+        let f = Fixture::new(COMBAT_CNS, COMBAT_COMMON);
+        let (dummy, dummy_commands) = f.build_with(
+            &COMBAT_AIR.replace("-12,-35,12,0", "-12,-120,12,0"),
+            [1., 1.],
+        );
+        let mirror = button == 'b' && !special;
+        let mut m = LiveMatch::new(
+            [
+                exile.programs[0].clone(),
+                if mirror {
+                    exile.programs[1].clone()
+                } else {
+                    dummy.programs[0].clone()
+                },
+            ],
+            [(-75., 0.), (if button == 'c' { 75. } else { -35. }, 0.)],
+            [1, -1],
+            [1., 1.],
+            [0, 0],
+        );
+        let [a, mirror_cmd] = commands;
+        let [dummy_cmd, _] = dummy_commands;
+        let mut c = [a, if mirror { mirror_cmd } else { dummy_cmd }];
+        m.set_combat(true);
+        m.set_stage_bounds((-160., 160.));
+        m.set_gameplay_edges((-160., 160.));
+        for _ in 0..15 {
+            tick(&mut m, &mut c, [0, 0]);
+        }
+        if special {
+            player_input(&mut m, &mut c, 0, 1, 0);
+            player_input(&mut m, &mut c, 1, 0, 0);
+        }
+        player_input(&mut m, &mut c, 0, 0, button_bit(button));
+        let start = m.actors[0].state;
+        let mut states = std::collections::BTreeSet::new();
+        let mut victim = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut effects = std::collections::BTreeSet::new();
+        let mut orb_vels = Vec::new();
+        let mut damage = Vec::new();
+        let mut victim_fx = false;
+        for t in 0..360 {
+            let before = m.actors[1].life;
+            tick(&mut m, &mut c, [0, 0]);
+            states.insert(m.actors[0].state);
+            victim.insert(m.actors[1].state);
+            seen.extend(m.helpers().map(|h| h.actor.state));
+            effects.extend(m.explods().iter().map(|x| x.action));
+            if let Some(h) = m.helpers().find(|h| h.id == 1901) {
+                if t % 10 == 0 {
+                    orb_vels.push((t, h.actor.position, h.actor.velocity));
+                }
+            }
+            victim_fx |= m.actors[1].palette_effect().invert;
+            if m.actors[1].life != before {
+                damage.push((
+                    t,
+                    m.actors[0].state,
+                    m.actors[1].state,
+                    before - m.actors[1].life,
+                ));
+            }
+        }
+        if button == 'c' {
+            assert_eq!(start, 1900);
+            assert!(seen.contains(&1901));
+            assert!(orb_vels.iter().any(|(_, _, v)| v[0] > 0.));
+            assert!(orb_vels.iter().any(|(_, _, v)| v[0] < 0.));
+            assert!(
+                orb_vels
+                    .iter()
+                    .all(|(_, p, _)| (-160.0..=160.0).contains(&p[0]))
+            );
+            assert!(seen.contains(&1902), "orb did not activate: {seen:?}");
+            assert!(!damage.is_empty(), "orb did not hit: {victim:?}");
+        } else if mirror {
+            assert_eq!(start, 250);
+            assert_eq!(damage.len(), 2, "{damage:?}");
+            assert!(victim_fx);
+            assert!(effects.contains(&251));
+        } else {
+            assert_eq!(start, if button == 'a' { 1500 } else { 1600 });
+            assert!(!damage.is_empty());
+        }
+        println!(
+            "button {button}, special {special}, start {start}, states {states:?}, victim {victim:?}, helpers {seen:?}, damage {damage:?}, victim fx {victim_fx}"
+        );
+    }
+}

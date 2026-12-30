@@ -175,6 +175,7 @@ pub struct SparkRef {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
+    pub(crate) palette: crate::state_runtime::TimedPalette,
     pub draw_priority: [i32; 2],
     pub sounds: [Option<crate::audio::SoundRef>; 2],
     pub sparks: [Option<SparkRef>; 2],

@@ -181,6 +181,7 @@ struct SoundPlan {
 }
 #[derive(Debug)]
 struct HitPlan {
+    palette: PalettePlan,
     sounds: [Option<SoundRefPlan>; 2],
     sparks: [Option<(bool, Param)>; 2],
     spark_xy: [Option<Param>; 2],
@@ -300,10 +301,19 @@ impl HitPlan {
                 None,
             )
         };
+        let palette = PalettePlan {
+            time: get("palfx.time").and_then(|x| params.add(x).ok()),
+            color: get("palfx.color").and_then(|x| params.add(x).ok()),
+            invert: get("palfx.invertall").and_then(|x| params.add(x).ok()),
+            add: tuple_params(get("palfx.add"), params).unwrap_or_default(),
+            mul: tuple_params(get("palfx.mul"), params).unwrap_or_default(),
+            sinadd: tuple_params(get("palfx.sinadd"), params).unwrap_or_default(),
+        };
         let mut optional = |key| get(key).map(|x| params.add(x)).transpose();
         let anim = hit_anim(get("animtype").unwrap_or("light"))?;
         let ty = hit_type(get("ground.type").unwrap_or("high"))?;
         Ok(Self {
+            palette,
             sounds,
             sparks,
             spark_xy,
@@ -1456,7 +1466,7 @@ struct PalettePlan {
     invert: Option<Param>,
 }
 #[derive(Debug, Clone, Copy, Default)]
-struct TimedPalette {
+pub(crate) struct TimedPalette {
     remaining: i32,
     elapsed: u32,
     color: crate::stage_scene::ColorFx,
@@ -1464,6 +1474,22 @@ struct TimedPalette {
     period: u32,
 }
 impl TimedPalette {
+    fn evaluate(
+        plan: &PalettePlan,
+        mut num: impl FnMut(Option<Param>, f64) -> Result<f64>,
+    ) -> Result<Self> {
+        let mut effect = Self::default();
+        effect.remaining = (num(plan.time, 0.)? as i32).max(-1);
+        effect.color.color = (num(plan.color, 256.)? as i32).clamp(0, 256);
+        effect.color.invert = num(plan.invert, 0.)? != 0.;
+        for n in 0..3 {
+            effect.color.add[n] = (num(plan.add[n], 0.)? as i32).clamp(-65536, 65536);
+            effect.color.mul[n] = (num(plan.mul[n], 256.)? as i32).clamp(-65536, 65536);
+            effect.wave[n] = (num(plan.sinadd[n], 0.)? as i32).clamp(-65536, 65536);
+        }
+        effect.period = (num(plan.sinadd[3], 0.)? as i32).max(0) as u32;
+        Ok(effect)
+    }
     fn step(&mut self) {
         if self.remaining != 0 {
             self.elapsed = self.elapsed.saturating_add(1);
@@ -1607,6 +1633,7 @@ enum Op {
     Ctrl(Param),
     Var(&'static str, Param, Param, bool, bool),
     VarRange(&'static str, Option<Param>, Option<Param>, Param),
+    VarRandom(Param, [Option<Param>; 2]),
     Vector(bool, bool, [Option<Param>; 2]),
     Types([Option<char>; 3]),
     VelMul([Option<Param>; 2]),
@@ -1990,6 +2017,11 @@ impl RuntimeProgram {
                                 add,
                                 parent,
                             )
+                        }
+                        "varrandom" => {
+                            let index =
+                                optional("v")?.ok_or_else(|| err("Missing VarRandom index"))?;
+                            Op::VarRandom(index, hit_pair(get("range"), &mut p.params)?)
                         }
                         "varrangeset" => {
                             let (bank, value) = if let Some(v) = optional("value")? {
@@ -3685,6 +3717,7 @@ fn evaluate_hit(
             .transpose()?
             .unwrap_or(default))
     };
+    let palette = TimedPalette::evaluate(&plan.palette, &mut num).unwrap_or_default();
     let damage = num(plan.damage, 0.)?.clamp(0., 100000.) as i32;
     let pause = [
         num(plan.pause[0], 0.)?.clamp(0., 600.) as u32,
@@ -3830,6 +3863,7 @@ fn evaluate_hit(
     }
     Ok((
         Hit {
+            palette,
             draw_priority,
             sounds,
             sparks,
@@ -3950,6 +3984,30 @@ fn execute(
                 };
             }
             c.actors[target].vars.write(bank, index, v)?;
+        }
+        Op::VarRandom(index, range) => {
+            let index = val(*index)?.integer()?;
+            let first = range[0]
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?;
+            let second = range[1]
+                .map(&mut val)
+                .transpose()?
+                .map(|v| v.integer())
+                .transpose()?;
+            let (lo, hi) = match (first, second) {
+                (Some(a), Some(b)) => (a.min(b), a.max(b)),
+                (Some(a), None) => (0.min(a), 0.max(a)),
+                (None, None) => (0, 1000),
+                (None, Some(_)) => return Err(err("Invalid VarRandom range")),
+            };
+            let span = (i64::from(hi) - i64::from(lo) + 1) as u64;
+            let value = i64::from(lo) + e.random_span(span) as i64;
+            c.actors[i]
+                .vars
+                .write("var", index, Value::Int(value as i32))?;
         }
         Op::VarRange(bank, first, last, value) => {
             let first = first
@@ -4416,16 +4474,7 @@ fn execute(
                     .transpose()
                     .map(|v| v.unwrap_or(default))
             };
-            let mut effect = TimedPalette::default();
-            effect.remaining = (num(plan.time, 0.)? as i32).max(-1);
-            effect.color.color = (num(plan.color, 256.)? as i32).clamp(0, 256);
-            effect.color.invert = num(plan.invert, 0.)? != 0.;
-            for n in 0..3 {
-                effect.color.add[n] = (num(plan.add[n], 0.)? as i32).clamp(-65536, 65536);
-                effect.color.mul[n] = (num(plan.mul[n], 256.)? as i32).clamp(-65536, 65536);
-                effect.wave[n] = (num(plan.sinadd[n], 0.)? as i32).clamp(-65536, 65536);
-            }
-            effect.period = (num(plan.sinadd[3], 0.)? as i32).max(0) as u32;
+            let effect = TimedPalette::evaluate(plan, &mut num)?;
             match kind {
                 1 => c.pause.background_fx = effect,
                 2 => c.pause.all_fx = effect,
@@ -5913,6 +5962,9 @@ impl LiveMatch {
             });
             ctx.actors[j].target = None;
             let def = &mut ctx.actors[j];
+            if !guarding && h.palette.remaining != 0 {
+                def.palette_fx = h.palette;
+            }
             if !guarding
                 && (h.min_dist.iter().any(Option::is_some)
                     || h.max_dist.iter().any(Option::is_some))
@@ -6192,6 +6244,14 @@ impl LiveMatch {
                 if !a.pos_freeze {
                     a.position[0] = bounded(a.position[0] + a.velocity[0] * f64::from(a.facing));
                     a.position[1] = bounded(a.position[1] + a.velocity[1]);
+                }
+                if a.screen_bound {
+                    let scale = self.scales[root];
+                    let lo = edge_bounds.0 / scale + a.width_edge[usize::from(a.facing > 0)];
+                    let hi = edge_bounds.1 / scale - a.width_edge[usize::from(a.facing < 0)];
+                    if lo <= hi {
+                        a.position[0] = a.position[0].clamp(lo, hi);
+                    }
                 }
                 if a.physics == 'a' {
                     a.velocity[1] = bounded(a.velocity[1] + p.physics.gravity);

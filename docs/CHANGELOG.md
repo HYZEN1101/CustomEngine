@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.45 — Helper random movement and hit palette effects
+
+- Implement bounded deterministic VarRandom with inclusive, reversed, default and single-value ranges, including the full i32 span.
+- Clamp helpers that explicitly enable ScreenBound against current gameplay edges without changing the root camera.
+- Evaluate HitDef/Projectile PalFX at arming time and apply to the victim on accepted unguarded contact. Missing or invalid optional palette fields do not discard the attack.
+- Local Exile trace: bouncing orb activates and hits, standing heavy kick lands twice and applies victim color; two other special moves still hit. ReversalDef and general helper combat remain unfinished; visual parity requires Windows testing.
+
 ## 0.4.44 — Projectile controller compatibility
 
 - Clamp oversized positive decimal literals in projectile priority and Explod supermove to the legacy signed 32-bit maximum instead of discarding the controller.

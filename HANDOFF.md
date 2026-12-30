@@ -1,10 +1,10 @@
 # Custom Engine — maintainer handoff
 
-**Snapshot: 2026-12-30 · Custom Engine 0.4.44 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). King colors and MYTH projectile visuals confirmed by user. Verify Good-Man projectile variants and King throw, air contact and layering on Windows, then implement Helper combat.
+**Snapshot: 2026-12-30 · Custom Engine 0.4.45 · Windows x64 MSVC · experimental battle workbench.** Start with [TODO.md](TODO.md). King colors and MYTH projectile visuals confirmed by user. Verify Exile orb/standing B, Good-Man projectile variants and King throw/air contact/layering on Windows, then implement Helper combat.
 
 ## Recover the right code first
 
-[Repository](https://github.com/HYZEN1101/CustomEngine). The owner pushed 0.4.38 including both Markdown files at 2e43a6e. Apply 0.4.39 to that baseline before the incremental 0.4.40, 0.4.41, 0.4.42, 0.4.43 and 0.4.44 patches; these are not remote pushes. Check git status, git log -1, Cargo.toml and docs/CHANGELOG.md before applying. Back up local work, do not force rejected hunks or stack the historical 0.4.31 recovery patch on this checkout. Do not distribute character files or private audit results.
+[Repository](https://github.com/HYZEN1101/CustomEngine). The owner pushed 0.4.38 including both Markdown files at 2e43a6e. Apply 0.4.39 to that baseline before the incremental 0.4.40, 0.4.41, 0.4.42, 0.4.43, 0.4.44 and 0.4.45 patches; these are not remote pushes. Check git status, git log -1, Cargo.toml and docs/CHANGELOG.md before applying. Back up local work, do not force rejected hunks or stack the historical 0.4.31 recovery patch on this checkout. Do not distribute character files or private audit results.
 
 ## Build and run
 
